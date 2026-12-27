@@ -583,6 +583,9 @@ priv fn rt_clot_slice_len3(a: [u64], b: [u64], c: [u64]) -> u64 {
 
 /// Minimal C11 global handle-slot and serialization scratch-buffer service.
 pub shareable extern service RtC {
+    /// Link-time C ABI entrypoint address of `mrt_wsave_async_worker` for `msys_wp_submit`.
+    @c_symbol("mrt_wsave_async_worker")
+    fn mrt_wsave_async_worker_entry() -> std.ffi.CFn<u64>
     /// Acquires the process-wide exclusive runtime mutex.
     fn mrt_lock() = "mrt_lock"
     /// Releases the process-wide exclusive runtime mutex.

@@ -547,12 +547,11 @@ pub fn rt_save_blob_put_store(
     if rt_save_find_other_slot(blobs, mod_id, slot).is_some() {
         return false
     }
-    let copied: Vec<u8> = Vec.with_capacity<u8>(data.len())
-    let i: u64 = 0u64
-    while i < data.len() {
-        copied.push(data[i])
-        i += 1u64
+    let copied_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len())
+    if data.len() > 0u64 {
+        copied_buf.push_bytes(data)
     }
+    let copied: Vec<u8> = std.bytes.Bytes.into_vec(move copied_buf)
     let seq: u64 = wsave_next_seq(mut blobs)
     blobs.mod_ids[idx] = mod_id.clone()
     blobs.buckets[idx].insert(key, move copied)
@@ -990,6 +989,45 @@ priv fn wsave_bucket_region_bytes_bounded(bucket: Map<u64, Vec<u8>>, max_region:
     .Some(total)
 }
 
+priv fn wsave_commit_frame_atomic(
+    frame: [u8],
+    paths: save.WorldSaveJournalPaths,
+) -> bool needs { std.sys.Fs } {
+    if !wsave_encoded_frame_fits(frame.len(), WORLD_SAVE_MAX_BYTES) {
+        return false
+    }
+    if !wsave_write_temp_durable(paths.temp, frame) {
+        wsave_remove_quiet(paths.temp)
+        return false
+    }
+    let had_primary: bool = match wsave_probe_path(paths.primary) {
+        WsavePathState.IoFailed => {
+            wsave_cleanup_temp_if_safe(paths)
+            return false
+        },
+        WsavePathState.Present => {
+            if !wsave_rename_replace(paths.primary, paths.backup) {
+                wsave_cleanup_temp_if_safe(paths)
+                return false
+            }
+            true
+        },
+        WsavePathState.Missing => false,
+    }
+    if wsave_rename_replace(paths.temp, paths.primary) {
+        true
+    } else {
+        if had_primary
+            && wsave_probe_path(paths.backup) == WsavePathState.Present
+            && wsave_probe_path(paths.primary) == WsavePathState.Missing
+        {
+            let _restored: bool = wsave_rename_replace(paths.backup, paths.primary)
+        }
+        wsave_cleanup_temp_if_safe(paths)
+        false
+    }
+}
+
 priv fn wsave_encode_and_commit_bucket(
     mod_id: str,
     world_tick: u64,
@@ -1038,39 +1076,7 @@ priv fn wsave_encode_and_commit_bucket(
             return false
         },
     }
-    if !wsave_encoded_frame_fits(frame.len(), WORLD_SAVE_MAX_BYTES) {
-        return false
-    }
-    if !wsave_write_temp_durable(paths.temp, frame.view_of()) {
-        wsave_remove_quiet(paths.temp)
-        return false
-    }
-    let had_primary: bool = match wsave_probe_path(paths.primary) {
-        WsavePathState.IoFailed => {
-            wsave_cleanup_temp_if_safe(paths)
-            return false
-        },
-        WsavePathState.Present => {
-            if !wsave_rename_replace(paths.primary, paths.backup) {
-                wsave_cleanup_temp_if_safe(paths)
-                return false
-            }
-            true
-        },
-        WsavePathState.Missing => false,
-    }
-    if wsave_rename_replace(paths.temp, paths.primary) {
-        true
-    } else {
-        if had_primary
-            && wsave_probe_path(paths.backup) == WsavePathState.Present
-            && wsave_probe_path(paths.primary) == WsavePathState.Missing
-        {
-            let _restored: bool = wsave_rename_replace(paths.backup, paths.primary)
-        }
-        wsave_cleanup_temp_if_safe(paths)
-        false
-    }
+    wsave_commit_frame_atomic(frame.view_of(), paths)
 }
 
 priv const WSAVE_KEY_FLAG_UNORDERED: u8 = 1u8
@@ -1375,9 +1381,10 @@ pub fn rt_flush_dirty_world_blobs_now(
     if rt_timeline_has_active_job() {
         return 0u32
     }
+    let reaped: u32 = wsave_async_drain_and_reap(mut core)
     if !rt_has_pending_dirty_saves(core) {
         core.dirty_save_since_ns = 0u64
-        return 0u32
+        return reaped
     }
     let stamp: u64 = if now_ns == 0u64 { 1u64 } else { now_ns }
     let wt: i64 = wire.get_i64_le(core.frame.bytes, wire.HF_WORLD_TIME_TICKS)
@@ -1390,7 +1397,7 @@ pub fn rt_flush_dirty_world_blobs_now(
     } else {
         core.dirty_save_since_ns = stamp
     }
-    saved
+    reaped + saved
 }
 
 /// Flushes pending dirty world save blobs once `WORLD_SAVE_AUTOSAVE_NS` of monotonic time has
