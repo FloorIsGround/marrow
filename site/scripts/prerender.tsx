@@ -229,6 +229,13 @@ const ROUTES: RouteSpec[] = [
     ogImage: DEFAULT_OG_IMAGE,
   },
   {
+    url: "/privacy",
+    outFile: "privacy/index.html",
+    title: "Privacy | Marrow",
+    description: "Privacy statement for Marrow, Marrow Launcher, and marrowmc.com.",
+    ogImage: DEFAULT_OG_IMAGE,
+  },
+  {
     url: "/download",
     outFile: "download/index.html",
     title: "Download | Marrow",
@@ -398,6 +405,7 @@ Derived directly from \`tests/bench/receipts/*.json\`.
 - ${ORIGIN}/docs/ (all guides in one file: ${ORIGIN}/docs/llms-full.txt)
 - ${ORIGIN}/api/
 - ${ORIGIN}/playground/
+- ${ORIGIN}/privacy/ (privacy statement)
 - ${ORIGIN}/llms.txt
 `;
 }
@@ -858,7 +866,7 @@ async function injectDocsTopNav(docsDir: string, renderTopNav: (url: string) => 
       .replace(/<div class="side-head">[\s\S]*?<\/div>/, "")
       .replace(
         /(<footer class="page-foot">[\s\S]*?<\/footer>)/,
-        '$1<p class="marrow-legal">NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT. Maintained independently by MarrowMC · <a href="mailto:hello@marrowmc.com">hello@marrowmc.com</a></p>'
+        '$1<p class="marrow-legal">NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT. Maintained independently by MarrowMC · <a href="mailto:hello@marrowmc.com">hello@marrowmc.com</a> · <a href="/privacy/">Privacy</a></p>'
       )
       .replace("</body>", () => `${DOCS_TOPNAV_SCRIPT}</body>`);
 

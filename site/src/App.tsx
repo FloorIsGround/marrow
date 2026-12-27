@@ -15,6 +15,7 @@ import { ModsPage } from "./pages/ModsPage";
 import { NotFoundPage } from "./pages/NotFoundPage";
 import { PacksPage } from "./pages/PacksPage";
 import { PlaygroundPage, preloadPlaygroundPage } from "./pages/PlaygroundPage";
+import { PrivacyPage } from "./pages/PrivacyPage";
 import { ShadersPage } from "./pages/ShadersPage";
 import { SubmitPage, preloadSubmitPage } from "./pages/SubmitPage";
 
@@ -161,6 +162,7 @@ function PageSwitch() {
     else if (cleanPath === "/submit") title = "Submit | Marrow";
     else if (cleanPath === "/api") title = "API Reference | Marrow";
     else if (cleanPath === "/playground") title = "Playground | Marrow";
+    else if (cleanPath === "/privacy") title = "Privacy | Marrow";
     else if (cleanPath !== "/") title = "Not Found | Marrow";
     document.title = title;
   }, [cleanPath]);
@@ -173,6 +175,7 @@ function PageSwitch() {
   if (cleanPath === "/shaders") return <ShadersPage />;
   if (cleanPath.startsWith("/shaders/")) return <ShadersPage slug={cleanPath.slice("/shaders/".length)} />;
   if (cleanPath === "/download") return <DownloadPage />;
+  if (cleanPath === "/privacy") return <PrivacyPage />;
   if (cleanPath === "/changelog") {
     return (
       <Suspense fallback={<PageFallback title="Changelog" />}>

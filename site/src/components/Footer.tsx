@@ -29,6 +29,7 @@ export function Footer() {
           <a href="https://github.com/MarrowMC/marrow" target="_blank" rel="noopener noreferrer">
             GitHub
           </a>
+          <Link href="/privacy/">Privacy</Link>
           <a href="/llms.txt">llms.txt</a>
         </nav>
       </div>

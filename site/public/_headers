@@ -16,6 +16,8 @@
   Cache-Control: public, max-age=60
 /playground/
   Cache-Control: public, max-age=60
+/privacy/
+  Cache-Control: public, max-age=60
 /docs/
   Cache-Control: public, max-age=60
 /docs/*/
