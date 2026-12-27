@@ -1613,6 +1613,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             Mc264HostAssets.reset();
             Mc264HudPhases.resetAll();
             Mc264ItemMarks.resetAll();
+            Mc264DeathScreen.resetAll();
             runtime.clearHudStateRegion();
             Mc264Keybinds.reset();
             Mc264DebugScreen.resetAll();
@@ -10399,6 +10400,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         Mc264DebugScreen.onDisconnect();
         Mc264HostAssets.clearRemoteRequiredSprites();
         Mc264ItemMarks.clearRemote();
+        Mc264DeathScreen.onDisconnect();
         Mc264ClientVoices.clearRemoteSoundWatches();
         Mc264ClientParticles.clearRemoteAnimatedBlockWatches();
         ad.runtime.clearHudMirror();
@@ -11024,6 +11026,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         Mc264DebugScreen.onDisconnect();
         Mc264HostAssets.clearRemoteRequiredSprites();
         Mc264ItemMarks.clearRemote();
+        Mc264DeathScreen.onDisconnect();
         Mc264ClientVoices.clearRemoteSoundWatches();
         Mc264ClientParticles.clearRemoteAnimatedBlockWatches();
         ad.runtime.clearHudMirror();
@@ -11225,6 +11228,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         Mc264HostAssets.reset();
         Mc264HudPhases.resetAll();
         Mc264ItemMarks.resetAll();
+            Mc264DeathScreen.resetAll();
         ad.runtime.clearHudStateRegion();
         Mc264Keybinds.reset();
         Mc264DebugScreen.resetAll();
