@@ -856,6 +856,10 @@ async function injectDocsTopNav(docsDir: string, renderTopNav: (url: string) => 
       .replace("<body>", '<body class="has-topnav">')
       .replace(barRe, () => `${navHtml}${DOCS_BAR_HTML}`)
       .replace(/<div class="side-head">[\s\S]*?<\/div>/, "")
+      .replace(
+        /(<footer class="page-foot">[\s\S]*?<\/footer>)/,
+        '$1<p class="marrow-legal">NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT. Maintained independently by MarrowMC · <a href="mailto:hello@marrowmc.com">hello@marrowmc.com</a></p>'
+      )
       .replace("</body>", () => `${DOCS_TOPNAV_SCRIPT}</body>`);
 
     if (next.includes(themeBtn)) {

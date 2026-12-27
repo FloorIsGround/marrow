@@ -393,6 +393,7 @@ jobs:
         with:
           name: marrowmc-site-dist
           path: site/dist
+          include-hidden-files: true
           if-no-files-found: error
           retention-days: 1
 

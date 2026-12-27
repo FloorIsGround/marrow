@@ -32,6 +32,11 @@ export function Footer() {
           <a href="/llms.txt">llms.txt</a>
         </nav>
       </div>
+      <p className="wrap footer-legal">
+        NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.{" "}
+        Maintained independently by MarrowMC ·{" "}
+        <a href="mailto:hello@marrowmc.com">hello@marrowmc.com</a>
+      </p>
     </footer>
   );
 }

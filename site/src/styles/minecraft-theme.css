@@ -302,6 +302,27 @@
   text-underline-offset: 3px;
 }
 
+.footer-legal {
+  margin-top: 10px;
+  margin-bottom: 0;
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: #969690;
+  text-shadow: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+.footer-legal a {
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.footer-legal a:hover {
+  color: var(--mc-ink);
+}
+
 /* ---------- Command Palette (Ctrl K) ---------- */
 
 .cmd-scrim {
