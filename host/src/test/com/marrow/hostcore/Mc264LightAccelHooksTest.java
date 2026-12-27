@@ -27,9 +27,10 @@ import java.util.stream.Stream;
 
 /**
  * Verifies {@link Mc264LightAccelHooks} against real Minecraft {@code 26.4.1} bytecode
- * (both client and dedicated server sides), checks idempotency, volatile state-field flags,
- * exported helper signatures, zero client-only and zero reflection/MethodHandle references,
- * and {@code LightAccelState} default-off behavior.
+ * (both client and dedicated server sides), checks idempotency across all 8 target classes,
+ * volatile state-field flags, synthetic bridge interfaces, exported helper signatures,
+ * zero client-only and zero reflection/VarHandle/MethodHandle/Unsafe references across all
+ * compiled production classes, and {@code LightAccelState} default-off behavior.
  */
 public final class Mc264LightAccelHooksTest {
     private static int checks;
@@ -113,21 +114,43 @@ public final class Mc264LightAccelHooksTest {
         return false;
     }
 
+    private static boolean hasVolatileField(ClassModel model, String fieldName) {
+        for (FieldModel fm : model.fields()) {
+            if (fieldName.equals(fm.fieldName().stringValue())) {
+                return fm.flags().has(AccessFlag.VOLATILE);
+            }
+        }
+        return false;
+    }
+
     private static void testTargetsAndDisjointOwnership() {
         Set<String> clientTargets = Mc264LightAccelHooks.targetClasses(false);
         Set<String> serverTargets = Mc264LightAccelHooks.targetClasses(true);
         check(clientTargets.equals(serverTargets), "client and dedicated server share the same light targets");
-        check(clientTargets.size() == 2, "exactly 2 light accel targets");
+        check(clientTargets.size() == 8, "exactly 8 light accel targets");
         check(clientTargets.contains(Mc264LightAccelHooks.CLS_CHUNK_SKY_LIGHT_SOURCES),
             "targets ChunkSkyLightSources");
         check(clientTargets.contains(Mc264LightAccelHooks.CLS_THREADED_LIGHT_ENGINE),
             "targets ThreadedLevelLightEngine");
+        check(clientTargets.contains(Mc264LightAccelHooks.CLS_DATA_LAYER_STORAGE_MAP),
+            "targets DataLayerStorageMap");
+        check(clientTargets.contains(Mc264LightAccelHooks.CLS_BLOCK_STORAGE_MAP),
+            "targets BlockDataLayerStorageMap");
+        check(clientTargets.contains(Mc264LightAccelHooks.CLS_SKY_STORAGE_MAP),
+            "targets SkyDataLayerStorageMap");
+        check(clientTargets.contains(Mc264LightAccelHooks.CLS_SKY_SECTION_STORAGE),
+            "targets SkyLightSectionStorage");
+        check(clientTargets.contains(Mc264LightAccelHooks.CLS_LAYER_SECTION_STORAGE),
+            "targets LayerLightSectionStorage");
+        check(clientTargets.contains(Mc264LightAccelHooks.CLS_LIGHT_ENGINE),
+            "targets LightEngine");
 
         for (String cls : clientTargets) {
             check(Mc264LightAccelHooks.isTargetClass(cls, false), "isTargetClass client: " + cls);
             check(Mc264LightAccelHooks.isTargetClass(cls, true), "isTargetClass server: " + cls);
             check(Mc264LightAccelHooks.patchClass(cls, null, false, null) == null, "null bytes -> null: " + cls);
-            check(!Mc264Hooks.isTargetClass(cls, false), "disjoint from Mc264Hooks: " + cls);
+            check(!Mc264Hooks.isTargetClass(cls, false), "disjoint from Mc264Hooks (client): " + cls);
+            check(!Mc264Hooks.isTargetClass(cls, true), "disjoint from Mc264Hooks (server): " + cls);
             check(!Mc264RenderAccelHooks.isTargetClass(cls, false), "disjoint from Mc264RenderAccelHooks: " + cls);
             check(!Mc264TerrainHooks.isTargetClass(cls, false), "disjoint from Mc264TerrainHooks: " + cls);
             check(!Mc264SceneHooks.isTargetClass(cls, false), "disjoint from Mc264SceneHooks: " + cls);
@@ -141,8 +164,9 @@ public final class Mc264LightAccelHooksTest {
 
     private static void testExportedSignaturesAndServerSafety() throws Exception {
         Path base = Path.of("host", "build", "core-classes-agent");
-        Path stateCls = base.resolve("com/marrow/mc264/LightAccelState.class");
-        Path rtCls = base.resolve("com/marrow/mc264/LightAccelRuntime.class");
+        Path mc264Dir = base.resolve("com/marrow/mc264");
+        Path stateCls = mc264Dir.resolve("LightAccelState.class");
+        Path rtCls = mc264Dir.resolve("LightAccelRuntime.class");
         if (!Files.isRegularFile(stateCls) || !Files.isRegularFile(rtCls)) {
             return;
         }
@@ -155,21 +179,37 @@ public final class Mc264LightAccelHooksTest {
                 check(rtExports.contains(sig), "LightAccelRuntime exports public static " + sig);
             }
         }
-        check(rtExports.contains(
+        for (String requiredSig : List.of(
             "findLowestSourceBelow(ILnet/minecraft/world/level/BlockGetter;"
-                + "Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)I"),
-            "exports findLowestSourceBelow");
+                + "Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)I",
+            "onDataLayerMapInit(Lnet/minecraft/world/level/lighting/DataLayerStorageMap;"
+                + "Lit/unimi/dsi/fastutil/longs/Long2ObjectOpenHashMap;)V",
+            "markSkyTopSectionsDirty(Lnet/minecraft/world/level/lighting/SkyLightSectionStorage;)V",
+            "cowMapGet(Lit/unimi/dsi/fastutil/longs/Long2ObjectOpenHashMap;JLjava/lang/Object;)Ljava/lang/Object;",
+            "cowHasLayer(Ljava/lang/Object;J)Z",
+            "cowSetLayer(Ljava/lang/Object;JLnet/minecraft/world/level/chunk/DataLayer;)V",
+            "cowRemoveLayer(Ljava/lang/Object;J)Lnet/minecraft/world/level/chunk/DataLayer;",
+            "cowCopyDataLayer(Ljava/lang/Object;J)Lnet/minecraft/world/level/chunk/DataLayer;",
+            "cowCopyBlockMap(Lnet/minecraft/world/level/lighting/DataLayerStorageMap;Ljava/lang/Object;)Ljava/lang/Object;",
+            "cowCopySkyMap(Lnet/minecraft/world/level/lighting/DataLayerStorageMap;Ljava/lang/Object;)Ljava/lang/Object;",
+            "runLightUpdates(Lnet/minecraft/world/level/lighting/LightEngine;)I"
+        )) {
+            check(rtExports.contains(requiredSig), "LightAccelRuntime exports " + requiredSig);
+        }
 
-        // Zero client-only, reflection, or VarHandle/MethodHandle references in all production classes.
+        // Scan LightAccelState, LightAccelRuntime, and all nested LightAccelRuntime$*.class
+        // for zero client-only references and zero reflection/VarHandle/MethodHandle/Unsafe.
         List<Path> prodClasses = new ArrayList<>();
         prodClasses.add(stateCls);
         prodClasses.add(rtCls);
-        try (Stream<Path> walk = Files.list(base.resolve("com/marrow/mc264"))) {
+        try (Stream<Path> walk = Files.list(mc264Dir)) {
             walk.filter(p -> {
                 String fn = p.getFileName().toString();
                 return fn.startsWith("LightAccelRuntime$") && fn.endsWith(".class");
             }).forEach(prodClasses::add);
         }
+        check(prodClasses.size() >= 7, "discovered nested LightAccelRuntime production classes: " + prodClasses.size());
+
         for (Path clsPath : prodClasses) {
             String ascii = new String(Files.readAllBytes(clsPath), StandardCharsets.ISO_8859_1);
             for (String forbidden : List.of(
@@ -180,6 +220,10 @@ public final class Mc264LightAccelHooksTest {
                 "java/lang/reflect/",
                 "java/lang/invoke/VarHandle",
                 "privateLookupIn",
+                "findVirtual",
+                "findGetter",
+                "findSetter",
+                "findVarHandle",
                 "sun/misc/Unsafe"
             )) {
                 check(!ascii.contains(forbidden), clsPath.getFileName() + " must not reference " + forbidden);
@@ -195,6 +239,7 @@ public final class Mc264LightAccelHooksTest {
         Method summary = las.getMethod("statsSummary");
         String s = (String) summary.invoke(null);
         check(s != null && s.contains("lightAccel="), "statsSummary formats state");
+        check(s.contains("cow(") && s.contains("bfs("), "statsSummary includes cow and bfs sections");
     }
 
     private static int testRealMc264Jar() throws Exception {
@@ -226,16 +271,35 @@ public final class Mc264LightAccelHooksTest {
                     check(errs.isEmpty(), "bytecode verification passed for " + internal + ": " + errs);
 
                     ClassModel pm = verifier.parse(patched);
-                    if (Mc264LightAccelHooks.CLS_THREADED_LIGHT_ENGINE.equals(internal)) {
-                        check(hasInterface(pm, Mc264LightAccelHooks.STATE_HOLDER_INTERNAL),
-                            "ThreadedLevelLightEngine implements LightStateHolder");
-                        boolean volatileField = false;
-                        for (FieldModel fm : pm.fields()) {
-                            if ("marrow$lightState".equals(fm.fieldName().stringValue())) {
-                                volatileField = fm.flags().has(AccessFlag.VOLATILE);
-                            }
+                    switch (internal) {
+                        case Mc264LightAccelHooks.CLS_THREADED_LIGHT_ENGINE -> {
+                            check(hasInterface(pm, Mc264LightAccelHooks.STATE_HOLDER_INTERNAL),
+                                "ThreadedLevelLightEngine implements LightStateHolder");
+                            check(hasVolatileField(pm, "marrow$lightState"),
+                                "marrow$lightState is volatile");
                         }
-                        check(volatileField, "marrow$lightState is volatile");
+                        case Mc264LightAccelHooks.CLS_DATA_LAYER_STORAGE_MAP -> {
+                            check(hasInterface(pm, Mc264LightAccelHooks.COW_HOLDER_INTERNAL),
+                                "DataLayerStorageMap implements CowStateHolder");
+                            check(hasVolatileField(pm, "marrow$cowState"),
+                                "marrow$cowState is volatile");
+                        }
+                        case Mc264LightAccelHooks.CLS_BLOCK_STORAGE_MAP ->
+                            check(hasInterface(pm, Mc264LightAccelHooks.BLOCK_MAP_BRIDGE_INTERNAL),
+                                "BlockDataLayerStorageMap implements BlockStorageMapBridge");
+                        case Mc264LightAccelHooks.CLS_SKY_STORAGE_MAP ->
+                            check(hasInterface(pm, Mc264LightAccelHooks.SKY_MAP_BRIDGE_INTERNAL),
+                                "SkyDataLayerStorageMap implements SkyStorageMapBridge");
+                        case Mc264LightAccelHooks.CLS_LAYER_SECTION_STORAGE ->
+                            check(hasInterface(pm, Mc264LightAccelHooks.STORAGE_BRIDGE_INTERNAL),
+                                "LayerLightSectionStorage implements LightStorageBridge");
+                        case Mc264LightAccelHooks.CLS_LIGHT_ENGINE -> {
+                            check(hasInterface(pm, Mc264LightAccelHooks.ENGINE_BRIDGE_INTERNAL),
+                                "LightEngine implements LightEngineBridge");
+                            check(hasVolatileField(pm, "marrow$engineScratch"),
+                                "marrow$engineScratch is volatile");
+                        }
+                        default -> {}
                     }
                     if (!dedicatedServer) {
                         verified++;
