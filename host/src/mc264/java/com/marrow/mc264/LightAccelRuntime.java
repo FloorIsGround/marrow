@@ -34,6 +34,8 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.DataLayer;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.ProtoChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.LightChunk;
 import net.minecraft.world.level.chunk.LightChunkGetter;
@@ -1944,6 +1946,230 @@ public final class LightAccelRuntime {
         LightChunk chunk = source.getChunkForLighting(cx, cz);
         ChunkSkyLightSources sources = chunk == null ? null : chunk.getSkyLightSources();
         return sources == null ? empty : sources;
+    }
+
+    private static final java.util.function.Predicate<BlockState> HAS_LIGHT_EMISSION =
+        st -> st.getLightEmission() != 0;
+
+    private static final long NIBBLE_ONES = 0x1111_1111_1111_1111L;
+
+    private static final ThreadLocal<BlockPropScratch> BLOCK_PROP =
+        ThreadLocal.withInitial(BlockPropScratch::new);
+
+    private static final class BlockPropScratch {
+        final Object[] packPair = new Object[2];
+        long[] entries;
+    }
+
+    public static boolean propagateBlockLightSources(BlockLightEngine self, ChunkPos chunkPos) {
+        return propagateBlockLightSources(self, chunkPos, null);
+    }
+
+    static boolean propagateBlockLightSources(BlockLightEngine self, ChunkPos chunkPos, PackBridge[] bridges) {
+        if (!LightAccelState.isBlockBfsEnabled() || chunkPos == null || Mc264BlockExtras.hasAnyLightImitates()
+            || !((Object) self instanceof LightEngineBridge bridge)) return false;
+        LightChunkGetter source = (LightChunkGetter) bridge.marrow$chunkSource();
+        LightChunk chunk = source.getChunkForLighting(chunkPos.x(), chunkPos.z());
+        if (chunk != null && chunk.getClass() != ProtoChunk.class && chunk.getClass() != LevelChunk.class) {
+            return false;
+        }
+        self.setLightEnabled(chunkPos, true);
+        if (chunk == null) return true;
+        ChunkAccess ca = (ChunkAccess) chunk;
+        LevelChunkSection[] sections = ca.getSections();
+        if (sections == null) return true;
+        int minY = ca.getMinSectionY();
+        int x = chunkPos.x() << 4, z = chunkPos.z() << 4;
+        LongArrayFIFOQueue queue = (LongArrayFIFOQueue) bridge.marrow$increaseQueue();
+        BlockPropScratch sc = null;
+        try {
+            for (int i = 0; i < sections.length; i++) {
+                LevelChunkSection sec = sections[i];
+                if (sec == null || sec.hasOnlyAir()) continue;
+                int y = (minY + i) << 4;
+                PackBridge pack = bridges != null ? bridges[i] : sec.getStates() instanceof PackBridge pb ? pb : null;
+                if (pack != null) {
+                    if (sc == null) sc = BLOCK_PROP.get();
+                    if (scanBlockPack(pack, sc, queue, x, y, z)) continue;
+                }
+                if (!sec.maybeHas(HAS_LIGHT_EMISSION)) continue;
+                scanBlockFallback(sec, queue, x, y, z);
+            }
+            return true;
+        } finally {
+            if (sc != null) {
+                sc.packPair[0] = null;
+                sc.packPair[1] = null;
+            }
+        }
+    }
+
+    private static void scanBlockFallback(
+        LevelChunkSection sec, LongArrayFIFOQueue queue, int x, int y, int z
+    ) {
+        BlockState air = BlockHolder.AIR;
+        for (int ly = 0; ly < 16; ly++) {
+            int wy = y | ly;
+            for (int lz = 0; lz < 16; lz++) {
+                int wz = z | lz;
+                for (int lx = 0; lx < 16; lx++) {
+                    BlockState st = sec.getBlockState(lx, ly, lz);
+                    if (st != air) {
+                        long entry = emissionEntry(st);
+                        if (entry != 0L) enqueueSource(queue, x | lx, wy, wz, entry);
+                    }
+                }
+            }
+        }
+    }
+
+    private static long emissionEntry(BlockState state) {
+        int em = state.getLightEmission();
+        return em == 0 ? 0L : LightEngine.QueueEntry.increaseLightFromEmission(em, isEmptyShape(state));
+    }
+
+    private static void enqueueSource(LongArrayFIFOQueue queue, int x, int y, int z, long entry) {
+        queue.enqueue(BlockPos.asLong(x, y, z));
+        queue.enqueue(entry);
+    }
+
+    private static boolean scanBlockPack(PackBridge pack, BlockPropScratch sc, LongArrayFIFOQueue queue,
+                                         int x, int y, int z) {
+        Object[] pair = sc.packPair;
+        pack.marrow$readPackData(pair);
+        if (!(pair[0] instanceof Palette<?> pal)) return false;
+        if (pair[1] instanceof ZeroBitStorage) {
+            long entry = emissionEntry((BlockState) pal.valueFor(0));
+            if (entry != 0L) {
+                for (int ly = 0; ly < 16; ly++) {
+                    int wy = y | ly;
+                    for (int lz = 0; lz < 16; lz++) {
+                        int wz = z | lz;
+                        for (int lx = 0; lx < 16; lx++) {
+                            enqueueSource(queue, x | lx, wy, wz, entry);
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+        if (!(pair[1] instanceof SimpleBitStorage bits) || bits.getSize() != 4096
+            || !(pal instanceof LinearPalette<?> || pal instanceof HashMapPalette<?>)) return false;
+        int size = pal.getSize();
+        if (size < 1 || size > 256) return false;
+        long[] entries = sc.entries;
+        if (entries == null) {
+            entries = new long[256];
+            sc.entries = entries;
+        }
+        int count = 0, id0 = 0, id1 = 0, id2 = 0;
+        for (int id = 0; id < size; id++) {
+            long e = emissionEntry((BlockState) pal.valueFor(id));
+            entries[id] = e;
+            if (e == 0L) continue;
+            if (count == 0) id0 = id;
+            else if (count == 1) id1 = id;
+            else if (count == 2) id2 = id;
+            count++;
+        }
+        if (count == 0) return true;
+        long[] raw = bits.getRaw();
+        if (bits.getBits() == 4 && size <= 16 && raw != null && raw.length == 256) {
+            scanBlockEmitFour(raw, entries, size, count, id0, id1, id2, queue, x, y, z);
+        } else {
+            scanBlockEmitBits(bits, entries, size, queue, x, y, z);
+        }
+        return true;
+    }
+
+    // Reduce each nibble independently to its low bit, without cross-lane borrows.
+    private static long matchingNibblesMask(long word, long idMask) {
+        long diff = word ^ idMask;
+        long t = diff | (diff >>> 1);
+        return ((t | (t >>> 2)) & NIBBLE_ONES) ^ NIBBLE_ONES;
+    }
+
+    private static void scanBlockEmitFour(long[] raw, long[] entries, int size, int count,
+                                          int id0, int id1, int id2, LongArrayFIFOQueue queue,
+                                          int x, int y, int z) {
+        // Each word is one X row. Rows advance in Z, then Y.
+        if (count == 1) {
+            long k0 = id0 * NIBBLE_ONES;
+            long entry = entries[id0];
+            for (int row = 0; row < 256; row++) {
+                long eq = matchingNibblesMask(raw[row], k0);
+                if (eq == 0L) continue;
+                int wy = y | (row >>> 4), wz = z | (row & 15);
+                do {
+                    int lx = Long.numberOfTrailingZeros(eq) >>> 2;
+                    enqueueSource(queue, x | lx, wy, wz, entry);
+                    eq &= eq - 1L;
+                } while (eq != 0L);
+            }
+            return;
+        }
+        if (count == 2) {
+            long k0 = id0 * NIBBLE_ONES, k1 = id1 * NIBBLE_ONES;
+            for (int row = 0; row < 256; row++) {
+                long word = raw[row];
+                long eq = matchingNibblesMask(word, k0) | matchingNibblesMask(word, k1);
+                if (eq == 0L) continue;
+                int wy = y | (row >>> 4), wz = z | (row & 15);
+                do {
+                    int lx = Long.numberOfTrailingZeros(eq) >>> 2;
+                    int id = (int) (word >>> (lx << 2)) & 15;
+                    enqueueSource(queue, x | lx, wy, wz, entries[id]);
+                    eq &= eq - 1L;
+                } while (eq != 0L);
+            }
+            return;
+        }
+        if (count == 3) {
+            long k0 = id0 * NIBBLE_ONES, k1 = id1 * NIBBLE_ONES, k2 = id2 * NIBBLE_ONES;
+            for (int row = 0; row < 256; row++) {
+                long word = raw[row];
+                long eq = matchingNibblesMask(word, k0)
+                    | matchingNibblesMask(word, k1)
+                    | matchingNibblesMask(word, k2);
+                if (eq == 0L) continue;
+                int wy = y | (row >>> 4), wz = z | (row & 15);
+                do {
+                    int lx = Long.numberOfTrailingZeros(eq) >>> 2;
+                    int id = (int) (word >>> (lx << 2)) & 15;
+                    enqueueSource(queue, x | lx, wy, wz, entries[id]);
+                    eq &= eq - 1L;
+                } while (eq != 0L);
+            }
+            return;
+        }
+        boolean skipZero = entries[0] == 0L;
+        for (int row = 0; row < 256; row++) {
+            long word = raw[row];
+            if (word == 0L && skipZero) continue;
+            int wy = y | (row >>> 4), wz = z | (row & 15);
+            for (int lx = 0; lx < 16; lx++) {
+                int id = (int) (word >>> (lx << 2)) & 15;
+                if (id < size && entries[id] != 0L) enqueueSource(queue, x | lx, wy, wz, entries[id]);
+            }
+        }
+    }
+
+    private static void scanBlockEmitBits(SimpleBitStorage bits, long[] entries, int size,
+                                          LongArrayFIFOQueue queue, int x, int y, int z) {
+        for (int ly = 0; ly < 16; ly++) {
+            int wy = y | ly;
+            int yBase = ly << 8;
+            for (int lz = 0; lz < 16; lz++) {
+                int wz = z | lz;
+                int yzBase = yBase | (lz << 4);
+                for (int lx = 0; lx < 16; lx++) {
+                    int id = bits.get(yzBase | lx);
+                    if (id >= 0 && id < size && entries[id] != 0L) {
+                        enqueueSource(queue, x | lx, wy, wz, entries[id]);
+                    }
+                }
+            }
+        }
     }
 
     /** Seed direct sky light and preserve vanilla increase queue order for the subsequent BFS. */
