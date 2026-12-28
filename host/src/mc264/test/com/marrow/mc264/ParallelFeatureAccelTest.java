@@ -152,6 +152,7 @@ public final class ParallelFeatureAccelTest {
         check(FeatureAccelRuntime.canDispatch(HostAbi.HOOK_CHUNK_GEN, false), "ordinary generation");
         check(!FeatureAccelRuntime.canDispatch(HostAbi.HOOK_CHUNK_DECORATE, false), "decorate");
         check(!FeatureAccelRuntime.canDispatch(0, true), "custom feature");
+        check(!FeatureAccelRuntime.canDispatch(HostAbi.HOOK_CHUNK_GEN, false, true), "debug feature count");
         FeatureAccelState.parallelFeatures = false;
         check(!FeatureAccelRuntime.canDispatch(0, false), "dynamic disable");
         stress();

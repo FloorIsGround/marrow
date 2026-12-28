@@ -161,7 +161,15 @@ public final class Mc264FeatureAccelHooksTest {
                                 bytes = next;
                             }
                         }
-                        for (var method : cf.parse(bytes).methods()) {
+                        var parsed = cf.parse(bytes);
+                        if (name.endsWith("/StructureStart")) {
+                            var cachedBox = parsed.fields().stream()
+                                .filter(f -> f.fieldName().equalsString("cachedBoundingBox"))
+                                .findFirst().orElseThrow();
+                            check((cachedBox.flags().flagsMask() & ClassFile.ACC_VOLATILE) != 0,
+                                "StructureStart.cachedBoundingBox volatile " + order);
+                        }
+                        for (var method : parsed.methods()) {
                             String target = method.methodName().stringValue();
                             if ((name.endsWith("/StructureStart") && target.equals("placeInChunk"))
                                     || (name.endsWith("/RandomizedIntStateProvider") && target.equals("getState")))
