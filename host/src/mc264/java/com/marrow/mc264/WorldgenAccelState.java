@@ -36,6 +36,7 @@ public final class WorldgenAccelState {
     public static final boolean DISABLE_BIOME_SNAPSHOT;
     public static final boolean DISABLE_PALETTE_PACK;
     public static final boolean DISABLE_CLIMATE_RTREE;
+    public static final boolean DISABLE_HEIGHTMAP_PRIME;
 
     /** Dynamic activation gate; {@code false} by default on bare Marrow. */
     public static volatile boolean worldgenAccel = FORCE;
@@ -52,6 +53,9 @@ public final class WorldgenAccelState {
     public static final LongAdder climateFlatSearches = new LongAdder();
     public static final LongAdder climateMinDistHits = new LongAdder();
     public static final LongAdder climateFallbacks = new LongAdder();
+    public static final LongAdder heightmapPrimeCalls = new LongAdder();
+    public static final LongAdder heightmapSectionsSkipped = new LongAdder();
+    public static final LongAdder heightmapFastSections = new LongAdder();
 
     private static final AtomicBoolean STATS_PRINTED = new AtomicBoolean(false);
 
@@ -62,6 +66,7 @@ public final class WorldgenAccelState {
         DISABLE_PALETTE_PACK = all || disabled.contains("worldgen_palette_pack");
         DISABLE_CLIMATE_RTREE = all || disabled.contains("worldgen_climate_cache")
             || disabled.contains("worldgen_climate_rtree");
+        DISABLE_HEIGHTMAP_PRIME = all || disabled.contains("worldgen_heightmap_prime");
         if (STATS) {
             Thread hook = new Thread(WorldgenAccelState::printStatsOnce, "marrow-worldgen-accel-stats");
             hook.setDaemon(true);
@@ -103,6 +108,11 @@ public final class WorldgenAccelState {
         return !DISABLE_CLIMATE_RTREE && isActive();
     }
 
+    /** Returns {@code true} when section-outer {@code Heightmap.primeHeightmaps} is active. */
+    public static boolean isHeightmapPrimeEnabled() {
+        return !DISABLE_HEIGHTMAP_PRIME && isActive();
+    }
+
     /** Parses a comma-separated {@code marrow.accel.disable} list into lowercase trimmed tokens. */
     public static Set<String> parseDisableSet(String raw) {
         Set<String> out = new HashSet<>();
@@ -131,6 +141,9 @@ public final class WorldgenAccelState {
         climateFlatSearches.reset();
         climateMinDistHits.reset();
         climateFallbacks.reset();
+        heightmapPrimeCalls.reset();
+        heightmapSectionsSkipped.reset();
+        heightmapFastSections.reset();
     }
 
     /** Formats a single-line summary of current activation state and counters. */
@@ -147,7 +160,10 @@ public final class WorldgenAccelState {
             + ",fallback=" + packFallbacks.sum() + ")"
             + " climate(searches=" + climateFlatSearches.sum()
             + ",minDistHits=" + climateMinDistHits.sum()
-            + ",fallbacks=" + climateFallbacks.sum() + ")";
+            + ",fallbacks=" + climateFallbacks.sum() + ")"
+            + " heightmap(calls=" + heightmapPrimeCalls.sum()
+            + ",skipped=" + heightmapSectionsSkipped.sum()
+            + ",fast=" + heightmapFastSections.sum() + ")";
     }
 
     private static void printStatsOnce() {

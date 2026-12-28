@@ -41,11 +41,15 @@ public final class Mc264WorldgenAccelHooks {
         "net/minecraft/world/level/chunk/ChunkGenerator";
     public static final String CLS_PALETTED_CONTAINER =
         "net/minecraft/world/level/chunk/PalettedContainer";
+    public static final String CLS_HEIGHTMAP =
+        "net/minecraft/world/level/levelgen/Heightmap";
     public static final String CLS_CLIMATE_RTREE =
         "net/minecraft/world/level/biome/Climate$RTree";
 
     public static final String PACK_BRIDGE_INTERNAL =
         "com/marrow/hostcore/Mc264WorldgenAccelHooks$PackBridge";
+    public static final String HEIGHTMAP_BRIDGE_INTERNAL =
+        "com/marrow/hostcore/Mc264WorldgenAccelHooks$HeightmapBridge";
 
     static final String METHOD_CREATE_BIOMES_LAMBDA = "lambda$createBiomes$0";
     static final String DESC_CREATE_BIOMES_LAMBDA =
@@ -58,6 +62,10 @@ public final class Mc264WorldgenAccelHooks {
     static final String DESC_PACK =
         "(Lnet/minecraft/world/level/chunk/Strategy;)"
             + "Lnet/minecraft/world/level/chunk/PalettedContainerRO$PackedData;";
+
+    static final String METHOD_PRIME_HEIGHTMAPS = "primeHeightmaps";
+    static final String DESC_PRIME_HEIGHTMAPS =
+        "(Lnet/minecraft/world/level/chunk/ChunkAccess;Ljava/util/Set;)V";
 
     private static final String CLIMATE = "net/minecraft/world/level/biome/Climate$";
     public static final String CLS_CLIMATE_PARAMETER_LIST = CLIMATE + "ParameterList";
@@ -95,6 +103,10 @@ public final class Mc264WorldgenAccelHooks {
     private static final ClassDesc CD_RUNTIME = ClassDesc.ofInternalName(RUNTIME);
     private static final ClassDesc CD_PALETTED_CONTAINER =
         ClassDesc.ofInternalName(CLS_PALETTED_CONTAINER);
+    private static final ClassDesc CD_HEIGHTMAP =
+        ClassDesc.ofInternalName(CLS_HEIGHTMAP);
+    private static final ClassDesc CD_PREDICATE =
+        ClassDesc.ofInternalName("java/util/function/Predicate");
     private static final ClassDesc CD_PALETTED_DATA =
         ClassDesc.ofInternalName("net/minecraft/world/level/chunk/PalettedContainer$Data");
     private static final ClassDesc CD_STRATEGY =
@@ -111,6 +123,9 @@ public final class Mc264WorldgenAccelHooks {
         "(Lnet/minecraft/world/level/chunk/PalettedContainer;"
             + "Lnet/minecraft/world/level/chunk/Strategy;)"
             + "Lnet/minecraft/world/level/chunk/PalettedContainerRO$PackedData;");
+    private static final MethodTypeDesc MTD_TRY_PRIME_HEIGHTMAPS = MethodTypeDesc.ofDescriptor(
+        "(Lnet/minecraft/world/level/chunk/ChunkAccess;Ljava/util/Set;)Z");
+    private static final MethodTypeDesc MTD_SET_HEIGHT = MethodTypeDesc.ofDescriptor("(III)V");
     private static final MethodTypeDesc MTD_GET_CONFIG_FOR_SIZE = MethodTypeDesc.ofDescriptor(
         "(I)Lnet/minecraft/world/level/chunk/Configuration;");
     private static final MethodTypeDesc MTD_BITS_IN_STORAGE = MethodTypeDesc.ofDescriptor("()I");
@@ -124,9 +139,19 @@ public final class Mc264WorldgenAccelHooks {
     private static final Set<String> ALL_TARGETS = Set.of(
         CLS_CHUNK_GENERATOR,
         CLS_PALETTED_CONTAINER,
+        CLS_HEIGHTMAP,
         CLS_CLIMATE_PARAMETER_LIST, CLS_CLIMATE_RTREE, CLS_CLIMATE_RTREE_NODE,
         CLS_CLIMATE_RTREE_SUBTREE, CLS_CLIMATE_RTREE_LEAF
     );
+
+    /** Zero-reflection bridge injected onto {@code Heightmap} for section-outer heightmap priming. */
+    public interface HeightmapBridge {
+        /** Returns {@code this.isOpaque} ({@code Predicate<BlockState>}). */
+        Object marrow$isOpaque();
+
+        /** Calls {@code this.setHeight(x, z, y)}. */
+        void marrow$setHeight(int x, int z, int y);
+    }
 
     /**
      * Zero-reflection package-access bridge injected onto {@code PalettedContainer} so
@@ -180,6 +205,7 @@ public final class Mc264WorldgenAccelHooks {
         return switch (internalName) {
             case CLS_CHUNK_GENERATOR -> patchChunkGenerator(classBytes, eff);
             case CLS_PALETTED_CONTAINER -> patchPalettedContainer(classBytes, eff);
+            case CLS_HEIGHTMAP -> patchHeightmap(classBytes, eff);
             case CLS_CLIMATE_PARAMETER_LIST -> patchParameterList(classBytes, eff);
             case CLS_CLIMATE_RTREE, CLS_CLIMATE_RTREE_NODE, CLS_CLIMATE_RTREE_SUBTREE,
                 CLS_CLIMATE_RTREE_LEAF -> patchTreeBridge(internalName, classBytes, eff);
@@ -303,6 +329,74 @@ public final class Mc264WorldgenAccelHooks {
         return cf.transformClass(bridged, ClassTransform.transformingMethods(
             mm -> METHOD_PACK.equals(mm.methodName().stringValue())
                 && DESC_PACK.equals(mm.methodType().stringValue()),
+            MethodTransform.transformingCode(head)));
+    }
+
+    private static byte[] patchHeightmap(byte[] classBytes, ClassHierarchyResolver resolver) {
+        ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolver));
+        ClassModel model = cf.parse(classBytes);
+        if (hasInterface(model, HEIGHTMAP_BRIDGE_INTERNAL)) {
+            return null;
+        }
+        require(
+            hasInstanceField(model, "isOpaque", "Ljava/util/function/Predicate;"),
+            CLS_HEIGHTMAP,
+            "instance field isOpaque");
+        require(
+            hasMethod(model, "setHeight", "(III)V", false),
+            CLS_HEIGHTMAP,
+            "setHeight(III)V");
+        require(
+            hasMethod(model, METHOD_PRIME_HEIGHTMAPS, DESC_PRIME_HEIGHTMAPS, true),
+            CLS_HEIGHTMAP,
+            "static " + METHOD_PRIME_HEIGHTMAPS + DESC_PRIME_HEIGHTMAPS);
+
+        List<MethodSpec> bridgeMethods = List.of(
+            new MethodSpec(ACC_PUBLIC_SYNTHETIC, "marrow$isOpaque", "()Ljava/lang/Object;", cb -> {
+                cb.aload(0);
+                cb.getfield(CD_HEIGHTMAP, "isOpaque", CD_PREDICATE);
+                cb.areturn();
+            }),
+            new MethodSpec(ACC_PUBLIC_SYNTHETIC, "marrow$setHeight", "(III)V", cb -> {
+                cb.aload(0);
+                cb.iload(1);
+                cb.iload(2);
+                cb.iload(3);
+                cb.invokevirtual(CD_HEIGHTMAP, "setHeight", MTD_SET_HEIGHT);
+                cb.return_();
+            })
+        );
+        byte[] withBridge = ClassFileHooker.apply(
+            classBytes,
+            List.of(),
+            List.of(),
+            List.of(HEIGHTMAP_BRIDGE_INTERNAL),
+            bridgeMethods,
+            ClassFileHooker.offlineResolver(resolver));
+        ClassModel bridged = cf.parse(withBridge != null ? withBridge : classBytes);
+
+        CodeTransform head = new CodeTransform() {
+            @Override
+            public void atStart(CodeBuilder cb) {
+                Label skip = cb.newLabel();
+                cb.getstatic(CD_STATE, "worldgenAccel", ConstantDescs.CD_boolean);
+                cb.ifeq(skip);
+                cb.aload(0);
+                cb.aload(1);
+                cb.invokestatic(CD_RUNTIME, "tryPrimeHeightmaps", MTD_TRY_PRIME_HEIGHTMAPS);
+                cb.ifeq(skip);
+                cb.return_();
+                cb.labelBinding(skip);
+            }
+
+            @Override
+            public void accept(CodeBuilder cb, CodeElement el) {
+                cb.with(el);
+            }
+        };
+        return cf.transformClass(bridged, ClassTransform.transformingMethods(
+            mm -> METHOD_PRIME_HEIGHTMAPS.equals(mm.methodName().stringValue())
+                && DESC_PRIME_HEIGHTMAPS.equals(mm.methodType().stringValue()),
             MethodTransform.transformingCode(head)));
     }
 
