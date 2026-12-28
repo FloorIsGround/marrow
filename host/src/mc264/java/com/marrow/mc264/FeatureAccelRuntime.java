@@ -19,6 +19,7 @@ import java.util.Map;
 import java.util.WeakHashMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
@@ -136,6 +137,7 @@ public final class FeatureAccelRuntime {
      */
     static final class RegionLock {
         private static final int RADIUS = 2;
+        private static final long CLOSE_DRAIN_TIMEOUT_NANOS = TimeUnit.SECONDS.toNanos(30);
         private boolean closed;
         private final Executor executor;
         private final LongOpenHashSet busy = new LongOpenHashSet();
@@ -201,18 +203,40 @@ public final class FeatureAccelRuntime {
         }
 
         // A timeout fails generation instead of allowing an unsafe serial overlap.
-        synchronized boolean awaitIdle(long timeoutNanos) {
-            long deadline = System.nanoTime() + timeoutNanos;
-            boolean interrupted = false;
-            while (hasActiveOrWaiting()) {
-                try {
-                    if (timeoutNanos == 0) {
-                        wait();
-                    } else {
-                        long remaining = deadline - System.nanoTime();
-                        if (remaining <= 0) break;
-                        TimeUnit.NANOSECONDS.timedWait(this, remaining);
+        // Use ForkJoinPool.managedBlock so a 1-worker Util.backgroundExecutor() pool
+        // can compensate and drain queued jobs when ConsecutiveExecutor falls back to serial.
+        boolean awaitIdle(long timeoutNanos) {
+            boolean bounded = timeoutNanos != 0L;
+            long deadline = bounded ? System.nanoTime() + timeoutNanos : 0L;
+            var blocker = new ForkJoinPool.ManagedBlocker() {
+                @Override
+                public boolean isReleasable() {
+                    synchronized (RegionLock.this) {
+                        return !hasActiveOrWaiting()
+                            || (bounded && deadline - System.nanoTime() <= 0L);
                     }
+                }
+
+                @Override
+                public boolean block() throws InterruptedException {
+                    synchronized (RegionLock.this) {
+                        if (!hasActiveOrWaiting()) return true;
+                        if (!bounded) {
+                            RegionLock.this.wait();
+                        } else {
+                            long remaining = deadline - System.nanoTime();
+                            if (remaining <= 0L) return true;
+                            TimeUnit.NANOSECONDS.timedWait(RegionLock.this, remaining);
+                        }
+                        return !hasActiveOrWaiting()
+                            || (bounded && deadline - System.nanoTime() <= 0L);
+                    }
+                }
+            };
+            boolean interrupted = false;
+            while (!blocker.isReleasable()) {
+                try {
+                    ForkJoinPool.managedBlock(blocker);
                 } catch (InterruptedException ex) {
                     interrupted = true;
                 }
@@ -221,7 +245,11 @@ public final class FeatureAccelRuntime {
             return !hasActiveOrWaiting();
         }
 
-        void closeAndDrain() {
+        boolean closeAndDrain() {
+            return closeAndDrain(CLOSE_DRAIN_TIMEOUT_NANOS);
+        }
+
+        boolean closeAndDrain(long timeoutNanos) {
             List<Job<?>> cancelled;
             synchronized (this) {
                 closed = true;
@@ -230,7 +258,7 @@ public final class FeatureAccelRuntime {
                 blocked.clear();
             }
             for (var job : cancelled) job.result().cancel(false);
-            awaitIdle(0);
+            return awaitIdle(timeoutNanos);
         }
 
         // Drain rejected submissions iteratively, including during executor shutdown.

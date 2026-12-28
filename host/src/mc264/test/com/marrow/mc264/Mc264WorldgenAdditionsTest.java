@@ -2319,7 +2319,7 @@ public final class Mc264WorldgenAdditionsTest {
         private static final class MockRTree implements Mc264WorldgenAccelHooks.RTreeBridge {
             private final Object root;
             private final ThreadLocal<Object> last = new ThreadLocal<>();
-            private Object flat;
+            private volatile Object flat;
 
             MockRTree(List<Pair<Climate.ParameterPoint, Integer>> entries) {
                 List<Object> level = new ArrayList<>(entries.size());
