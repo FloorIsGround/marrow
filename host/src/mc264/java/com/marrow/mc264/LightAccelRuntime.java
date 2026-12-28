@@ -1304,7 +1304,7 @@ public final class LightAccelRuntime {
 
         LongOpenHashSet updatedSkyCols;
         int[] skyPropHeights;
-        final BlockPos.MutableBlockPos mp = new BlockPos.MutableBlockPos();
+        BlockPos.MutableBlockPos mp;
 
         EngineScratch() {
             Arrays.fill(secKey, Long.MIN_VALUE);
@@ -1396,6 +1396,9 @@ public final class LightAccelRuntime {
                 return nq;
             }
             int newLen = oldLen << 1;
+            if (newLen <= 0) {
+                throw new OutOfMemoryError("Light BFS decrease queue overflow");
+            }
             long[] nq = new long[newLen];
             int hi = decH & decMask;
             int first = oldLen - hi;
@@ -1435,6 +1438,9 @@ public final class LightAccelRuntime {
                 return nq;
             }
             int newLen = oldLen << 1;
+            if (newLen <= 0) {
+                throw new OutOfMemoryError("Light BFS increase queue overflow");
+            }
             long[] nq = new long[newLen];
             int hi = incH & incMask;
             int first = oldLen - hi;
@@ -1454,8 +1460,10 @@ public final class LightAccelRuntime {
             if (vsz == 0) return;
             if (incH == incT) {
                 if (vsz > incQ.length) {
+                    if (vsz > (1 << 30)) {
+                        throw new OutOfMemoryError("Light BFS increase queue overflow");
+                    }
                     int cap = Math.max(INITIAL_QUEUE_CAP, Integer.highestOneBit(vsz - 1) << 1);
-                    if (cap < vsz) cap = vsz;
                     incQ = new long[cap];
                     incMask = cap - 1;
                 }
@@ -1589,71 +1597,85 @@ public final class LightAccelRuntime {
             if (!(palObj instanceof Palette<?> pal)) {
                 return BLK_LOADED | BLK_HAS_EMIT;
             }
-            if (stoObj instanceof ZeroBitStorage) {
-                BlockState st = (BlockState) pal.valueFor(0);
-                int em = st.getLightEmission();
-                int damp = st.getLightDampening();
-                byte flags = (byte) (BLK_LOADED | (em > 0 ? BLK_HAS_EMIT : 0));
-                if (damp >= 15) {
-                    return (byte) (flags | BLK_ALL_OPAQUE);
-                }
-                if (damp == 0 && isEmptyShape(st)) {
-                    return (byte) (flags | BLK_ALL_AIR);
-                }
-                return flags;
-            }
-            if (!(stoObj instanceof SimpleBitStorage bits) || bits.getSize() != 4096
-                || !(pal instanceof LinearPalette<?> || pal instanceof HashMapPalette<?>)) {
-                return BLK_LOADED | BLK_HAS_EMIT;
-            }
-            int size = pal.getSize();
-            if (size < 1 || size > 256) {
-                return BLK_LOADED | BLK_HAS_EMIT;
-            }
-            if (bits.getBits() == 4 && size <= 16) {
-                long[] raw = bits.getRaw();
-                if (raw != null && raw.length == 256) {
-                    short[] pt = secPal;
-                    int base = s << 4;
-                    boolean anyEmit = false;
-                    boolean allOpaque = true;
-                    boolean allAirLike = true;
-                    for (int id = 0; id < size; id++) {
-                        BlockState st = (BlockState) pal.valueFor(id);
-                        int rawDamp = st.getLightDampening();
-                        int damp = Math.max(1, rawDamp);
-                        boolean emp = isEmptyShape(st);
-                        int em = st.getLightEmission();
-                        if (em > 0) anyEmit = true;
-                        if (rawDamp < 15) allOpaque = false;
-                        if (rawDamp != 0 || !emp) allAirLike = false;
-                        pt[base | id] = (short) (damp | (emp ? 16 : 0) | (em << 8));
+            try {
+                if (stoObj instanceof ZeroBitStorage) {
+                    BlockState st = (BlockState) pal.valueFor(0);
+                    if (st == null) {
+                        return BLK_LOADED | BLK_HAS_EMIT;
                     }
-                    for (int id = size; id < 16; id++) {
-                        pt[base | id] = (short) 15;
-                    }
-                    byte flags = (byte) (BLK_LOADED | (anyEmit ? BLK_HAS_EMIT : 0));
-                    if (allOpaque) {
-                        if (anyEmit) secRaw4[s] = raw;
+                    int em = Math.min(15, Math.max(0, st.getLightEmission()));
+                    int rawDamp = st.getLightDampening();
+                    byte flags = (byte) (BLK_LOADED | (em > 0 ? BLK_HAS_EMIT : 0));
+                    if (rawDamp >= 15) {
                         return (byte) (flags | BLK_ALL_OPAQUE);
                     }
-                    if (allAirLike) {
-                        if (anyEmit) secRaw4[s] = raw;
+                    if (rawDamp <= 0 && isEmptyShape(st)) {
                         return (byte) (flags | BLK_ALL_AIR);
                     }
-                    secRaw4[s] = raw;
                     return flags;
                 }
+                if (!(stoObj instanceof SimpleBitStorage bits) || bits.getSize() != 4096
+                    || !(pal instanceof LinearPalette<?> || pal instanceof HashMapPalette<?>)) {
+                    return BLK_LOADED | BLK_HAS_EMIT;
+                }
+                int size = pal.getSize();
+                if (size < 1 || size > 256) {
+                    return BLK_LOADED | BLK_HAS_EMIT;
+                }
+                if (bits.getBits() == 4 && size <= 16) {
+                    long[] raw = bits.getRaw();
+                    if (raw != null && raw.length == 256) {
+                        short[] pt = secPal;
+                        int base = s << 4;
+                        boolean anyEmit = false;
+                        boolean allOpaque = true;
+                        boolean allAirLike = true;
+                        for (int id = 0; id < size; id++) {
+                            BlockState st = (BlockState) pal.valueFor(id);
+                            if (st == null) {
+                                return BLK_LOADED | BLK_HAS_EMIT;
+                            }
+                            int rawDamp = st.getLightDampening();
+                            int damp = Math.min(15, Math.max(1, rawDamp));
+                            boolean emp = isEmptyShape(st);
+                            int em = Math.min(15, Math.max(0, st.getLightEmission()));
+                            if (em > 0) anyEmit = true;
+                            if (rawDamp < 15) allOpaque = false;
+                            if (rawDamp > 0 || !emp) allAirLike = false;
+                            pt[base | id] = (short) (damp | (emp ? 16 : 0) | (em << 8));
+                        }
+                        for (int id = size; id < 16; id++) {
+                            pt[base | id] = (short) -1;
+                        }
+                        byte flags = (byte) (BLK_LOADED | (anyEmit ? BLK_HAS_EMIT : 0));
+                        if (allOpaque) {
+                            if (anyEmit) secRaw4[s] = raw;
+                            return (byte) (flags | BLK_ALL_OPAQUE);
+                        }
+                        if (allAirLike) {
+                            if (anyEmit) secRaw4[s] = raw;
+                            return (byte) (flags | BLK_ALL_AIR);
+                        }
+                        secRaw4[s] = raw;
+                        return flags;
+                    }
+                }
+                boolean anyEmit = false;
+                boolean allOpaque = true;
+                for (int id = 0; id < size; id++) {
+                    BlockState st = (BlockState) pal.valueFor(id);
+                    if (st == null) {
+                        return BLK_LOADED | BLK_HAS_EMIT;
+                    }
+                    if (st.getLightEmission() > 0) anyEmit = true;
+                    if (st.getLightDampening() < 15) allOpaque = false;
+                }
+                byte flags = (byte) (BLK_LOADED | (anyEmit ? BLK_HAS_EMIT : 0));
+                return allOpaque ? (byte) (flags | BLK_ALL_OPAQUE) : flags;
+            } catch (RuntimeException ignored) {
+                secRaw4[s] = null;
+                return BLK_LOADED | BLK_HAS_EMIT;
             }
-            boolean anyEmit = false;
-            boolean allOpaque = true;
-            for (int id = 0; id < size; id++) {
-                BlockState st = (BlockState) pal.valueFor(id);
-                if (st.getLightEmission() > 0) anyEmit = true;
-                if (st.getLightDampening() < 15) allOpaque = false;
-            }
-            byte flags = (byte) (BLK_LOADED | (anyEmit ? BLK_HAS_EMIT : 0));
-            return allOpaque ? (byte) (flags | BLK_ALL_OPAQUE) : flags;
         }
 
         boolean faceShapeOccludes(VoxelShape s1, VoxelShape s2) {
@@ -1721,7 +1743,12 @@ public final class LightAccelRuntime {
             if (c instanceof ChunkAccess) {
                 return air;
             }
-            return c.getBlockState(mp.set(x, y, z));
+            BlockPos.MutableBlockPos pos = mp;
+            if (pos == null) {
+                pos = new BlockPos.MutableBlockPos();
+                mp = pos;
+            }
+            return c.getBlockState(pos.set(x, y, z));
         }
 
         private void addAroundBlockPos(LongSet affected, int x, int y, int z) {
@@ -1881,10 +1908,10 @@ public final class LightAccelRuntime {
             if (!nodes.isEmpty()) {
                 blockCheckNodes(sc, chunkSrc, updMap, cow, changed, affected, colsWithSrc, nodes, air, bedrock);
             }
-            if (sc.decH < sc.decT) {
+            if (sc.decH != sc.decT) {
                 steps += blockPropagateDecrease(sc, chunkSrc, updMap, cow, changed, affected, colsWithSrc, air, bedrock);
             }
-            if (sc.incH < sc.incT) {
+            if (sc.incH != sc.incT) {
                 steps += blockPropagateIncrease(sc, chunkSrc, updMap, cow, changed, affected, air, bedrock);
             }
         } finally {
@@ -1978,8 +2005,8 @@ public final class LightAccelRuntime {
                 long[] pRaw4 = sc.secRaw4[ps];
                 if (pRaw4 != null) {
                     propagateDecreaseInteriorRaw4(
-                        sc, affected, colsWithSrc, ps, pk, pBytes, pRaw4,
-                        psx, psz, px, py, pz, plx, ply, plz, entry, thr);
+                        sc, chunkSrc, affected, colsWithSrc, ps, pk, pBytes, pRaw4,
+                        psx, psy, psz, px, py, pz, plx, ply, plz, entry, thr, air, bedrock);
                     steps++;
                     continue;
                 }
@@ -2019,19 +2046,17 @@ public final class LightAccelRuntime {
                         if (em > 0) nEmpty = isEmptyShape(nSt);
                     } else if ((sc.secFlags[ns] & EngineScratch.BLK_HAS_EMIT) != 0) {
                         long[] raw4 = sc.secRaw4[ns];
-                        if (raw4 != null) {
-                            int id = (int) (raw4[((ny & 15) << 4) | (nz & 15)] >>> ((nx & 15) << 2)) & 15;
-                            int prop = sc.secPal[(ns << 4) | id];
+                        int prop = (raw4 != null)
+                            ? sc.secPal[(ns << 4) | ((int) (raw4[((ny & 15) << 4) | (nz & 15)] >>> ((nx & 15) << 2)) & 15)]
+                            : -1;
+                        if (prop >= 0) {
                             int rawEm = (prop >>> 8) & 15;
                             if (rawEm > 0 && colsWithSrc.contains(SectionPos.getZeroNode(nsx, nsz))) {
                                 em = rawEm;
                                 nEmpty = (prop & 16) != 0;
                             }
                         } else {
-                            LevelChunkSection nBlk = sc.secBlk[ns];
-                            BlockState nSt = (nBlk != null)
-                                ? (nBlk.hasOnlyAir() ? air : nBlk.getBlockState(nx & 15, ny & 15, nz & 15))
-                                : sc.getBlockState(chunkSrc, ns, nsx, nsy, nsz, nx, ny, nz, air, bedrock);
+                            BlockState nSt = sc.getBlockStateFallback(chunkSrc, ns, nsx, nsy, nsz, nx, ny, nz, air, bedrock);
                             em = fastGetEmission(chunkSrc, colsWithSrc, nPos, nsx, nsz, nSt, air);
                             if (em > 0) nEmpty = isEmptyShape(nSt);
                         }
@@ -2088,8 +2113,10 @@ public final class LightAccelRuntime {
     }
 
     private static void propagateDecreaseInteriorRaw4(
-        EngineScratch sc, LongSet affected, LongSet colsWithSrc, int ps, long pk, byte[] pBytes, long[] pRaw4,
-        int psx, int psz, int px, int py, int pz, int plx, int ply, int plz, long entry, int thr
+        EngineScratch sc, LightChunkGetter chunkSrc, LongSet affected, LongSet colsWithSrc,
+        int ps, long pk, byte[] pBytes, long[] pRaw4,
+        int psx, int psy, int psz, int px, int py, int pz, int plx, int ply, int plz,
+        long entry, int thr, BlockState air, BlockState bedrock
     ) {
         long[] decSkip = BfsConstants.DEC_SKIP_MASK;
         long[] incOnly = BfsConstants.INC_ONLY_MASK;
@@ -2111,15 +2138,23 @@ public final class LightAccelRuntime {
             if (nOld <= thr) {
                 int id = (int) (pRaw4[nLi >>> 4] >>> ((nLi & 15) << 2)) & 15;
                 int prop = secPal[pPalBase | id];
-                int rawEm = (prop >>> 8) & 15;
                 int em = 0;
-                if (rawEm > 0) {
-                    if (colChecked == 0) {
-                        colChecked = colsWithSrc.contains(SectionPos.getZeroNode(psx, psz)) ? 2 : 1;
+                boolean nEmpty = true;
+                if (prop >= 0) {
+                    int rawEm = (prop >>> 8) & 15;
+                    if (rawEm > 0) {
+                        if (colChecked == 0) {
+                            colChecked = colsWithSrc.contains(SectionPos.getZeroNode(psx, psz)) ? 2 : 1;
+                        }
+                        if (colChecked == 2) {
+                            em = rawEm;
+                            nEmpty = (prop & 16) != 0;
+                        }
                     }
-                    if (colChecked == 2) {
-                        em = rawEm;
-                    }
+                } else {
+                    BlockState nSt = sc.getBlockStateFallback(chunkSrc, ps, psx, psy, psz, nx, ny, nz, air, bedrock);
+                    em = fastGetEmission(chunkSrc, colsWithSrc, nPos, psx, psz, nSt, air);
+                    if (em > 0) nEmpty = isEmptyShape(nSt);
                 }
                 pBytes[bi] = (byte) ((nLi & 1) == 0 ? (oldByte & 0xF0) : (oldByte & 0x0F));
                 if (!noMark) {
@@ -2129,12 +2164,32 @@ public final class LightAccelRuntime {
                     sc.pushDec(nPos, decSkip[d] | nOld);
                 }
                 if (em > 0) {
-                    sc.pushInc(nPos, LightEngine.QueueEntry.increaseLightFromEmission(em, (prop & 16) != 0));
+                    sc.pushInc(nPos, LightEngine.QueueEntry.increaseLightFromEmission(em, nEmpty));
                 }
             } else {
                 sc.pushInc(nPos, incOnly[d] | nOld);
             }
         }
+    }
+
+    private static int fallbackInteriorProp(
+        EngineScratch sc, LightChunkGetter chunkSrc, int ps, int psx, int psy, int psz,
+        int nx, int ny, int nz, int d, int fromLvl, int nOld, BlockState air, BlockState bedrock
+    ) {
+        BlockState nSt = sc.getBlockStateFallback(chunkSrc, ps, psx, psy, psz, nx, ny, nz, air, bedrock);
+        if (nSt == air) {
+            return 1 | 16;
+        }
+        int damp = Math.min(15, Math.max(1, nSt.getLightDampening()));
+        if (fromLvl - damp <= nOld) {
+            return -1;
+        }
+        boolean nEmpty = isEmptyShape(nSt);
+        if (!nEmpty && sc.faceShapeOccludes(
+            Shapes.empty(), LightEngine.getOcclusionShape(nSt, BfsConstants.OPP_DIRS[d]))) {
+            return -1;
+        }
+        return damp | (nEmpty ? 16 : 0);
     }
 
     private static boolean isOccludedFromEmpty(
@@ -2193,12 +2248,21 @@ public final class LightAccelRuntime {
             if (maxNbr <= nOld) continue;
             int id = (int) (pRaw4[nLi >>> 4] >>> ((nLi & 15) << 2)) & 15;
             int prop = secPal[pPalBase | id];
-            int newLvl = fromLvl - (prop & 15);
-            if (newLvl <= nOld) continue;
-            boolean nEmpty = (prop & 16) != 0;
             int nx = px + DX[d], ny = py + DY[d], nz = pz + DZ[d];
-            if (!nEmpty && isOccludedFromEmpty(sc, chunkSrc, ps, psx, psy, psz, nx, ny, nz, d, air, bedrock)) {
-                continue;
+            int newLvl;
+            boolean nEmpty;
+            if (prop >= 0) {
+                newLvl = fromLvl - (prop & 15);
+                if (newLvl <= nOld) continue;
+                nEmpty = (prop & 16) != 0;
+                if (!nEmpty && isOccludedFromEmpty(sc, chunkSrc, ps, psx, psy, psz, nx, ny, nz, d, air, bedrock)) {
+                    continue;
+                }
+            } else {
+                prop = fallbackInteriorProp(sc, chunkSrc, ps, psx, psy, psz, nx, ny, nz, d, fromLvl, nOld, air, bedrock);
+                if (prop < 0) continue;
+                newLvl = fromLvl - (prop & 15);
+                nEmpty = (prop & 16) != 0;
             }
             pBytes[bi] = (byte) ((nLi & 1) == 0 ? ((oldByte & 0xF0) | newLvl) : ((oldByte & 0x0F) | (newLvl << 4)));
             if (!noMark) {
@@ -2220,8 +2284,10 @@ public final class LightAccelRuntime {
         if (vsz == 0) return;
         if (sc.incH == sc.incT) {
             if (vsz > sc.incQ.length) {
+                if (vsz > (1 << 30)) {
+                    throw new OutOfMemoryError("Light BFS increase queue overflow");
+                }
                 int cap = Math.max(EngineScratch.INITIAL_QUEUE_CAP, Integer.highestOneBit(vsz - 1) << 1);
-                if (cap < vsz) cap = vsz;
                 sc.incQ = new long[cap];
                 sc.incMask = cap - 1;
             }
@@ -2371,9 +2437,10 @@ public final class LightAccelRuntime {
                         continue;
                     } else {
                         long[] raw4 = sc.secRaw4[ns];
-                        if (raw4 != null) {
-                            int id = (int) (raw4[((ny & 15) << 4) | (nz & 15)] >>> ((nx & 15) << 2)) & 15;
-                            int prop = sc.secPal[(ns << 4) | id];
+                        int prop = (raw4 != null)
+                            ? sc.secPal[(ns << 4) | ((int) (raw4[((ny & 15) << 4) | (nz & 15)] >>> ((nx & 15) << 2)) & 15)]
+                            : -1;
+                        if (prop >= 0) {
                             newLvl = fromLvl - (prop & 15);
                             if (newLvl <= nOld) continue;
                             nEmpty = (prop & 16) != 0;
@@ -2861,10 +2928,10 @@ public final class LightAccelRuntime {
             if (!nodes.isEmpty()) {
                 skyCheckNodes(sc, chunkSrc, updMap, cow, changed, affected, colsWithSrc, topSecs, curLowestSecY, nodes);
             }
-            if (sc.decH < sc.decT) {
+            if (sc.decH != sc.decT) {
                 steps += skyPropagateDecrease(sc, updMap, cow, changed, affected, curLowestSecY);
             }
-            if (sc.incH < sc.incT) {
+            if (sc.incH != sc.incT) {
                 steps += skyPropagateIncrease(
                     sc, chunkSrc, updMap, cow, changed, affected, curLowestSecY, BlockHolder.AIR, BlockHolder.BEDROCK);
             }
@@ -3181,7 +3248,7 @@ public final class LightAccelRuntime {
                 int emptyBelow = (ply == 0 && (plx == 0 || plx == 15 || plz == 0 || plz == 15))
                     ? countEmptyBelow(sc, updMap, cow, curLowestSecY, psx, psy, psz)
                     : 0;
-                // countEmptyBelow probes (psx, psy - k, psz) which can alias/evict slot ps for even k.
+                // countEmptyBelow probes (psx, psy - k, psz) which can alias/evict slot ps when k % 8 == 0.
                 if (emptyBelow != 0 && sc.secKey[ps] != pk) {
                     ps = sc.fetchSec(updMap, cow, psx, psy, psz);
                     pDl = sc.secDl[ps];
@@ -3229,9 +3296,10 @@ public final class LightAccelRuntime {
                         continue;
                     } else {
                         long[] raw4 = sc.secRaw4[ns];
-                        if (raw4 != null) {
-                            int id = (int) (raw4[((ny & 15) << 4) | (nz & 15)] >>> ((nx & 15) << 2)) & 15;
-                            int prop = sc.secPal[(ns << 4) | id];
+                        int prop = (raw4 != null)
+                            ? sc.secPal[(ns << 4) | ((int) (raw4[((ny & 15) << 4) | (nz & 15)] >>> ((nx & 15) << 2)) & 15)]
+                            : -1;
+                        if (prop >= 0) {
                             newLvl = fromLvl - (prop & 15);
                             if (newLvl <= nOld) continue;
                             nEmpty = (prop & 16) != 0;
