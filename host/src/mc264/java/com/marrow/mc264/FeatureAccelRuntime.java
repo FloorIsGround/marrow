@@ -1,27 +1,42 @@
 package com.marrow.mc264;
 
+import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.Mc264FeatureAccelHooks.FeaturePaletteBridge;
 import com.marrow.hostcore.Mc264FeatureAccelHooks.FeaturePaletteDataBridge;
 import com.marrow.hostcore.Mc264FeatureAccelHooks.RegionCacheBridge;
 import it.unimi.dsi.fastutil.ints.IntSet;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.lang.ref.WeakReference;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.HashMap;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.function.Supplier;
+import net.minecraft.SharedConstants;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderSet;
 import net.minecraft.core.Registry;
 import net.minecraft.core.SectionPos;
+import net.minecraft.server.level.GenerationChunkHolder;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.WorldGenRegion;
 import net.minecraft.util.BitStorage;
 import net.minecraft.util.Mth;
 import net.minecraft.util.RandomSource;
 import net.minecraft.util.SimpleBitStorage;
+import net.minecraft.util.StaticCache2D;
+import net.minecraft.util.Util;
 import net.minecraft.world.level.WorldGenLevel;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.FeatureSorter;
@@ -32,8 +47,12 @@ import net.minecraft.world.level.chunk.HashMapPalette;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.LinearPalette;
 import net.minecraft.world.level.chunk.Palette;
+import net.minecraft.world.level.chunk.ProtoChunk;
 import net.minecraft.world.level.chunk.SingleValuePalette;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
+import net.minecraft.world.level.chunk.status.ChunkStep;
+import net.minecraft.world.level.chunk.status.WorldGenContext;
+import net.minecraft.world.level.levelgen.blending.Blender;
 import net.minecraft.world.level.levelgen.feature.BlockReplacement;
 import net.minecraft.world.level.levelgen.feature.OreFeature;
 import net.minecraft.world.level.levelgen.placement.PlacedFeature;
@@ -57,9 +76,212 @@ public final class FeatureAccelRuntime {
 
     private FeatureAccelRuntime() {}
 
-    /** Clears all cached decoration maps on server stop or adapter uninstall. */
-    public static synchronized void clearCaches() {
-        STRUCTURE_GROUPS.clear();
+    // A queued closure captures its level. Weak values prevent a path back to the weak key.
+    // Running and dispatched jobs keep the lock alive until the queue drains.
+    private static final WeakHashMap<ServerLevel, WeakReference<RegionLock>> locks = new WeakHashMap<>();
+
+    private static RegionLock lockFor(ServerLevel level, boolean create) {
+        synchronized (locks) {
+            var ref = locks.get(level);
+            RegionLock lock = ref == null ? null : ref.get();
+            if (create && lock == null) {
+                lock = new RegionLock(Util.backgroundExecutor());
+                locks.put(level, new WeakReference<>(lock));
+            }
+            return lock;
+        }
+    }
+
+    public static CompletableFuture<ChunkAccess> tryGenerateFeaturesParallel(
+            WorldGenContext context, ChunkStep step, StaticCache2D<GenerationChunkHolder> cache,
+            ChunkAccess chunk) {
+        var adapter = Mc264Adapter.active();
+        var runtime = adapter == null ? null : adapter.runtime();
+        long mask = runtime == null ? 0L : runtime.activeHooksMask();
+        boolean extHooks = runtime != null && runtime.hasActiveExtHooks();
+        if (!canDispatch(mask, extHooks)) {
+            // ConsecutiveExecutor serializes admissions. Drain before handing control back to vanilla.
+            RegionLock existing = lockFor(context.level(), false);
+            if (existing != null && !existing.awaitIdle(TimeUnit.MINUTES.toNanos(1))) {
+                return CompletableFuture.failedFuture(new TimeoutException("Parallel FEATURES did not drain"));
+            }
+            if (FeatureAccelState.STATS) FeatureAccelState.parallelSerialFallbacks.increment();
+            return null;
+        }
+
+        var pos = chunk.getPos();
+        return lockFor(context.level(), true).submit(pos.x(), pos.z(), () -> {
+            if (chunk instanceof ProtoChunk proto) proto.setNoiseBiomeChunk(null);
+            var level = context.level();
+            var region = new WorldGenRegion(level, cache, step, chunk);
+            if (!SharedConstants.DEBUG_DISABLE_FEATURES)
+                Mc264StagedChunkGen.onGenerateFeaturesApplyBiomeDecoration(context.generator(),
+                        region, chunk, level.structureManager().forWorldGenRegion(region));
+            Blender.generateBorderTicks(region, chunk);
+            return chunk;
+        });
+    }
+
+    static boolean canDispatch(long mask, boolean extHooks) {
+        // FeaturePlace shares the extension activation bit with other extended hooks.
+        return FeatureAccelState.isParallelFeaturesEnabled() && !extHooks
+            && (mask & HostAbi.HOOK_CHUNK_DECORATE) == 0;
+    }
+
+    /**
+     * FEATURES has blockStateWriteRadius(1), a 3x3 write zone. OreFeature.checkAirExposure
+     * reads one block beyond it, so reserve a one-chunk read halo too. Radius 2 (5x5)
+     * requires |dx| or |dz| >= 5, avoiding concurrent LevelChunkSection.acquire() and
+     * PalettedContainer ThreadingDetector failures.
+     */
+    static final class RegionLock {
+        private static final int RADIUS = 2;
+        private boolean closed;
+        private final Executor executor;
+        private final LongOpenHashSet busy = new LongOpenHashSet();
+        private final LongOpenHashSet blocked = new LongOpenHashSet();
+        private final List<Job<?>> waiting = new LinkedList<>();
+
+        RegionLock(Executor executor) {
+            this.executor = executor;
+        }
+
+        private record Job<T>(long[] cells, Supplier<T> work, CompletableFuture<T> result) {}
+
+        <T> CompletableFuture<T> submit(int x, int z, Supplier<T> work) {
+            int side = 2 * RADIUS + 1;
+            long[] cells = new long[side * side];
+            int i = 0;
+            for (int dx = -RADIUS; dx <= RADIUS; dx++)
+                for (int dz = -RADIUS; dz <= RADIUS; dz++)
+                    cells[i++] = ((long) (x + dx) << 32) | Integer.toUnsignedLong(z + dz);
+            var job = new Job<>(cells, work, new CompletableFuture<T>());
+            if (FeatureAccelState.STATS) FeatureAccelState.parallelTasks.increment();
+            synchronized (this) {
+                if (closed) {
+                    job.result().cancel(false);
+                    return job.result();
+                }
+                if (!claim(job)) {
+                    waiting.add(job);
+                    for (long cell : cells) blocked.add(cell);
+                    if (FeatureAccelState.STATS) FeatureAccelState.parallelWaitQueued.increment();
+                    return job.result();
+                }
+            }
+            dispatch(new ArrayDeque<>(List.of(job)));
+            return job.result();
+        }
+
+        private boolean claim(Job<?> job) {
+            for (long cell : job.cells()) if (busy.contains(cell) || blocked.contains(cell)) return false;
+            for (long cell : job.cells()) busy.add(cell);
+            return true;
+        }
+
+        private synchronized void release(Job<?> job, Deque<Job<?>> ready) {
+            for (long cell : job.cells()) busy.remove(cell);
+            blocked.clear();
+            for (var it = waiting.iterator(); it.hasNext();) {
+                var next = it.next();
+                if (next.result().isCancelled()) {
+                    it.remove();
+                } else if (claim(next)) {
+                    it.remove();
+                    ready.add(next);
+                } else {
+                    for (long cell : next.cells()) blocked.add(cell);
+                }
+            }
+            if (busy.isEmpty()) notifyAll();
+        }
+
+        synchronized boolean hasActiveOrWaiting() {
+            return !busy.isEmpty() || !waiting.isEmpty();
+        }
+
+        // A timeout fails generation instead of allowing an unsafe serial overlap.
+        synchronized boolean awaitIdle(long timeoutNanos) {
+            long deadline = System.nanoTime() + timeoutNanos;
+            boolean interrupted = false;
+            while (hasActiveOrWaiting()) {
+                try {
+                    if (timeoutNanos == 0) {
+                        wait();
+                    } else {
+                        long remaining = deadline - System.nanoTime();
+                        if (remaining <= 0) break;
+                        TimeUnit.NANOSECONDS.timedWait(this, remaining);
+                    }
+                } catch (InterruptedException ex) {
+                    interrupted = true;
+                }
+            }
+            if (interrupted) Thread.currentThread().interrupt();
+            return !hasActiveOrWaiting();
+        }
+
+        void closeAndDrain() {
+            List<Job<?>> cancelled;
+            synchronized (this) {
+                closed = true;
+                cancelled = List.copyOf(waiting);
+                waiting.clear();
+                blocked.clear();
+            }
+            for (var job : cancelled) job.result().cancel(false);
+            awaitIdle(0);
+        }
+
+        // Drain rejected submissions iteratively, including during executor shutdown.
+        private void dispatch(Deque<Job<?>> ready) {
+            while (!ready.isEmpty()) {
+                var job = ready.remove();
+                try {
+                    executor.execute(() -> run(job));
+                } catch (Throwable failure) {
+                    release(job, ready);
+                    job.result().completeExceptionally(failure);
+                }
+            }
+        }
+
+        private <T> void run(Job<T> job) {
+            T value;
+            try {
+                try {
+                    if (job.result().isCancelled()) return;
+                    value = job.work().get();
+                } finally {
+                    Deque<Job<?>> ready = new ArrayDeque<>();
+                    release(job, ready);
+                    dispatch(ready);
+                }
+            } catch (Throwable failure) {
+                job.result().completeExceptionally(failure);
+                return;
+            }
+            job.result().complete(value);
+        }
+    }
+
+    /** Clears all cached decoration maps and drains active parallel region locks on server stop or uninstall. */
+    public static void clearCaches() {
+        List<RegionLock> toDrain;
+        synchronized (locks) {
+            toDrain = new ArrayList<>(locks.size());
+            for (var ref : locks.values()) {
+                RegionLock lock = ref.get();
+                if (lock != null) toDrain.add(lock);
+            }
+            locks.clear();
+        }
+        for (RegionLock lock : toDrain) {
+            lock.closeAndDrain();
+        }
+        synchronized (STRUCTURE_GROUPS) {
+            STRUCTURE_GROUPS.clear();
+        }
         synchronized (FEATURE_INDICES) {
             FEATURE_INDICES.clear();
         }
@@ -207,22 +429,24 @@ public final class FeatureAccelRuntime {
     }
 
     /** Returns an unmodifiable map grouping {@code reg}'s structures by {@code step().ordinal()}. */
-    public static synchronized Map<Integer, List<Structure>> structures(Registry<Structure> reg) {
-        Map<Integer, List<Structure>> cached = STRUCTURE_GROUPS.get(reg);
-        if (cached != null) {
-            return cached;
+    public static Map<Integer, List<Structure>> structures(Registry<Structure> reg) {
+        synchronized (STRUCTURE_GROUPS) {
+            Map<Integer, List<Structure>> cached = STRUCTURE_GROUPS.get(reg);
+            if (cached != null) {
+                return cached;
+            }
+            Map<Integer, List<Structure>> built = new HashMap<>();
+            for (Structure structure : reg) {
+                built.computeIfAbsent(structure.step().ordinal(), k -> new ArrayList<>()).add(structure);
+            }
+            Map<Integer, List<Structure>> frozen = new HashMap<>(built.size() * 2);
+            for (Map.Entry<Integer, List<Structure>> e : built.entrySet()) {
+                frozen.put(e.getKey(), List.copyOf(e.getValue()));
+            }
+            Map<Integer, List<Structure>> result = Collections.unmodifiableMap(frozen);
+            STRUCTURE_GROUPS.put(reg, result);
+            return result;
         }
-        Map<Integer, List<Structure>> built = new HashMap<>();
-        for (Structure structure : reg) {
-            built.computeIfAbsent(structure.step().ordinal(), k -> new ArrayList<>()).add(structure);
-        }
-        Map<Integer, List<Structure>> frozen = new HashMap<>(built.size() * 2);
-        for (Map.Entry<Integer, List<Structure>> e : built.entrySet()) {
-            frozen.put(e.getKey(), List.copyOf(e.getValue()));
-        }
-        Map<Integer, List<Structure>> result = Collections.unmodifiableMap(frozen);
-        STRUCTURE_GROUPS.put(reg, result);
-        return result;
     }
 
     private static final class StepCache extends WeakReference<FeatureSorter.StepFeatureData> {

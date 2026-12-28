@@ -7,8 +7,11 @@ import java.util.Set;
 import java.util.concurrent.atomic.LongAdder;
 
 /**
- * Runtime gates and startup ablation switches for the opt-in single-threaded
- * {@code ChunkStatus.FEATURES} accelerator.
+ * Runtime gates and startup ablation switches for the opt-in
+ * {@code ChunkStatus.FEATURES} accelerator. Parallel dispatch changes cross-chunk decoration
+ * order relative to vanilla's serial ConsecutiveExecutor. Overlapping 3x3 writes can be
+ * schedule-dependent, so parallelism requires -Dmarrow.accel.features.parallel=true
+ * at startup and is disabled under vanilla_parity.
  *
  * <p>Disabled by default on bare Marrow. Enable with {@code -Dmarrow.accel.features=true} or
  * {@code -Dmarrow.accel.force=true}; ablate individual paths via
@@ -20,6 +23,11 @@ public final class FeatureAccelState {
     public static volatile boolean featureAccel = FORCE;
     public static final boolean STATS = Boolean.getBoolean("marrow.accel.stats");
 
+    public static final boolean FORCE_PARALLEL = Boolean.getBoolean("marrow.accel.features.parallel");
+    public static volatile boolean parallelFeatures = FORCE_PARALLEL;
+    static final LongAdder parallelTasks = new LongAdder();
+    static final LongAdder parallelWaitQueued = new LongAdder();
+    static final LongAdder parallelSerialFallbacks = new LongAdder();
     static final LongAdder regionLookups = new LongAdder();
     static final LongAdder veins = new LongAdder();
     static final LongAdder merges = new LongAdder();
@@ -42,13 +50,26 @@ public final class FeatureAccelState {
                     () -> System.err.println(
                         "[marrow] features regionLookups=" + regionLookups.sum()
                             + " veins=" + veins.sum()
-                            + " merges=" + merges.sum()),
+                            + " merges=" + merges.sum()
+                            + " parallelTasks=" + parallelTasks.sum()
+                            + " parallelWaitQueued=" + parallelWaitQueued.sum()
+                            + " parallelSerialFallbacks=" + parallelSerialFallbacks.sum()),
                     "marrow-feature-accel-stats");
                 Runtime.getRuntime().addShutdownHook(hook);
             } catch (IllegalStateException ignored) {
                 // JVM shutdown is already in progress.
             }
         }
+    }
+
+    private static final boolean PARALLEL_ENABLED = allowsParallel(DISABLED);
+
+    static boolean allowsParallel(Set<String> disabled) {
+        return !disabled.contains("all") && !disabled.contains("features") && !disabled.contains("feature_parallel");
+    }
+
+    public static boolean isParallelFeaturesEnabled() {
+        return parallelFeatures && PARALLEL_ENABLED && !PerfAccelConfig.isVesselMasterOrParityDisabled();
     }
 
     private FeatureAccelState() {}
