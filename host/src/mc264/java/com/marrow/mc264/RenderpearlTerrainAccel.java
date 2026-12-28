@@ -1,17 +1,23 @@
 package com.marrow.mc264;
 
 import com.google.common.collect.ImmutableMap;
+import com.marrow.bridge.MarrowPalettedContainerAccess;
 import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.Mc264TerrainHooks.MetaHolder;
+import com.marrow.hostcore.Mc264TerrainHooks.RegionAccess;
+import com.marrow.hostcore.Mc264TerrainHooks.SectionCopyAccess;
 import com.marrow.hostcore.Mc264TerrainHooks.UberTagHolder;
+import com.marrow.hostcore.Mc264TerrainHooks.WeightedVariantsAccess;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.ByteBufferBuilder;
 import com.mojang.blaze3d.vertex.CompactVectorArray;
 import com.mojang.blaze3d.vertex.MeshData;
+import com.mojang.blaze3d.vertex.QuadInstance;
 import com.mojang.blaze3d.vertex.SectionBufferBuilder;
 import com.mojang.blaze3d.vertex.StagingBuffer;
 import com.mojang.blaze3d.vertex.TlsfAllocator;
 import com.mojang.blaze3d.vertex.UberGpuBuffer;
+import com.mojang.blaze3d.vertex.VertexSorting;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
 import com.mojang.renderpearl.api.commands.GpuFence;
@@ -22,6 +28,7 @@ import com.mojang.renderpearl.api.textures.GpuTextureView;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap;
+import it.unimi.dsi.fastutil.objects.Reference2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet;
 import java.io.FileDescriptor;
 import java.io.FileOutputStream;
@@ -30,6 +37,8 @@ import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
+import java.lang.ref.SoftReference;
+import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -46,24 +55,45 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import net.minecraft.CrashReport;
+import net.minecraft.CrashReportCategory;
+import net.minecraft.CrashReportUtil;
+import net.minecraft.ReportedException;
 import net.minecraft.client.CloudStatus;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.SectionUpdateTracker;
+import net.minecraft.client.color.block.BlockColors;
+import net.minecraft.client.color.block.BlockTintSource;
+import net.minecraft.client.model.geom.builders.UVPair;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.DynamicGpuData;
 import net.minecraft.client.renderer.GameRenderer;
 import net.minecraft.client.renderer.LevelRenderer;
 import net.minecraft.client.renderer.MappableRingBuffer;
+import net.minecraft.client.renderer.SectionBufferBuilderPack;
 import net.minecraft.client.renderer.block.BlockAndTintGetter;
+import net.minecraft.client.renderer.block.BlockModelLighter;
+import net.minecraft.client.renderer.block.BlockQuadOutput;
+import net.minecraft.client.renderer.block.BlockStateModelSet;
 import net.minecraft.client.renderer.block.FluidModel;
+import net.minecraft.client.renderer.block.FluidRenderer;
 import net.minecraft.client.renderer.block.FluidStateModelSet;
+import net.minecraft.client.renderer.block.ModelBlockRenderer;
+import net.minecraft.client.renderer.block.dispatch.BlockStateModel;
+import net.minecraft.client.renderer.block.dispatch.BlockStateModelPart;
+import net.minecraft.client.renderer.block.dispatch.SingleVariant;
+import net.minecraft.client.renderer.block.dispatch.WeightedVariants;
 import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
 import net.minecraft.client.renderer.chunk.ChunkSectionsToRender;
 import net.minecraft.client.renderer.chunk.CompiledSectionMesh;
 import net.minecraft.client.renderer.chunk.RenderRegionCache;
+import net.minecraft.client.renderer.chunk.RenderSectionRegion;
 import net.minecraft.client.renderer.chunk.SectionCompiler;
+import net.minecraft.client.renderer.chunk.SectionCopy;
 import net.minecraft.client.renderer.chunk.SectionMesh;
 import net.minecraft.client.renderer.chunk.SectionRenderDispatcher;
+import net.minecraft.client.renderer.chunk.VisGraph;
+import net.minecraft.client.renderer.chunk.VisibilitySet;
 import net.minecraft.client.renderer.fog.FogData;
 import net.minecraft.client.renderer.state.OptionsRenderState;
 import net.minecraft.client.renderer.state.level.CameraEntityRenderState;
@@ -78,22 +108,42 @@ import net.minecraft.client.renderer.texture.TextureManager;
 import net.minecraft.client.resources.model.geometry.BakedQuad;
 import net.minecraft.client.resources.model.sprite.Material;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.core.SectionPos;
 import net.minecraft.util.ARGB;
 import net.minecraft.util.LightCoordsUtil;
 import net.minecraft.util.Mth;
+import net.minecraft.util.RandomSource;
+import net.minecraft.util.SimpleBitStorage;
 import net.minecraft.util.Util;
+import net.minecraft.util.ZeroBitStorage;
+import net.minecraft.util.random.Weighted;
+import net.minecraft.util.random.WeightedList;
 import net.minecraft.world.level.BlockAndLightGetter;
+import net.minecraft.world.level.CardinalLighting;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.HalfTransparentBlock;
+import net.minecraft.world.level.block.LeavesBlock;
 import net.minecraft.world.level.block.RenderShape;
+import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.HashMapPalette;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.chunk.LinearPalette;
+import net.minecraft.world.level.chunk.Palette;
+import net.minecraft.world.level.chunk.PalettedContainer;
+import net.minecraft.world.level.chunk.SingleValuePalette;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.material.Fluid;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.Shapes;
+import net.minecraft.world.phys.shapes.VoxelShape;
 import org.joml.Matrix4f;
 import org.joml.Matrix4fc;
+import org.joml.Vector3f;
 import org.joml.Vector3fc;
 import org.lwjgl.system.MemoryUtil;
 
@@ -168,6 +218,21 @@ public final class RenderpearlTerrainAccel {
     public static final boolean DISABLE_TERRAIN_SHADER = DISABLED.contains("terrain_shader");
     /** Ablation flag: {@code fast_compile}. */
     public static final boolean DISABLE_FAST_COMPILE = DISABLED.contains("fast_compile");
+    /** Ablation flag: {@code section_loop} (also disabled by {@code fast_compile} / {@code all}). */
+    public static final boolean DISABLE_SECTION_LOOP =
+        DISABLE_FAST_COMPILE || DISABLED.contains("section_loop") || DISABLED.contains("all");
+    /** Ablation flag: {@code region_cache} (also disabled by {@code fast_compile} / {@code all}). */
+    public static final boolean DISABLE_REGION_CACHE =
+        DISABLE_FAST_COMPILE || DISABLED.contains("region_cache") || DISABLED.contains("all");
+    /** Ablation flag: {@code model_cull_skip} (also disabled by {@code fast_compile} / {@code all}). */
+    public static final boolean DISABLE_MODEL_CULL_SKIP =
+        DISABLE_FAST_COMPILE || DISABLED.contains("model_cull_skip") || DISABLED.contains("all");
+    /** Ablation flag: {@code fluid_fast} (also disabled by {@code fast_compile} / {@code all}). */
+    public static final boolean DISABLE_FLUID_FAST =
+        DISABLE_FAST_COMPILE || DISABLED.contains("fluid_fast") || DISABLED.contains("all");
+    /** Ablation flag: {@code fast_ao} (also disabled by {@code fast_compile} / {@code all}). */
+    public static final boolean DISABLE_FAST_AO =
+        DISABLE_FAST_COMPILE || DISABLED.contains("fast_ao") || DISABLED.contains("all");
     /** Ablation flag: {@code dirty_scan}. */
     public static final boolean DISABLE_DIRTY_SCAN = DISABLED.contains("dirty_scan");
     /** Ablation flag: {@code heap_size}. */
@@ -376,6 +441,13 @@ public final class RenderpearlTerrainAccel {
     private static final AtomicLong STAT_COMPACT_QUADS_CLAMPED = new AtomicLong();
     private static final AtomicLong STAT_LIGHT_HITS = new AtomicLong();
     private static final AtomicLong STAT_LIGHT_MISSES = new AtomicLong();
+    private static final AtomicLong STAT_FAST_COMPILES = new AtomicLong();
+    private static final AtomicLong STAT_EMPTY_SECTIONS_SKIPPED = new AtomicLong();
+    private static final AtomicLong STAT_SOLID_SECTIONS_SKIPPED = new AtomicLong();
+    private static final AtomicLong STAT_BURIED_BLOCKS_SKIPPED = new AtomicLong();
+    private static final AtomicLong STAT_BURIED_FLUIDS_SKIPPED = new AtomicLong();
+    private static final AtomicLong STAT_FAST_AO_HITS = new AtomicLong();
+    private static final AtomicLong STAT_FAST_AO_FALLBACKS = new AtomicLong();
     private static final AtomicBoolean STATS_PRINTED = new AtomicBoolean();
 
     static {
@@ -475,8 +547,11 @@ public final class RenderpearlTerrainAccel {
         bumpMeshUploadEpoch();
     }
 
+    private static volatile int compileCacheEpoch;
+
     /** Invalidates cached draw lists and dirty-scan state on level/geometry reset. */
     public static void onLevelReset() {
+        compileCacheEpoch++;
         bumpVisibleSectionsEpoch();
         bumpMeshUploadEpoch();
         bumpDirtyMutationEpoch();
@@ -555,7 +630,7 @@ public final class RenderpearlTerrainAccel {
                 + "quads(total=%d,drawn=%d,bucketCulled=%d,%.1f%%,occCulled=%d,unassigned=%d,unbucketed=%d) cmds=%d groups=%d "
                 + "last(vis=%d,frustum=%d,fog=%d,occ=%d/%dq/%db,quads=%d,culled=%d/%.1f%%,unassigned=%d,cmds=%d,groups=%d) "
                 + "uploads(skip=%d,run=%d) dirtyScan(skip=%d,def=%d,full=%d) resort(skip=%d,run=%d) "
-                + "compile(sec=%d,bucketed=%d,compactQuads=%d,clamped=%d,lightHit=%.1f%%) "
+                + "compile(sec=%d,fast=%d,emptySkip=%d,solidSkip=%d,buriedBlk=%d,buriedFld=%d,aoFast=%d/%d,bucketed=%d,compactQuads=%d,clamped=%d,lightHit=%.1f%%) "
                 + "heaps(v=%dMiB,i=%dMiB,stg=%dMiB) animSprites=%d disabled=%s",
             terrainRebuildEnabled, terrainDrawEnabled, TerrainShaderAccel.compactQuadActive,
             TerrainShaderAccel.terrainMvpActive,
@@ -575,7 +650,11 @@ public final class RenderpearlTerrainAccel {
             statUploadsSkipped, statUploadsRun,
             statDirtyScansSkipped, statDirtyScansDeferredOnly, statDirtyScansFull,
             statResortsSkipped, statResortsRun,
-            STAT_SECTIONS_COMPILED.get(), STAT_LAYERS_BUCKETED.get(),
+            STAT_SECTIONS_COMPILED.get(), STAT_FAST_COMPILES.get(),
+            STAT_EMPTY_SECTIONS_SKIPPED.get(), STAT_SOLID_SECTIONS_SKIPPED.get(),
+            STAT_BURIED_BLOCKS_SKIPPED.get(), STAT_BURIED_FLUIDS_SKIPPED.get(),
+            STAT_FAST_AO_HITS.get(), STAT_FAST_AO_FALLBACKS.get(),
+            STAT_LAYERS_BUCKETED.get(),
             STAT_COMPACT_QUADS_WRITTEN.get(), STAT_COMPACT_QUADS_CLAMPED.get(), lightHitPct,
             statLastVertexHeapBytes >>> 20, statLastIndexHeapBytes >>> 20, statLastStagingBytes >>> 20,
             Math.max(visibleAnimatedSprites.length, statPeakAnimSprites), DISABLED
@@ -2849,6 +2928,1356 @@ public final class RenderpearlTerrainAccel {
     }
 
     /**
+     * Hook at the head of {@code RenderSectionRegion.getBlockState}. Reads directly from the
+     * compile-local 20x20x20 {@link RegionBlockCache} when attached.
+     */
+    public static BlockState tryGetRegionBlockState(Object cacheObj, BlockPos pos) {
+        if (cacheObj instanceof RegionBlockCache rbc) {
+            return rbc.getOrFetch(pos.getX(), pos.getY(), pos.getZ());
+        }
+        return null;
+    }
+
+    /**
+     * Hook at the head of {@code RenderSectionRegion.getFluidState}. Reads directly from the
+     * compile-local 20x20x20 {@link RegionBlockCache} when attached.
+     */
+    public static FluidState tryGetRegionFluidState(Object cacheObj, BlockPos pos) {
+        if (cacheObj instanceof RegionBlockCache rbc) {
+            BlockState s = rbc.getOrFetch(pos.getX(), pos.getY(), pos.getZ());
+            if (s != null) {
+                return s.getFluidState();
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Fast path for {@code SectionCompiler.compile}. Uses direct center-section traversal in exact
+     * vanilla order (X fastest, then Y, then Z), null-air and uniform shortcuts, worker-local
+     * scratch reuse, 20x20x20 region block caching, buried model/fluid skipping, and direct-grid
+     * fluid tesselation. Returns {@code null} to fall back to vanilla when disabled or unsupported.
+     */
+    @SuppressWarnings("unchecked")
+    public static SectionCompiler.Results tryCompileSectionFast(
+        boolean ambientOcclusion,
+        boolean cutoutLeaves,
+        BlockStateModelSet blockModelSet,
+        FluidStateModelSet fluidModelSet,
+        BlockColors blockColors,
+        SectionPos sectionPos,
+        RenderSectionRegion region,
+        VertexSorting vertexSorting,
+        SectionBufferBuilderPack pack
+    ) {
+        if (!terrainRebuildEnabled || DISABLE_SECTION_LOOP
+            || sectionPos == null || pack == null
+            || region == null || region.getClass() != RenderSectionRegion.class
+            || !(region instanceof RegionAccess ra)) {
+            return null;
+        }
+        int minSX = ra.marrow$minSectionX();
+        int minSY = ra.marrow$minSectionY();
+        int minSZ = ra.marrow$minSectionZ();
+        int rx = sectionPos.x() - minSX;
+        int ry = sectionPos.y() - minSY;
+        int rz = sectionPos.z() - minSZ;
+        Object[] rawSections = ra.marrow$sections();
+        if (rawSections == null || rx < 0 || rx >= 3 || ry < 0 || ry >= 3 || rz < 0 || rz >= 3) {
+            return null;
+        }
+        int centerIdx = rx + ry * 3 + rz * 9;
+        if (centerIdx < 0 || centerIdx >= rawSections.length) {
+            return null;
+        }
+        Object rawCenter = rawSections[centerIdx];
+        if (rawCenter == null || rawCenter.getClass() != SectionCopy.class
+            || !(rawCenter instanceof SectionCopyAccess sca)) {
+            return null;
+        }
+        SectionCopy centerCopy = (SectionCopy) rawCenter;
+
+        CompileContext outerCtx = TL_COMPILE.get();
+        CompileContext ctx = outerCtx;
+        boolean pushedNestedCtx = false;
+        if (outerCtx.active) {
+            ctx = new CompileContext();
+            TL_COMPILE.set(ctx);
+            pushedNestedCtx = true;
+        }
+        int cacheEpoch = compileCacheEpoch;
+        if (ctx.localCacheEpoch != cacheEpoch) {
+            ctx.clearModelCaches();
+            ctx.localCacheEpoch = cacheEpoch;
+        }
+
+        RegionBlockCache rbc = null;
+        boolean regionCacheAttached = false;
+        boolean regionCacheAcquired = false;
+        boolean pooledModelRenderer = false;
+        boolean pooledOutputs = false;
+        CompileOutputs outputs = null;
+        boolean lightCacheEnabled = false;
+        boolean compiledCleanly = false;
+        try {
+            byte[] occCounts = onSectionCompileStart(sectionPos);
+            if (STATS_ENABLED) {
+                STAT_FAST_COMPILES.incrementAndGet();
+            }
+
+            PalettedContainer<BlockState> centerStates = (PalettedContainer<BlockState>) sca.marrow$section();
+            if (centerStates == null) {
+                SectionCompiler.Results empty = finishEmptySection(occCounts);
+                compiledCleanly = true;
+                return empty;
+            }
+
+            // Fast check for uniform SingleValuePalette sections (all-air or all-solid-surrounded).
+            BlockState uniformState = extractUniformState(centerStates, ctx.paletteSnap);
+            if (uniformState != null) {
+                if (uniformState.isAir()) {
+                    SectionCompiler.Results empty = finishEmptySection(occCounts);
+                    compiledCleanly = true;
+                    return empty;
+                }
+                if (!DISABLE_MODEL_CULL_SKIP
+                    && uniformState.isSolidRender()
+                    && !uniformState.hasBlockEntity()
+                    && uniformState.getFluidState().isEmpty()
+                    && areSixNeighborsUniformSolid(rawSections, rx, ry, rz, ctx.paletteSnap)) {
+                    boolean canSkipUniform = uniformState.getRenderShape() != RenderShape.MODEL;
+                    if (!canSkipUniform) {
+                        ModelEntry me = ctx.getModelEntry(blockModelSet, cutoutLeaves, uniformState);
+                        canSkipUniform = me.noUnculledQuads && !me.isMarrowBlock;
+                    }
+                    if (canSkipUniform) {
+                        SectionCompiler.Results hidden = finishAllSolidHiddenSection(occCounts, uniformState);
+                        compiledCleanly = true;
+                        return hidden;
+                    }
+                }
+            }
+
+            int originX = sectionPos.minBlockX();
+            int originY = sectionPos.minBlockY();
+            int originZ = sectionPos.minBlockZ();
+
+            boolean useRegionCache = !DISABLE_REGION_CACHE
+                && !ctx.regionCacheInUse
+                && ra.marrow$getRegionCache() == null;
+            if (useRegionCache) {
+                rbc = ctx.regionCache;
+                ctx.regionCacheInUse = true;
+                regionCacheAcquired = true;
+                boolean hasNonAir = rbc.beginAndUnpackCenter(
+                    originX, originY, originZ, minSX, minSY, minSZ, rawSections, centerStates, uniformState, ctx.paletteSnap
+                );
+                if (!hasNonAir) {
+                    SectionCompiler.Results empty = finishEmptySection(occCounts);
+                    compiledCleanly = true;
+                    return empty;
+                }
+                ra.marrow$setRegionCache(rbc);
+                regionCacheAttached = true;
+            }
+
+            SectionCompiler.Results results = new SectionCompiler.Results();
+            VisGraph visGraph = new VisGraph();
+            Map<?, ?> beMap = (Map<?, ?>) sca.marrow$blockEntities();
+            boolean hasAnyBlockEntities = beMap != null && !beMap.isEmpty();
+
+            ModelBlockRenderer modelBlockRenderer;
+            if (!ctx.modelRendererInUse) {
+                modelBlockRenderer = ctx.acquireModelRenderer(ambientOcclusion, blockColors);
+                pooledModelRenderer = true;
+            } else {
+                modelBlockRenderer = new ModelBlockRenderer(ambientOcclusion, true, blockColors);
+            }
+
+            FluidRenderer fluidRenderer = ctx.getFluidRenderer(fluidModelSet);
+
+            if (!ctx.outputsInUse) {
+                outputs = ctx.acquireOutputs(pack);
+                pooledOutputs = true;
+            } else {
+                outputs = new CompileOutputs();
+                outputs.bind(pack);
+            }
+
+            BlockPos.MutableBlockPos cursor = pooledOutputs ? ctx.blockCursor : new BlockPos.MutableBlockPos();
+            BlockPos.MutableBlockPos scratchPos = pooledOutputs ? ctx.fluidScratchPos : new BlockPos.MutableBlockPos();
+
+            BlockModelLighter.enableCaching();
+            lightCacheEnabled = true;
+            FastLightCache flc = ctx.activeLightCache;
+            if (flc != null) {
+                flc.anchorForSection(region, originX - 2, originY - 2, originZ - 2);
+            }
+
+            if (rbc != null) {
+                if (rbc.centerMode == RegionBlockCache.MODE_PALETTE) {
+                    compileSectionLoopPalette(
+                        ctx, cutoutLeaves, blockModelSet, fluidModelSet, modelBlockRenderer, fluidRenderer,
+                        region, centerCopy, rbc, flc, results, visGraph, outputs, cursor, scratchPos,
+                        occCounts, originX, originY, originZ, hasAnyBlockEntities
+                    );
+                } else {
+                    compileSectionLoopCachedFallback(
+                        ctx, cutoutLeaves, blockModelSet, fluidModelSet, modelBlockRenderer, fluidRenderer,
+                        region, centerCopy, rbc, flc, results, visGraph, outputs, cursor, scratchPos,
+                        occCounts, originX, originY, originZ, hasAnyBlockEntities
+                    );
+                }
+            } else {
+                compileSectionLoopDirect(
+                    ctx, cutoutLeaves, blockModelSet, fluidModelSet, modelBlockRenderer, fluidRenderer,
+                    region, centerCopy, centerStates, uniformState, results, visGraph, outputs, cursor,
+                    occCounts, originX, originY, originZ, hasAnyBlockEntities
+                );
+            }
+
+            finishSectionLayers(results, outputs, pack, vertexSorting);
+            BlockModelLighter.clearCache();
+            lightCacheEnabled = false;
+            results.visibilitySet = visGraph.resolve();
+            onSectionCompileEnd(results);
+            compiledCleanly = true;
+            return results;
+        } finally {
+            if (lightCacheEnabled) {
+                BlockModelLighter.clearCache();
+            }
+            if (regionCacheAttached) {
+                ra.marrow$setRegionCache(null);
+            }
+            if (regionCacheAcquired) {
+                rbc.detach();
+                ctx.regionCacheInUse = false;
+            }
+            if (outputs != null) {
+                outputs.release();
+                if (pooledOutputs) {
+                    ctx.outputsInUse = false;
+                }
+            }
+            if (pooledModelRenderer) {
+                if (!compiledCleanly) {
+                    // Discard cached renderer after an unexpected error to guarantee clean state.
+                    ctx.cachedModelRendererRef = null;
+                }
+                ctx.modelRendererInUse = false;
+            }
+            ctx.paletteSnap[0] = null;
+            ctx.paletteSnap[1] = null;
+            if (!compiledCleanly) {
+                ctx.active = false;
+                ctx.lastFluid = null;
+                ctx.finishedResults = null;
+            }
+            if (pushedNestedCtx) {
+                TL_COMPILE.set(outerCtx);
+            }
+        }
+    }
+
+    private static void finishSectionLayers(
+        SectionCompiler.Results results,
+        CompileOutputs outputs,
+        SectionBufferBuilderPack pack,
+        VertexSorting vertexSorting
+    ) {
+        SectionBufferBuilder[] builders = outputs.builders;
+        for (int ord = 0; ord < LAYER_COUNT; ord++) {
+            SectionBufferBuilder builder = builders[ord];
+            if (builder == null) {
+                continue;
+            }
+            builders[ord] = null;
+            ChunkSectionLayer layer = LAYERS[ord];
+            MeshData meshData = builder.build();
+            if (meshData != null) {
+                if (layer == ChunkSectionLayer.TRANSLUCENT) {
+                    results.transparencyState = meshData.sortQuads(pack.buffer(layer), vertexSorting, layer);
+                }
+                results.renderedLayers.put(layer, meshData);
+            }
+        }
+    }
+
+    private static void rethrowTesselateCrash(
+        Throwable t, RenderSectionRegion region, BlockPos pos, BlockState state
+    ) {
+        CrashReport report = CrashReport.forThrowable(t, "Tesselating block in world");
+        CrashReportCategory category = report.addCategory("Block being tesselated");
+        CrashReportUtil.populateBlockDetails(category, region, pos, state);
+        throw new ReportedException(report);
+    }
+
+    private static void addBlockEntityIfPresent(
+        SectionCompiler.Results results, SectionCopy centerCopy, BlockPos pos
+    ) {
+        BlockEntity be = centerCopy.getBlockEntity(pos);
+        if (be != null) {
+            results.blockEntities.add(be);
+        }
+    }
+
+    private static void compileFluidBlockHelper(
+        FluidStateModelSet fluidModelSet,
+        FluidRenderer fluidRenderer,
+        RenderSectionRegion region,
+        RegionBlockCache rbc,
+        FastLightCache flc,
+        BlockPos pos,
+        BlockPos.MutableBlockPos scratchPos,
+        int wx, int wy, int wz,
+        int lx, int ly, int lz,
+        int idx, int cIdx,
+        boolean interiorPal,
+        CompileOutputs outputs,
+        BlockState state,
+        boolean skipBuried,
+        boolean fastFluid
+    ) {
+        FluidState fluidState = state.getFluidState();
+        Fluid fluidType = fluidState.getType();
+        boolean isInverted = Mc264Fluids.hasInvertedFluids()
+            && fluidType instanceof Mc264Fluids.MarrowFlowingFluid mff
+            && mff.isInverted();
+        if (!isInverted && skipBuried) {
+            boolean buried = interiorPal
+                ? isInteriorFluidBuried(rbc.centerIds, rbc.palFlags, rbc.palFluid, fluidType, cIdx)
+                : isFluidCompletelyBuried(rbc, fluidType, idx, wx, wy, wz);
+            if (buried) {
+                if (STATS_ENABLED) STAT_BURIED_FLUIDS_SKIPPED.incrementAndGet();
+                return;
+            }
+        }
+        onSectionFluid(fluidModelSet, fluidState);
+        if (fastFluid && !isInverted) {
+            tesselateFluidFast(
+                fluidModelSet, region, rbc, flc, pos, scratchPos,
+                wx, wy, wz, lx, ly, lz, idx, outputs, state, fluidState
+            );
+        } else {
+            Mc264FluidsClient.onTesselateFluid(fluidRenderer, region, pos, outputs, state, fluidState);
+        }
+    }
+
+    private static void compileSectionLoopPalette(
+        CompileContext ctx,
+        boolean cutoutLeaves,
+        BlockStateModelSet blockModelSet,
+        FluidStateModelSet fluidModelSet,
+        ModelBlockRenderer modelBlockRenderer,
+        FluidRenderer fluidRenderer,
+        RenderSectionRegion region,
+        SectionCopy centerCopy,
+        RegionBlockCache rbc,
+        FastLightCache flc,
+        SectionCompiler.Results results,
+        VisGraph visGraph,
+        CompileOutputs outputs,
+        BlockPos.MutableBlockPos cursor,
+        BlockPos.MutableBlockPos scratchPos,
+        byte[] occCounts,
+        int originX, int originY, int originZ,
+        boolean hasAnyBlockEntities
+    ) {
+        boolean skipBuried = !DISABLE_MODEL_CULL_SKIP;
+        boolean fastFluid = !DISABLE_FLUID_FAST;
+        byte[] cIds = rbc.centerIds;
+        BlockState[] pt = rbc.palTable;
+        byte[] pFlags = rbc.palFlags;
+        ModelEntry[] pModels = rbc.palModels;
+        int localBuriedBlk = 0;
+        BlockState curState = null;
+        try {
+            // Exact vanilla BlockPos.betweenClosed iteration order: X fastest, then Y, then Z.
+            for (int z = 0; z < 16; z++) {
+                int wz = originZ + z;
+                int zOff = (z + 2) * 20;
+                int czOff = z << 4;
+                boolean zInt = z > 0 && z < 15;
+                for (int y = 0; y < 16; y++) {
+                    int wy = originY + y;
+                    int yzBase = (y + 2) * 400 + zOff + 2;
+                    int cyzBase = (y << 8) | czOff;
+                    boolean yzInt = zInt && y > 0 && y < 15;
+                    for (int x = 0; x < 16; x++) {
+                        int cIdx = cyzBase | x;
+                        int pid = cIds[cIdx] & 0xFF;
+                        int pf = pFlags[pid];
+                        if ((pf & RegionBlockCache.PAL_FLAG_AIR) != 0) {
+                            continue;
+                        }
+                        BlockState state = pt[pid];
+                        curState = state;
+                        int wx = originX + x;
+                        cursor.set(wx, wy, wz);
+                        if ((pf & RegionBlockCache.PAL_FLAG_SOLID) != 0) {
+                            if (occCounts != null && (pf & RegionBlockCache.PAL_FLAG_OCC_MODEL) != 0) {
+                                int col = ((z >>> 2) << 2) | (x >>> 2);
+                                occCounts[(col << 4) | y]++;
+                            }
+                            visGraph.setOpaque(cursor);
+                        }
+                        if (hasAnyBlockEntities && (pf & RegionBlockCache.PAL_FLAG_BE) != 0) {
+                            addBlockEntityIfPresent(results, centerCopy, cursor);
+                        }
+                        boolean interior = yzInt && x > 0 && x < 15;
+                        int idx = yzBase + x;
+                        if ((pf & RegionBlockCache.PAL_FLAG_FLUID) != 0) {
+                            compileFluidBlockHelper(
+                                fluidModelSet, fluidRenderer, region, rbc, flc, cursor, scratchPos,
+                                wx, wy, wz, x, y, z, idx, cIdx, interior, outputs, state, skipBuried, fastFluid
+                            );
+                        }
+                        if ((pf & RegionBlockCache.PAL_FLAG_MODEL) != 0) {
+                            ModelEntry me = pModels[pid];
+                            if (me == null) {
+                                me = ctx.getModelEntry(blockModelSet, cutoutLeaves, state);
+                                pModels[pid] = me;
+                            }
+                            if (skipBuried && me.noUnculledQuads && !me.isMarrowBlock) {
+                                boolean buried = interior
+                                    ? (pFlags[cIds[cIdx - 256] & 0xFF]
+                                        & pFlags[cIds[cIdx + 256] & 0xFF]
+                                        & pFlags[cIds[cIdx - 16] & 0xFF]
+                                        & pFlags[cIds[cIdx + 16] & 0xFF]
+                                        & pFlags[cIds[cIdx - 1] & 0xFF]
+                                        & pFlags[cIds[cIdx + 1] & 0xFF]
+                                        & RegionBlockCache.PAL_FLAG_SOLID) != 0
+                                    : areSixNeighborsSolidRender(rbc, idx, wx, wy, wz);
+                                if (buried) {
+                                    localBuriedBlk++;
+                                    continue;
+                                }
+                            }
+                            BlockQuadOutput qOut = me.forceOpaque ? outputs.solidOut : outputs.blockOut;
+                            if (me.isMarrowBlock) {
+                                Mc264MimicModels.onTesselateBlock(
+                                    modelBlockRenderer, qOut, x, y, z, region, cursor, state, me.model, state.getSeed(cursor)
+                                );
+                            } else {
+                                long seed = me.isSingleVariant ? 0L : state.getSeed(cursor);
+                                modelBlockRenderer.tesselateBlock(
+                                    qOut, x, y, z, region, cursor, state, me.model, seed
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            rethrowTesselateCrash(t, region, cursor, curState);
+        }
+        if (STATS_ENABLED && localBuriedBlk != 0) {
+            STAT_BURIED_BLOCKS_SKIPPED.addAndGet(localBuriedBlk);
+        }
+    }
+
+    private static void compileSectionLoopCachedFallback(
+        CompileContext ctx,
+        boolean cutoutLeaves,
+        BlockStateModelSet blockModelSet,
+        FluidStateModelSet fluidModelSet,
+        ModelBlockRenderer modelBlockRenderer,
+        FluidRenderer fluidRenderer,
+        RenderSectionRegion region,
+        SectionCopy centerCopy,
+        RegionBlockCache rbc,
+        FastLightCache flc,
+        SectionCompiler.Results results,
+        VisGraph visGraph,
+        CompileOutputs outputs,
+        BlockPos.MutableBlockPos cursor,
+        BlockPos.MutableBlockPos scratchPos,
+        byte[] occCounts,
+        int originX, int originY, int originZ,
+        boolean hasAnyBlockEntities
+    ) {
+        boolean skipBuried = !DISABLE_MODEL_CULL_SKIP;
+        boolean fastFluid = !DISABLE_FLUID_FAST;
+        int localBuriedBlk = 0;
+        BlockState curState = null;
+        try {
+            for (int z = 0; z < 16; z++) {
+                int wz = originZ + z;
+                int zOff = (z + 2) * 20;
+                for (int y = 0; y < 16; y++) {
+                    int wy = originY + y;
+                    int yzBase = (y + 2) * 400 + zOff + 2;
+                    for (int x = 0; x < 16; x++) {
+                        int idx = yzBase + x;
+                        BlockState state = rbc.getCenterFallback(x, y, z, idx);
+                        if (state.isAir()) {
+                            continue;
+                        }
+                        curState = state;
+                        int wx = originX + x;
+                        cursor.set(wx, wy, wz);
+                        if (state.isSolidRender()) {
+                            if (occCounts != null && state.canOcclude()
+                                && state.getRenderShape() == RenderShape.MODEL) {
+                                int col = ((z >>> 2) << 2) | (x >>> 2);
+                                occCounts[(col << 4) | y]++;
+                            }
+                            visGraph.setOpaque(cursor);
+                        }
+                        if (hasAnyBlockEntities && state.hasBlockEntity()) {
+                            addBlockEntityIfPresent(results, centerCopy, cursor);
+                        }
+                        if (!state.getFluidState().isEmpty()) {
+                            compileFluidBlockHelper(
+                                fluidModelSet, fluidRenderer, region, rbc, flc, cursor, scratchPos,
+                                wx, wy, wz, x, y, z, idx, 0, false, outputs, state, skipBuried, fastFluid
+                            );
+                        }
+                        if (state.getRenderShape() == RenderShape.MODEL) {
+                            ModelEntry me = ctx.getModelEntry(blockModelSet, cutoutLeaves, state);
+                            if (skipBuried && me.noUnculledQuads && !me.isMarrowBlock
+                                && areSixNeighborsSolidRender(rbc, idx, wx, wy, wz)) {
+                                localBuriedBlk++;
+                                continue;
+                            }
+                            BlockQuadOutput qOut = me.forceOpaque ? outputs.solidOut : outputs.blockOut;
+                            if (me.isMarrowBlock) {
+                                Mc264MimicModels.onTesselateBlock(
+                                    modelBlockRenderer, qOut, x, y, z, region, cursor, state, me.model, state.getSeed(cursor)
+                                );
+                            } else {
+                                long seed = me.isSingleVariant ? 0L : state.getSeed(cursor);
+                                modelBlockRenderer.tesselateBlock(
+                                    qOut, x, y, z, region, cursor, state, me.model, seed
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            rethrowTesselateCrash(t, region, cursor, curState);
+        }
+        if (STATS_ENABLED && localBuriedBlk != 0) {
+            STAT_BURIED_BLOCKS_SKIPPED.addAndGet(localBuriedBlk);
+        }
+    }
+
+    private static void compileSectionLoopDirect(
+        CompileContext ctx,
+        boolean cutoutLeaves,
+        BlockStateModelSet blockModelSet,
+        FluidStateModelSet fluidModelSet,
+        ModelBlockRenderer modelBlockRenderer,
+        FluidRenderer fluidRenderer,
+        RenderSectionRegion region,
+        SectionCopy centerCopy,
+        PalettedContainer<BlockState> centerStates,
+        BlockState uniformState,
+        SectionCompiler.Results results,
+        VisGraph visGraph,
+        CompileOutputs outputs,
+        BlockPos.MutableBlockPos cursor,
+        byte[] occCounts,
+        int originX, int originY, int originZ,
+        boolean hasAnyBlockEntities
+    ) {
+        BlockState curState = null;
+        try {
+            for (int z = 0; z < 16; z++) {
+                int wz = originZ + z;
+                for (int y = 0; y < 16; y++) {
+                    int wy = originY + y;
+                    for (int x = 0; x < 16; x++) {
+                        BlockState state = uniformState != null ? uniformState : centerStates.get(x, y, z);
+                        if (state.isAir()) {
+                            continue;
+                        }
+                        curState = state;
+                        int wx = originX + x;
+                        cursor.set(wx, wy, wz);
+                        if (state.isSolidRender()) {
+                            if (occCounts != null && state.canOcclude()
+                                && state.getRenderShape() == RenderShape.MODEL) {
+                                int col = ((z >>> 2) << 2) | (x >>> 2);
+                                occCounts[(col << 4) | y]++;
+                            }
+                            visGraph.setOpaque(cursor);
+                        }
+                        if (hasAnyBlockEntities && state.hasBlockEntity()) {
+                            addBlockEntityIfPresent(results, centerCopy, cursor);
+                        }
+                        FluidState fluidState = state.getFluidState();
+                        if (!fluidState.isEmpty()) {
+                            onSectionFluid(fluidModelSet, fluidState);
+                            Mc264FluidsClient.onTesselateFluid(fluidRenderer, region, cursor, outputs, state, fluidState);
+                        }
+                        if (state.getRenderShape() == RenderShape.MODEL) {
+                            ModelEntry me = ctx.getModelEntry(blockModelSet, cutoutLeaves, state);
+                            BlockQuadOutput qOut = me.forceOpaque ? outputs.solidOut : outputs.blockOut;
+                            if (me.isMarrowBlock) {
+                                Mc264MimicModels.onTesselateBlock(
+                                    modelBlockRenderer, qOut, x, y, z, region, cursor, state, me.model, state.getSeed(cursor)
+                                );
+                            } else {
+                                long seed = me.isSingleVariant ? 0L : state.getSeed(cursor);
+                                modelBlockRenderer.tesselateBlock(
+                                    qOut, x, y, z, region, cursor, state, me.model, seed
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            rethrowTesselateCrash(t, region, cursor, curState);
+        }
+    }
+
+    private static SectionCompiler.Results finishEmptySection(byte[] occCounts) {
+        if (STATS_ENABLED) {
+            STAT_EMPTY_SECTIONS_SKIPPED.incrementAndGet();
+        }
+        SectionCompiler.Results results = new SectionCompiler.Results();
+        VisibilitySet vis = new VisibilitySet();
+        vis.setAll(true);
+        results.visibilitySet = vis;
+        onSectionCompileEnd(results);
+        return results;
+    }
+
+    private static SectionCompiler.Results finishAllSolidHiddenSection(byte[] occCounts, BlockState uniformState) {
+        if (STATS_ENABLED) {
+            STAT_SOLID_SECTIONS_SKIPPED.incrementAndGet();
+        }
+        if (occCounts != null && uniformState.canOcclude() && uniformState.getRenderShape() == RenderShape.MODEL) {
+            Arrays.fill(occCounts, (byte) 16);
+        }
+        SectionCompiler.Results results = new SectionCompiler.Results();
+        VisibilitySet vis = new VisibilitySet();
+        vis.setAll(false);
+        results.visibilitySet = vis;
+        onSectionCompileEnd(results);
+        return results;
+    }
+
+    private static BlockState extractUniformState(PalettedContainer<BlockState> container, Object[] snap) {
+        if (container instanceof MarrowPalettedContainerAccess acc) {
+            acc.marrow$snapshotData(snap);
+            Object pal = snap[0];
+            Object sto = snap[1];
+            snap[0] = null;
+            snap[1] = null;
+            if (pal instanceof SingleValuePalette<?> svp && sto instanceof ZeroBitStorage) {
+                return (BlockState) svp.valueFor(0);
+            }
+        }
+        return null;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static boolean areSixNeighborsUniformSolid(
+        Object[] sections, int rx, int ry, int rz, Object[] snap
+    ) {
+        return isUniformSolidNeighbor(sections, rx - 1, ry, rz, snap)
+            && isUniformSolidNeighbor(sections, rx + 1, ry, rz, snap)
+            && isUniformSolidNeighbor(sections, rx, ry - 1, rz, snap)
+            && isUniformSolidNeighbor(sections, rx, ry + 1, rz, snap)
+            && isUniformSolidNeighbor(sections, rx, ry, rz - 1, snap)
+            && isUniformSolidNeighbor(sections, rx, ry, rz + 1, snap);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static boolean isUniformSolidNeighbor(
+        Object[] sections, int nx, int ny, int nz, Object[] snap
+    ) {
+        if (nx < 0 || nx >= 3 || ny < 0 || ny >= 3 || nz < 0 || nz >= 3) {
+            return false;
+        }
+        int idx = nx + ny * 3 + nz * 9;
+        if (idx < 0 || idx >= sections.length) {
+            return false;
+        }
+        Object raw = sections[idx];
+        if (!(raw instanceof SectionCopyAccess sca)) {
+            return false;
+        }
+        PalettedContainer<BlockState> c = (PalettedContainer<BlockState>) sca.marrow$section();
+        if (c == null) {
+            return false;
+        }
+        BlockState uniform = extractUniformState(c, snap);
+        return uniform != null && uniform.isSolidRender();
+    }
+
+    private static boolean areSixNeighborsSolidRender(
+        RegionBlockCache rbc, int idx, int wx, int wy, int wz
+    ) {
+        return rbc.getAt(idx - 400, wx, wy - 1, wz).isSolidRender()
+            && rbc.getAt(idx + 400, wx, wy + 1, wz).isSolidRender()
+            && rbc.getAt(idx - 20, wx, wy, wz - 1).isSolidRender()
+            && rbc.getAt(idx + 20, wx, wy, wz + 1).isSolidRender()
+            && rbc.getAt(idx - 1, wx - 1, wy, wz).isSolidRender()
+            && rbc.getAt(idx + 1, wx + 1, wy, wz).isSolidRender();
+    }
+
+    private static boolean isInteriorFluidBuried(
+        byte[] cIds, byte[] pFlags, Fluid[] pFluids, Fluid fluidType, int cIdx
+    ) {
+        if (pFluids[cIds[cIdx + 256] & 0xFF] != fluidType) {
+            return false;
+        }
+        int pid;
+        pid = cIds[cIdx - 256] & 0xFF;
+        if ((pFlags[pid] & RegionBlockCache.PAL_FLAG_SOLID) == 0 && pFluids[pid] != fluidType) return false;
+        pid = cIds[cIdx - 16] & 0xFF;
+        if ((pFlags[pid] & RegionBlockCache.PAL_FLAG_SOLID) == 0 && pFluids[pid] != fluidType) return false;
+        pid = cIds[cIdx + 16] & 0xFF;
+        if ((pFlags[pid] & RegionBlockCache.PAL_FLAG_SOLID) == 0 && pFluids[pid] != fluidType) return false;
+        pid = cIds[cIdx - 1] & 0xFF;
+        if ((pFlags[pid] & RegionBlockCache.PAL_FLAG_SOLID) == 0 && pFluids[pid] != fluidType) return false;
+        pid = cIds[cIdx + 1] & 0xFF;
+        return (pFlags[pid] & RegionBlockCache.PAL_FLAG_SOLID) != 0 || pFluids[pid] == fluidType;
+    }
+
+    private static boolean isFluidCompletelyBuried(
+        RegionBlockCache rbc, Fluid fluidType, int idx, int wx, int wy, int wz
+    ) {
+        if (!rbc.getAt(idx + 400, wx, wy + 1, wz).getFluidState().is(fluidType)) {
+            return false;
+        }
+        BlockState s;
+        s = rbc.getAt(idx - 400, wx, wy - 1, wz);
+        if (!s.isSolidRender() && !s.getFluidState().is(fluidType)) return false;
+        s = rbc.getAt(idx - 20, wx, wy, wz - 1);
+        if (!s.isSolidRender() && !s.getFluidState().is(fluidType)) return false;
+        s = rbc.getAt(idx + 20, wx, wy, wz + 1);
+        if (!s.isSolidRender() && !s.getFluidState().is(fluidType)) return false;
+        s = rbc.getAt(idx - 1, wx - 1, wy, wz);
+        if (!s.isSolidRender() && !s.getFluidState().is(fluidType)) return false;
+        s = rbc.getAt(idx + 1, wx + 1, wy, wz);
+        return s.isSolidRender() || s.getFluidState().is(fluidType);
+    }
+
+    // -------------------------------------------------------------------------
+    // 5b. Zero-BlockPos-allocating FluidRenderer.tesselate fast path
+    // -------------------------------------------------------------------------
+
+    private static boolean isFluidFaceOccludedByState(Direction dir, float height, BlockState state) {
+        VoxelShape shape = state.getFaceOcclusionShape(dir.getOpposite());
+        if (shape == Shapes.empty()) {
+            return false;
+        }
+        if (shape == Shapes.block()) {
+            return dir != Direction.UP || height == 1.0f;
+        }
+        return Shapes.blockOccludes(Shapes.box(0.0, 0.0, 0.0, 1.0, height, 1.0), shape, dir);
+    }
+
+    private static boolean shouldRenderFluidFace(
+        Fluid fluidType, BlockState selfState, Direction dir, FluidState neighborFluid
+    ) {
+        return !neighborFluid.is(fluidType)
+            && !isFluidFaceOccludedByState(dir.getOpposite(), 1.0f, selfState);
+    }
+
+    @SuppressWarnings("deprecation")
+    private static float getFluidHeightFast(
+        RegionBlockCache rbc, Fluid fluidType, int x, int y, int z, int idx,
+        BlockState state, FluidState fluidState
+    ) {
+        if (fluidState.is(fluidType)) {
+            BlockState above = rbc.getAt(idx + 400, x, y + 1, z);
+            if (above.getFluidState().is(fluidType)) {
+                return 1.0f;
+            }
+            return fluidState.getOwnHeight();
+        }
+        return !state.isSolid() ? 0.0f : -1.0f;
+    }
+
+    private static float calcAvgFluidHeightFast(
+        RegionBlockCache rbc, Fluid fluidType,
+        float hCenter, float hA, float hB,
+        int dx, int dy, int dz, int diagIdx
+    ) {
+        if (hB >= 1.0f || hA >= 1.0f) {
+            return 1.0f;
+        }
+        float sum = 0.0f;
+        float weight = 0.0f;
+        if (hB > 0.0f || hA > 0.0f) {
+            BlockState diagState = rbc.getAt(diagIdx, dx, dy, dz);
+            float hDiag = getFluidHeightFast(rbc, fluidType, dx, dy, dz, diagIdx, diagState, diagState.getFluidState());
+            if (hDiag >= 1.0f) {
+                return 1.0f;
+            }
+            if (hDiag >= 0.8f) { sum += hDiag * 10.0f; weight += 10.0f; }
+            else if (hDiag >= 0.0f) { sum += hDiag; weight += 1.0f; }
+        }
+        if (hCenter >= 0.8f) { sum += hCenter * 10.0f; weight += 10.0f; }
+        else if (hCenter >= 0.0f) { sum += hCenter; weight += 1.0f; }
+        if (hB >= 0.8f) { sum += hB * 10.0f; weight += 10.0f; }
+        else if (hB >= 0.0f) { sum += hB; weight += 1.0f; }
+        if (hA >= 0.8f) { sum += hA * 10.0f; weight += 10.0f; }
+        else if (hA >= 0.0f) { sum += hA; weight += 1.0f; }
+        return sum / weight;
+    }
+
+    private static int getFluidLightFast(
+        BlockAndTintGetter region, RegionBlockCache rbc, FastLightCache flc, BlockPos.MutableBlockPos scratchPos,
+        int x, int y, int z, int idx, BlockState state, BlockState aboveState
+    ) {
+        int lightSelf;
+        int lightAbove;
+        if (flc != null && flc.enabled && flc.anchored && flc.lastGetter == region
+            && flc.baseX == rbc.baseX && flc.baseY == rbc.baseY && flc.baseZ == rbc.baseZ) {
+            lightSelf = flc.getLightCoordsAt(region, state, idx, x, y, z, scratchPos);
+            lightAbove = flc.getLightCoordsAt(region, aboveState, idx + 400, x, y + 1, z, scratchPos);
+        } else {
+            lightSelf = LightCoordsUtil.getLightCoords(region, scratchPos.set(x, y, z));
+            lightAbove = LightCoordsUtil.getLightCoords(region, scratchPos.set(x, y + 1, z));
+        }
+        return LightCoordsUtil.max(lightSelf, lightAbove);
+    }
+
+    private static void emitFluidQuad(
+        ChunkSectionLayer layer, FluidRenderer.Output out,
+        float ox, float oy, float oz,
+        Vector3fc p0, float u0, float v0,
+        Vector3fc p1, float u1, float v1,
+        Vector3fc p2, float u2, float v2,
+        Vector3fc p3, float u3, float v3,
+        int tint, int shade, int light,
+        Direction dir, boolean doubleSided
+    ) {
+        long uv0 = UVPair.pack(u0, v0);
+        long uv1 = UVPair.pack(u1, v1);
+        long uv2 = UVPair.pack(u2, v2);
+        long uv3 = UVPair.pack(u3, v3);
+        BakedQuad q = new BakedQuad(p0, p1, p2, p3, uv0, uv1, uv2, uv3, dir, null);
+        out.put(layer, ox, oy, oz, q, tint, shade, light);
+        if (doubleSided) {
+            BakedQuad back = new BakedQuad(p0, p3, p2, p1, uv0, uv3, uv2, uv1, dir.getOpposite(), null);
+            out.put(layer, ox, oy, oz, back, tint, shade, light);
+        }
+    }
+
+    static void tesselateFluidFast(
+        FluidStateModelSet fluidModelSet,
+        BlockAndTintGetter region,
+        RegionBlockCache rbc,
+        FastLightCache flc,
+        BlockPos pos,
+        BlockPos.MutableBlockPos scratchPos,
+        int wx, int wy, int wz,
+        int lx, int ly, int lz,
+        int idx,
+        FluidRenderer.Output out,
+        BlockState blockState,
+        FluidState fluidState
+    ) {
+        Fluid fluidType = fluidState.getType();
+        BlockState downState = rbc.getAt(idx - 400, wx, wy - 1, wz);
+        FluidState downFluid = downState.getFluidState();
+        BlockState upState = rbc.getAt(idx + 400, wx, wy + 1, wz);
+        FluidState upFluid = upState.getFluidState();
+        BlockState northState = rbc.getAt(idx - 20, wx, wy, wz - 1);
+        FluidState northFluid = northState.getFluidState();
+        BlockState southState = rbc.getAt(idx + 20, wx, wy, wz + 1);
+        FluidState southFluid = southState.getFluidState();
+        BlockState westState = rbc.getAt(idx - 1, wx - 1, wy, wz);
+        FluidState westFluid = westState.getFluidState();
+        BlockState eastState = rbc.getAt(idx + 1, wx + 1, wy, wz);
+        FluidState eastFluid = eastState.getFluidState();
+
+        boolean renderUp = !upFluid.is(fluidType);
+        boolean renderDown = shouldRenderFluidFace(fluidType, blockState, Direction.DOWN, downFluid)
+            && !isFluidFaceOccludedByState(Direction.DOWN, 0.8888889f, downState);
+        boolean renderNorth = shouldRenderFluidFace(fluidType, blockState, Direction.NORTH, northFluid);
+        boolean renderSouth = shouldRenderFluidFace(fluidType, blockState, Direction.SOUTH, southFluid);
+        boolean renderWest = shouldRenderFluidFace(fluidType, blockState, Direction.WEST, westFluid);
+        boolean renderEast = shouldRenderFluidFace(fluidType, blockState, Direction.EAST, eastFluid);
+        if (!renderUp && !renderDown && !renderEast && !renderWest && !renderNorth && !renderSouth) {
+            return;
+        }
+
+        FluidModel model = fluidModelSet.get(fluidState);
+        ChunkSectionLayer layer = model.layer();
+        BlockTintSource tintSource = model.tintSource();
+        int tint = tintSource != null ? tintSource.colorInWorld(blockState, region, pos) : -1;
+        CardinalLighting cl = region.cardinalLighting();
+
+        float hCenter = getFluidHeightFast(rbc, fluidType, wx, wy, wz, idx, blockState, fluidState);
+        float hNE, hNW, hSE, hSW;
+        if (hCenter >= 1.0f) {
+            hNE = 1.0f;
+            hNW = 1.0f;
+            hSE = 1.0f;
+            hSW = 1.0f;
+        } else {
+            float hN = getFluidHeightFast(rbc, fluidType, wx, wy, wz - 1, idx - 20, northState, northFluid);
+            float hS = getFluidHeightFast(rbc, fluidType, wx, wy, wz + 1, idx + 20, southState, southFluid);
+            float hE = getFluidHeightFast(rbc, fluidType, wx + 1, wy, wz, idx + 1, eastState, eastFluid);
+            float hW = getFluidHeightFast(rbc, fluidType, wx - 1, wy, wz, idx - 1, westState, westFluid);
+            hNE = calcAvgFluidHeightFast(rbc, fluidType, hCenter, hN, hE, wx + 1, wy, wz - 1, idx - 19);
+            hNW = calcAvgFluidHeightFast(rbc, fluidType, hCenter, hN, hW, wx - 1, wy, wz - 1, idx - 21);
+            hSE = calcAvgFluidHeightFast(rbc, fluidType, hCenter, hS, hE, wx + 1, wy, wz + 1, idx + 21);
+            hSW = calcAvgFluidHeightFast(rbc, fluidType, hCenter, hS, hW, wx - 1, wy, wz + 1, idx + 19);
+        }
+
+        float ox = (float) lx;
+        float oy = (float) ly;
+        float oz = (float) lz;
+        float yMin = renderDown ? 0.001f : 0.0f;
+        int selfLight = -1;
+
+        if (renderUp
+            && !isFluidFaceOccludedByState(
+                Direction.UP, Math.min(Math.min(hNW, hSW), Math.min(hSE, hNE)), upState)) {
+            hNW -= 0.001f;
+            hSW -= 0.001f;
+            hSE -= 0.001f;
+            hNE -= 0.001f;
+            selfLight = getFluidLightFast(region, rbc, flc, scratchPos, wx, wy, wz, idx, blockState, upState);
+            emitFluidUpFace(
+                layer, out, model, region, pos, scratchPos, wx, wy, wz,
+                ox, oy, oz, hNW, hSW, hSE, hNE, tint, cl, selfLight, fluidState
+            );
+        }
+
+        if (renderDown) {
+            emitFluidDownFace(
+                layer, out, model, region, rbc, flc, scratchPos, wx, wy, wz, idx,
+                ox, oy, oz, yMin, tint, cl, downState, blockState
+            );
+        }
+
+        if (!renderNorth && !renderEast && !renderSouth && !renderWest) {
+            return;
+        }
+        int sideLight = selfLight != -1
+            ? selfLight
+            : getFluidLightFast(region, rbc, flc, scratchPos, wx, wy, wz, idx, blockState, upState);
+        emitFluidSideFaces(
+            layer, out, model, ox, oy, oz, yMin, hNW, hNE, hSE, hSW, tint, cl, sideLight,
+            renderNorth, renderEast, renderSouth, renderWest, northState, eastState, southState, westState
+        );
+    }
+
+    private static void emitFluidUpFace(
+        ChunkSectionLayer layer, FluidRenderer.Output out, FluidModel model,
+        BlockAndTintGetter region, BlockPos pos, BlockPos.MutableBlockPos scratchPos,
+        int wx, int wy, int wz,
+        float ox, float oy, float oz,
+        float hNW, float hSW, float hSE, float hNE,
+        int tint, CardinalLighting cl, int selfLight, FluidState fluidState
+    ) {
+        Vec3 flow = fluidState.getFlow(region, pos);
+        float u0, u1, u2, u3, v0, v1, v2, v3;
+        if (flow.x == 0.0 && flow.z == 0.0) {
+            TextureAtlasSprite sprite = model.stillMaterial().sprite();
+            u0 = sprite.getU0();
+            v0 = sprite.getV0();
+            u1 = u0;
+            v1 = sprite.getV1();
+            u2 = sprite.getU1();
+            v2 = v1;
+            u3 = u2;
+            v3 = v0;
+        } else {
+            float angle = (float) Mth.atan2(flow.z, flow.x) - 1.5707964f;
+            float sin = Mth.sin(angle) * 0.25f;
+            float cos = Mth.cos(angle) * 0.25f;
+            TextureAtlasSprite sprite = model.flowingMaterial().sprite();
+            u0 = sprite.getU(0.5f + (-cos - sin));
+            v0 = sprite.getV(0.5f + (-cos + sin));
+            u1 = sprite.getU(0.5f + (-cos + sin));
+            v1 = sprite.getV(0.5f + (cos + sin));
+            u2 = sprite.getU(0.5f + (cos + sin));
+            v2 = sprite.getV(0.5f + (cos - sin));
+            u3 = sprite.getU(0.5f + (cos - sin));
+            v3 = sprite.getV(0.5f + (-cos - sin));
+        }
+        int upShade = Math.round(cl.up() * 255.0f) & 0xFF;
+        boolean backUp = fluidState.shouldRenderBackwardUpFace(region, scratchPos.set(wx, wy + 1, wz));
+        emitFluidQuad(
+            layer, out, ox, oy, oz,
+            new Vector3f(0.0f, hNW, 0.0f), u0, v0,
+            new Vector3f(0.0f, hSW, 1.0f), u1, v1,
+            new Vector3f(1.0f, hSE, 1.0f), u2, v2,
+            new Vector3f(1.0f, hNE, 0.0f), u3, v3,
+            tint, upShade, selfLight, Direction.UP, backUp
+        );
+    }
+
+    private static void emitFluidDownFace(
+        ChunkSectionLayer layer, FluidRenderer.Output out, FluidModel model,
+        BlockAndTintGetter region, RegionBlockCache rbc, FastLightCache flc, BlockPos.MutableBlockPos scratchPos,
+        int wx, int wy, int wz, int idx,
+        float ox, float oy, float oz, float yMin,
+        int tint, CardinalLighting cl, BlockState downState, BlockState blockState
+    ) {
+        TextureAtlasSprite sprite = model.stillMaterial().sprite();
+        float u0 = sprite.getU0();
+        float u1 = sprite.getU1();
+        float v0 = sprite.getV0();
+        float v1 = sprite.getV1();
+        int downShade = Math.round(cl.down() * 255.0f) & 0xFF;
+        int downLight = getFluidLightFast(region, rbc, flc, scratchPos, wx, wy - 1, wz, idx - 400, downState, blockState);
+        emitFluidQuad(
+            layer, out, ox, oy, oz,
+            new Vector3f(0.0f, yMin, 0.0f), u0, v0,
+            new Vector3f(1.0f, yMin, 0.0f), u1, v0,
+            new Vector3f(1.0f, yMin, 1.0f), u1, v1,
+            new Vector3f(0.0f, yMin, 1.0f), u0, v1,
+            tint, downShade, downLight, Direction.DOWN, false
+        );
+    }
+
+    private static void emitFluidSideFaces(
+        ChunkSectionLayer layer, FluidRenderer.Output out, FluidModel model,
+        float ox, float oy, float oz, float yMin,
+        float hNW, float hNE, float hSE, float hSW,
+        int tint, CardinalLighting cl, int sideLight,
+        boolean renderNorth, boolean renderEast, boolean renderSouth, boolean renderWest,
+        BlockState northState, BlockState eastState, BlockState southState, BlockState westState
+    ) {
+        // Exact Direction.Plane.HORIZONTAL iteration order: NORTH, EAST, SOUTH, WEST.
+        if (renderNorth && !isFluidFaceOccludedByState(Direction.NORTH, Math.max(hNW, hNE), northState)) {
+            emitOneFluidSide(layer, out, model, ox, oy, oz, 0.0f, 1.0f, 0.001f, 0.001f, hNW, hNE, yMin,
+                tint, cl, sideLight, Direction.NORTH, northState);
+        }
+        if (renderEast && !isFluidFaceOccludedByState(Direction.EAST, Math.max(hNE, hSE), eastState)) {
+            emitOneFluidSide(layer, out, model, ox, oy, oz, 1.0f - 0.001f, 1.0f - 0.001f, 0.0f, 1.0f, hNE, hSE, yMin,
+                tint, cl, sideLight, Direction.EAST, eastState);
+        }
+        if (renderSouth && !isFluidFaceOccludedByState(Direction.SOUTH, Math.max(hSE, hSW), southState)) {
+            emitOneFluidSide(layer, out, model, ox, oy, oz, 1.0f, 0.0f, 1.0f - 0.001f, 1.0f - 0.001f, hSE, hSW, yMin,
+                tint, cl, sideLight, Direction.SOUTH, southState);
+        }
+        if (renderWest && !isFluidFaceOccludedByState(Direction.WEST, Math.max(hSW, hNW), westState)) {
+            emitOneFluidSide(layer, out, model, ox, oy, oz, 0.001f, 0.001f, 1.0f, 0.0f, hSW, hNW, yMin,
+                tint, cl, sideLight, Direction.WEST, westState);
+        }
+    }
+
+    private static void emitOneFluidSide(
+        ChunkSectionLayer layer, FluidRenderer.Output out, FluidModel model,
+        float ox, float oy, float oz,
+        float rx1, float rx2, float rz1, float rz2,
+        float h1, float h2, float yMin,
+        int tint, CardinalLighting cl, int sideLight,
+        Direction dir, BlockState neighbor
+    ) {
+        TextureAtlasSprite sprite = model.flowingMaterial().sprite();
+        boolean isOverlay = false;
+        Material.Baked overlayMat = model.overlayMaterial();
+        if (overlayMat != null) {
+            Block nb = neighbor.getBlock();
+            if (nb instanceof HalfTransparentBlock || nb instanceof LeavesBlock) {
+                sprite = overlayMat.sprite();
+                isOverlay = true;
+            }
+        }
+        float u0 = sprite.getU(0.0f);
+        float u1 = sprite.getU(0.5f);
+        float v0 = sprite.getV((1.0f - h1) * 0.5f);
+        float v1 = sprite.getV((1.0f - h2) * 0.5f);
+        float v2 = sprite.getV(0.5f);
+        float dirShade = dir.getAxis() == Direction.Axis.Z ? cl.north() : cl.west();
+        int shade = Math.round(cl.up() * dirShade * 255.0f) & 0xFF;
+        emitFluidQuad(
+            layer, out, ox, oy, oz,
+            new Vector3f(rx1, h1, rz1), u0, v0,
+            new Vector3f(rx2, h2, rz2), u1, v1,
+            new Vector3f(rx2, yMin, rz2), u1, v2,
+            new Vector3f(rx1, yMin, rz1), u0, v2,
+            tint, shade, sideLight, dir, !isOverlay
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 5c. Fast non-partial full-face BlockModelLighter AO path
+    // -------------------------------------------------------------------------
+
+    // Direction index offsets in the 20x20x20 flat cache (dy*400 + dz*20 + dx).
+    // Direction.ordinal(): DOWN=0, UP=1, NORTH=2, SOUTH=3, WEST=4, EAST=5.
+    private static final int[] DIR_GRID_OFF = { -400, 400, -20, 20, -1, 1 };
+    private static final int[] DIR_DX = { 0, 0, 0, 0, -1, 1 };
+    private static final int[] DIR_DY = { -1, 1, 0, 0, 0, 0 };
+    private static final int[] DIR_DZ = { 0, 0, -1, 1, 0, 0 };
+
+    // AdjacencyInfo.corners ordinals for each face Direction.ordinal().
+    private static final int[][] AO_CORNER_DIRS = {
+        { 4, 5, 2, 3 }, // DOWN:  WEST, EAST, NORTH, SOUTH
+        { 5, 4, 2, 3 }, // UP:    EAST, WEST, NORTH, SOUTH
+        { 1, 0, 5, 4 }, // NORTH: UP, DOWN, EAST, WEST
+        { 4, 5, 0, 1 }, // SOUTH: WEST, EAST, DOWN, UP
+        { 1, 0, 2, 3 }, // WEST:  UP, DOWN, NORTH, SOUTH
+        { 0, 1, 2, 3 }, // EAST:  DOWN, UP, NORTH, SOUTH
+    };
+
+    // AmbientVertexRemap (vert0, vert1, vert2, vert3) for each face Direction.ordinal().
+    private static final int[][] AO_VERT_REMAP = {
+        { 0, 1, 2, 3 }, // DOWN
+        { 2, 3, 0, 1 }, // UP
+        { 3, 0, 1, 2 }, // NORTH
+        { 0, 1, 2, 3 }, // SOUTH
+        { 3, 0, 1, 2 }, // WEST
+        { 1, 2, 3, 0 }, // EAST
+    };
+
+    /**
+     * Hook at the head of {@code BlockModelLighter.prepareQuadAmbientOcclusion}.
+     * Accelerates non-partial full-face quads using the shared 20x20x20 {@link RegionBlockCache}
+     * and {@link FastLightCache} grids with zero {@code BlockPos} allocations. Returns
+     * {@code false} for partial quads or outside an active section compile to run vanilla.
+     */
+    public static boolean tryPrepareQuadAoFast(
+        Object lightCacheObj,
+        BlockAndTintGetter getter,
+        BlockState state,
+        BlockPos pos,
+        BakedQuad quad,
+        QuadInstance out
+    ) {
+        if (!terrainRebuildEnabled || DISABLE_FAST_AO || DISABLE_REGION_CACHE
+            || !(getter instanceof RegionAccess ra)
+            || !(ra.marrow$getRegionCache() instanceof RegionBlockCache rbc)
+            || !(lightCacheObj instanceof MetaHolder mh)) {
+            return false;
+        }
+        FastLightCache flc = (FastLightCache) mh.marrow$getMeta();
+        if (flc == null || !flc.enabled || !flc.anchored || flc.lastGetter != getter
+            || flc.baseX != rbc.baseX || flc.baseY != rbc.baseY || flc.baseZ != rbc.baseZ) {
+            return false;
+        }
+        int wx = pos.getX();
+        int wy = pos.getY();
+        int wz = pos.getZ();
+        int dx = wx - rbc.baseX;
+        int dy = wy - rbc.baseY;
+        int dz = wz - rbc.baseZ;
+        if (dx < 2 || dx > 17 || dy < 2 || dy > 17 || dz < 2 || dz > 17) {
+            if (STATS_ENABLED) STAT_FAST_AO_FALLBACKS.incrementAndGet();
+            return false;
+        }
+
+        CompileContext ctx = TL_COMPILE.get();
+        int shapeFlags = ctx.getQuadShapeFlags(quad);
+        if ((shapeFlags & QUAD_FLAG_PARTIAL) != 0) {
+            if (STATS_ENABLED) STAT_FAST_AO_FALLBACKS.incrementAndGet();
+            return false;
+        }
+        boolean faceCubic;
+        if ((shapeFlags & QUAD_FLAG_CUBIC_ALWAYS) != 0) {
+            faceCubic = true;
+        } else if ((shapeFlags & QUAD_FLAG_CUBIC_NEEDS_COLLISION) != 0) {
+            faceCubic = state.isCollisionShapeFullBlock(getter, pos);
+        } else {
+            faceCubic = false;
+        }
+
+        Direction dir = quad.direction();
+        int dOrd = dir.ordinal();
+        int dirOff = DIR_GRID_OFF[dOrd];
+        int ddx = DIR_DX[dOrd];
+        int ddy = DIR_DY[dOrd];
+        int ddz = DIR_DZ[dOrd];
+
+        int posIdx = (dy * 20 + dz) * 20 + dx;
+        int baseIdx;
+        int bx, by, bz;
+        if (faceCubic) {
+            baseIdx = posIdx + dirOff;
+            bx = wx + ddx;
+            by = wy + ddy;
+            bz = wz + ddz;
+        } else {
+            baseIdx = posIdx;
+            bx = wx;
+            by = wy;
+            bz = wz;
+        }
+
+        int[] cDirs = AO_CORNER_DIRS[dOrd];
+        int c0Ord = cDirs[0], c1Ord = cDirs[1], c2Ord = cDirs[2], c3Ord = cDirs[3];
+        int c0Off = DIR_GRID_OFF[c0Ord];
+        int c1Off = DIR_GRID_OFF[c1Ord];
+        int c2Off = DIR_GRID_OFF[c2Ord];
+        int c3Off = DIR_GRID_OFF[c3Ord];
+
+        BlockPos.MutableBlockPos scratch = ctx.aoScratchPos;
+
+        int c0Idx = baseIdx + c0Off;
+        int c0x = bx + DIR_DX[c0Ord], c0y = by + DIR_DY[c0Ord], c0z = bz + DIR_DZ[c0Ord];
+        BlockState s0 = rbc.getAt(c0Idx, c0x, c0y, c0z);
+        int l0 = flc.getLightCoordsAt(getter, s0, c0Idx, c0x, c0y, c0z, scratch);
+        float sh0 = flc.getShadeAt(getter, s0, c0Idx, c0x, c0y, c0z, scratch);
+
+        int c1Idx = baseIdx + c1Off;
+        int c1x = bx + DIR_DX[c1Ord], c1y = by + DIR_DY[c1Ord], c1z = bz + DIR_DZ[c1Ord];
+        BlockState s1 = rbc.getAt(c1Idx, c1x, c1y, c1z);
+        int l1 = flc.getLightCoordsAt(getter, s1, c1Idx, c1x, c1y, c1z, scratch);
+        float sh1 = flc.getShadeAt(getter, s1, c1Idx, c1x, c1y, c1z, scratch);
+
+        int c2Idx = baseIdx + c2Off;
+        int c2x = bx + DIR_DX[c2Ord], c2y = by + DIR_DY[c2Ord], c2z = bz + DIR_DZ[c2Ord];
+        BlockState s2 = rbc.getAt(c2Idx, c2x, c2y, c2z);
+        int l2 = flc.getLightCoordsAt(getter, s2, c2Idx, c2x, c2y, c2z, scratch);
+        float sh2 = flc.getShadeAt(getter, s2, c2Idx, c2x, c2y, c2z, scratch);
+
+        int c3Idx = baseIdx + c3Off;
+        int c3x = bx + DIR_DX[c3Ord], c3y = by + DIR_DY[c3Ord], c3z = bz + DIR_DZ[c3Ord];
+        BlockState s3 = rbc.getAt(c3Idx, c3x, c3y, c3z);
+        int l3 = flc.getLightCoordsAt(getter, s3, c3Idx, c3x, c3y, c3z, scratch);
+        float sh3 = flc.getShadeAt(getter, s3, c3Idx, c3x, c3y, c3z, scratch);
+
+        boolean p0 = rbc.getAt(c0Idx + dirOff, c0x + ddx, c0y + ddy, c0z + ddz).isLightPermeable();
+        boolean p1 = rbc.getAt(c1Idx + dirOff, c1x + ddx, c1y + ddy, c1z + ddz).isLightPermeable();
+        boolean p2 = rbc.getAt(c2Idx + dirOff, c2x + ddx, c2y + ddy, c2z + ddz).isLightPermeable();
+        boolean p3 = rbc.getAt(c3Idx + dirOff, c3x + ddx, c3y + ddy, c3z + ddz).isLightPermeable();
+
+        float dSh0, dSh1, dSh2, dSh3;
+        int dL0, dL1, dL2, dL3;
+
+        if (p2 || p0) {
+            int dIdx = c0Idx + c2Off;
+            int tx = c0x + DIR_DX[c2Ord], ty = c0y + DIR_DY[c2Ord], tz = c0z + DIR_DZ[c2Ord];
+            BlockState ds = rbc.getAt(dIdx, tx, ty, tz);
+            dSh0 = flc.getShadeAt(getter, ds, dIdx, tx, ty, tz, scratch);
+            dL0 = flc.getLightCoordsAt(getter, ds, dIdx, tx, ty, tz, scratch);
+        } else {
+            dSh0 = sh0;
+            dL0 = l0;
+        }
+
+        if (p3 || p0) {
+            int dIdx = c0Idx + c3Off;
+            int tx = c0x + DIR_DX[c3Ord], ty = c0y + DIR_DY[c3Ord], tz = c0z + DIR_DZ[c3Ord];
+            BlockState ds = rbc.getAt(dIdx, tx, ty, tz);
+            dSh1 = flc.getShadeAt(getter, ds, dIdx, tx, ty, tz, scratch);
+            dL1 = flc.getLightCoordsAt(getter, ds, dIdx, tx, ty, tz, scratch);
+        } else {
+            dSh1 = sh0;
+            dL1 = l0;
+        }
+
+        if (p2 || p1) {
+            int dIdx = c1Idx + c2Off;
+            int tx = c1x + DIR_DX[c2Ord], ty = c1y + DIR_DY[c2Ord], tz = c1z + DIR_DZ[c2Ord];
+            BlockState ds = rbc.getAt(dIdx, tx, ty, tz);
+            dSh2 = flc.getShadeAt(getter, ds, dIdx, tx, ty, tz, scratch);
+            dL2 = flc.getLightCoordsAt(getter, ds, dIdx, tx, ty, tz, scratch);
+        } else {
+            // Exact vanilla BlockModelLighter behavior (uses corner 0 values when occluded).
+            dSh2 = sh0;
+            dL2 = l0;
+        }
+
+        if (p3 || p1) {
+            int dIdx = c1Idx + c3Off;
+            int tx = c1x + DIR_DX[c3Ord], ty = c1y + DIR_DY[c3Ord], tz = c1z + DIR_DZ[c3Ord];
+            BlockState ds = rbc.getAt(dIdx, tx, ty, tz);
+            dSh3 = flc.getShadeAt(getter, ds, dIdx, tx, ty, tz, scratch);
+            dL3 = flc.getLightCoordsAt(getter, ds, dIdx, tx, ty, tz, scratch);
+        } else {
+            dSh3 = sh0;
+            dL3 = l0;
+        }
+
+        int nIdx = posIdx + dirOff;
+        int nx = wx + ddx, ny = wy + ddy, nz = wz + ddz;
+        BlockState neighborState = rbc.getAt(nIdx, nx, ny, nz);
+
+        int centerLight;
+        float centerShade;
+        if (faceCubic) {
+            centerLight = flc.getLightCoordsAt(getter, neighborState, nIdx, nx, ny, nz, scratch);
+            centerShade = flc.getShadeAt(getter, neighborState, nIdx, nx, ny, nz, scratch);
+        } else {
+            if (!neighborState.isSolidRender()) {
+                centerLight = flc.getLightCoordsAt(getter, neighborState, nIdx, nx, ny, nz, scratch);
+            } else {
+                centerLight = flc.getLightCoordsAt(getter, state, posIdx, wx, wy, wz, scratch);
+            }
+            BlockState centerState = rbc.getAt(posIdx, wx, wy, wz);
+            centerShade = flc.getShadeAt(getter, centerState, posIdx, wx, wy, wz, scratch);
+        }
+
+        float ao0 = (sh3 + sh0 + dSh1 + centerShade) * 0.25f;
+        float ao1 = (sh2 + sh0 + dSh0 + centerShade) * 0.25f;
+        float ao2 = (sh2 + sh1 + dSh2 + centerShade) * 0.25f;
+        float ao3 = (sh3 + sh1 + dSh3 + centerShade) * 0.25f;
+
+        int[] remap = AO_VERT_REMAP[dOrd];
+        int v0 = remap[0], v1 = remap[1], v2 = remap[2], v3 = remap[3];
+        out.setLightCoords(v0, LightCoordsUtil.smoothBlend(l3, l0, dL1, centerLight));
+        out.setLightCoords(v1, LightCoordsUtil.smoothBlend(l2, l0, dL0, centerLight));
+        out.setLightCoords(v2, LightCoordsUtil.smoothBlend(l2, l1, dL2, centerLight));
+        out.setLightCoords(v3, LightCoordsUtil.smoothBlend(l3, l1, dL3, centerLight));
+        out.setBrightness(v0, (short) ARGB.as8BitChannel(ao0));
+        out.setBrightness(v1, (short) ARGB.as8BitChannel(ao1));
+        out.setBrightness(v2, (short) ARGB.as8BitChannel(ao2));
+        out.setBrightness(v3, (short) ARGB.as8BitChannel(ao3));
+
+        CardinalLighting cl = getter.cardinalLighting();
+        Direction shadeOverride = quad.materialInfo().shadeDirectionOverride();
+        out.scaleBrightness(cl.byFace(shadeOverride != null ? shadeOverride : dir));
+        if (STATS_ENABLED) STAT_FAST_AO_HITS.incrementAndGet();
+        return true;
+    }
+
+    private static final int QUAD_FLAG_PARTIAL = 1;
+    private static final int QUAD_FLAG_CUBIC_ALWAYS = 2;
+    private static final int QUAD_FLAG_CUBIC_NEEDS_COLLISION = 4;
+
+    static int classifyQuadShape(BakedQuad quad) {
+        float minX = 32.0f, minY = 32.0f, minZ = 32.0f;
+        float maxX = -32.0f, maxY = -32.0f, maxZ = -32.0f;
+        for (int i = 0; i < 4; i++) {
+            Vector3fc p = quad.position(i);
+            float x = p.x(), y = p.y(), z = p.z();
+            if (x < minX) minX = x;
+            if (y < minY) minY = y;
+            if (z < minZ) minZ = z;
+            if (x > maxX) maxX = x;
+            if (y > maxY) maxY = y;
+            if (z > maxZ) maxZ = z;
+        }
+        Direction dir = quad.direction();
+        boolean partial = switch (dir) {
+            case DOWN, UP -> minX >= 1.0E-4f || minZ >= 1.0E-4f || maxX <= 0.9999f || maxZ <= 0.9999f;
+            case NORTH, SOUTH -> minX >= 1.0E-4f || minY >= 1.0E-4f || maxX <= 0.9999f || maxY <= 0.9999f;
+            case WEST, EAST -> minY >= 1.0E-4f || minZ >= 1.0E-4f || maxY <= 0.9999f || maxZ <= 0.9999f;
+        };
+        int flags = partial ? QUAD_FLAG_PARTIAL : 0;
+        switch (dir) {
+            case DOWN -> {
+                if (minY == maxY) flags |= (minY < 1.0E-4f) ? QUAD_FLAG_CUBIC_ALWAYS : QUAD_FLAG_CUBIC_NEEDS_COLLISION;
+            }
+            case UP -> {
+                if (minY == maxY) flags |= (maxY > 0.9999f) ? QUAD_FLAG_CUBIC_ALWAYS : QUAD_FLAG_CUBIC_NEEDS_COLLISION;
+            }
+            case NORTH -> {
+                if (minZ == maxZ) flags |= (minZ < 1.0E-4f) ? QUAD_FLAG_CUBIC_ALWAYS : QUAD_FLAG_CUBIC_NEEDS_COLLISION;
+            }
+            case SOUTH -> {
+                if (minZ == maxZ) flags |= (maxZ > 0.9999f) ? QUAD_FLAG_CUBIC_ALWAYS : QUAD_FLAG_CUBIC_NEEDS_COLLISION;
+            }
+            case WEST -> {
+                if (minX == maxX) flags |= (minX < 1.0E-4f) ? QUAD_FLAG_CUBIC_ALWAYS : QUAD_FLAG_CUBIC_NEEDS_COLLISION;
+            }
+            case EAST -> {
+                if (minX == maxX) flags |= (maxX > 0.9999f) ? QUAD_FLAG_CUBIC_ALWAYS : QUAD_FLAG_CUBIC_NEEDS_COLLISION;
+            }
+        }
+        return flags;
+    }
+
+    /**
      * Hook at the head of {@code SectionCompiler.compile}. Returns a thread-local 256-byte
      * opaque-block counter table when {@code sw_occ} is active, or {@code null} otherwise.
      */
@@ -3482,10 +4911,10 @@ public final class RenderpearlTerrainAccel {
             return;
         }
         if (cache instanceof MetaHolder mh) {
-            FastLightCache flc = (FastLightCache) mh.marrow$getMeta();
-            if (flc != null) {
-                flc.reset();
-            }
+            FastLightCache flc = getOrCreateLightCache(mh);
+            flc.reset();
+            flc.enabled = true;
+            TL_COMPILE.get().activeLightCache = flc;
         }
     }
 
@@ -3494,7 +4923,12 @@ public final class RenderpearlTerrainAccel {
         if (cache instanceof MetaHolder mh) {
             FastLightCache flc = (FastLightCache) mh.marrow$getMeta();
             if (flc != null) {
+                flc.enabled = false;
                 flc.reset();
+                CompileContext ctx = TL_COMPILE.get();
+                if (ctx.activeLightCache == flc) {
+                    ctx.activeLightCache = null;
+                }
             }
         }
     }
@@ -3696,7 +5130,7 @@ public final class RenderpearlTerrainAccel {
         }
     }
 
-    private static final class CompileContext {
+    static final class CompileContext {
         boolean active;
         int originX, originY, originZ;
         long sectionKey;
@@ -3719,6 +5153,158 @@ public final class RenderpearlTerrainAccel {
             new BuilderState(0), new BuilderState(1), new BuilderState(2)
         };
         final boolean[] builderInUse = new boolean[LAYER_COUNT];
+
+        // Scratch & caches for fast SectionCompiler.compile().
+        final BlockPos.MutableBlockPos blockCursor = new BlockPos.MutableBlockPos();
+        final BlockPos.MutableBlockPos fluidScratchPos = new BlockPos.MutableBlockPos();
+        final BlockPos.MutableBlockPos aoScratchPos = new BlockPos.MutableBlockPos();
+        final Object[] paletteSnap = new Object[2];
+        final RegionBlockCache regionCache = new RegionBlockCache();
+        boolean regionCacheInUse;
+        final CompileOutputs outputs = new CompileOutputs();
+        boolean outputsInUse;
+
+        SoftReference<ModelBlockRenderer> cachedModelRendererRef;
+        boolean cachedModelAo;
+        WeakReference<BlockColors> cachedBlockColorsRef;
+        boolean modelRendererInUse;
+
+        SoftReference<FluidRenderer> cachedFluidRendererRef;
+        WeakReference<FluidStateModelSet> cachedFluidModelSetRef;
+
+        FastLightCache activeLightCache;
+
+        WeakReference<BlockStateModelSet> cachedModelSetRef;
+        boolean cachedCutoutLeaves;
+        int localCacheEpoch;
+        final Reference2ObjectOpenHashMap<BlockState, ModelEntry> modelCache = new Reference2ObjectOpenHashMap<>(128);
+        final ArrayList<BlockStateModelPart> scratchParts = new ArrayList<>(4);
+        final RandomSource scratchRandom = RandomSource.createThreadLocalInstance(0L);
+        final Reference2IntOpenHashMap<BakedQuad> quadShapeCache = new Reference2IntOpenHashMap<>(256);
+
+        {
+            quadShapeCache.defaultReturnValue(-1);
+        }
+
+        void clearModelCaches() {
+            cachedModelSetRef = null;
+            cachedFluidModelSetRef = null;
+            cachedBlockColorsRef = null;
+            cachedModelRendererRef = null;
+            cachedFluidRendererRef = null;
+            modelCache.clear();
+            quadShapeCache.clear();
+        }
+
+        ModelBlockRenderer acquireModelRenderer(boolean ao, BlockColors colors) {
+            ModelBlockRenderer cached = cachedModelRendererRef != null ? cachedModelRendererRef.get() : null;
+            BlockColors prevColors = cachedBlockColorsRef != null ? cachedBlockColorsRef.get() : null;
+            if (cached == null || cachedModelAo != ao || prevColors != colors) {
+                cached = new ModelBlockRenderer(ao, true, colors);
+                cachedModelRendererRef = new SoftReference<>(cached);
+                cachedModelAo = ao;
+                cachedBlockColorsRef = new WeakReference<>(colors);
+            }
+            modelRendererInUse = true;
+            return cached;
+        }
+
+        FluidRenderer getFluidRenderer(FluidStateModelSet fluidModelSet) {
+            FluidRenderer cached = cachedFluidRendererRef != null ? cachedFluidRendererRef.get() : null;
+            FluidStateModelSet prevSet = cachedFluidModelSetRef != null ? cachedFluidModelSetRef.get() : null;
+            if (cached == null || prevSet != fluidModelSet) {
+                cached = new FluidRenderer(fluidModelSet);
+                cachedFluidRendererRef = new SoftReference<>(cached);
+                cachedFluidModelSetRef = new WeakReference<>(fluidModelSet);
+            }
+            return cached;
+        }
+
+        CompileOutputs acquireOutputs(SectionBufferBuilderPack pack) {
+            outputsInUse = true;
+            outputs.bind(pack);
+            return outputs;
+        }
+
+        ModelEntry getModelEntry(BlockStateModelSet modelSet, boolean cutoutLeaves, BlockState state) {
+            BlockStateModelSet prevSet = cachedModelSetRef != null ? cachedModelSetRef.get() : null;
+            if (prevSet != modelSet || cachedCutoutLeaves != cutoutLeaves) {
+                if (prevSet != modelSet) {
+                    quadShapeCache.clear();
+                }
+                cachedModelSetRef = new WeakReference<>(modelSet);
+                cachedCutoutLeaves = cutoutLeaves;
+                modelCache.clear();
+            }
+            ModelEntry entry = modelCache.get(state);
+            if (entry != null) {
+                return entry;
+            }
+            BlockStateModel model = modelSet.get(state);
+            boolean forceOpaque = ModelBlockRenderer.forceOpaque(cutoutLeaves, state);
+            boolean isMarrow = state.getBlock() instanceof MarrowBlockBases.MarrowBlockRef;
+            boolean isSingleVariant = model != null && model.getClass() == SingleVariant.class;
+            boolean noUnculled = !isMarrow && hasNoUnculledQuads(model);
+            entry = new ModelEntry(model, forceOpaque, noUnculled, isMarrow, isSingleVariant);
+            if (modelCache.size() < 4096) {
+                modelCache.put(state, entry);
+            }
+            return entry;
+        }
+
+        @SuppressWarnings("unchecked")
+        private boolean hasNoUnculledQuads(BlockStateModel model) {
+            if (model == null) {
+                return false;
+            }
+            if (model.getClass() == SingleVariant.class) {
+                scratchParts.clear();
+                try {
+                    model.collectParts(scratchRandom, scratchParts);
+                    if (scratchParts.isEmpty()) {
+                        return true;
+                    }
+                    for (int i = 0, n = scratchParts.size(); i < n; i++) {
+                        if (!scratchParts.get(i).getQuads(null).isEmpty()) {
+                            return false;
+                        }
+                    }
+                    return true;
+                } finally {
+                    scratchParts.clear();
+                }
+            }
+            if (model.getClass() == WeightedVariants.class && model instanceof WeightedVariantsAccess wva) {
+                Object rawList = wva.marrow$weightedList();
+                if (!(rawList instanceof WeightedList<?> wl)) {
+                    return false;
+                }
+                List<Weighted<BlockStateModel>> items = ((WeightedList<BlockStateModel>) wl).unwrap();
+                if (items.isEmpty()) {
+                    return false;
+                }
+                for (int i = 0, n = items.size(); i < n; i++) {
+                    if (!hasNoUnculledQuads(items.get(i).value())) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            return false;
+        }
+
+        int getQuadShapeFlags(BakedQuad quad) {
+            int flags = quadShapeCache.getInt(quad);
+            if (flags != -1) {
+                return flags;
+            }
+            flags = classifyQuadShape(quad);
+            if (quadShapeCache.size() >= 8192) {
+                quadShapeCache.clear();
+            }
+            quadShapeCache.put(quad, flags);
+            return flags;
+        }
 
         byte[] qBucket = new byte[128];
         float[] qPlane = new float[128];
@@ -3865,13 +5451,13 @@ public final class RenderpearlTerrainAccel {
         }
     }
 
-    private static final class FastLightCache {
+    static final class FastLightCache {
         private static final int DIM = 20;
         private static final int SIZE = DIM * DIM * DIM;
         private static final int FB_MASK = 255;
 
-        private final int[] colorVal = new int[SIZE];
-        private final short[] colorStamp = new short[SIZE];
+        final int[] colorVal = new int[SIZE];
+        final short[] colorStamp = new short[SIZE];
         private final float[] shadeVal = new float[SIZE];
         private final short[] shadeStamp = new short[SIZE];
 
@@ -3883,10 +5469,11 @@ public final class RenderpearlTerrainAccel {
         private final float[] fbShadeVal = new float[FB_MASK + 1];
         private final short[] fbShadeStamp = new short[FB_MASK + 1];
 
-        private short stamp = 1;
-        private boolean anchored;
-        private int baseX, baseY, baseZ;
-        private Object lastGetter;
+        short stamp = 1;
+        boolean anchored;
+        boolean enabled;
+        int baseX, baseY, baseZ;
+        Object lastGetter;
 
         void reset() {
             lastGetter = null;
@@ -3900,6 +5487,67 @@ public final class RenderpearlTerrainAccel {
                 next = 1;
             }
             stamp = (short) next;
+        }
+
+        void anchorForSection(Object getter, int bx, int by, int bz) {
+            if (getter != lastGetter || (anchored && (baseX != bx || baseY != by || baseZ != bz))) {
+                reset();
+                lastGetter = getter;
+            }
+            baseX = bx;
+            baseY = by;
+            baseZ = bz;
+            anchored = true;
+        }
+
+        int getLightCoordsAt(
+            BlockAndLightGetter getter,
+            BlockState state,
+            int idx,
+            int x, int y, int z,
+            BlockPos.MutableBlockPos scratch
+        ) {
+            if (state.emissiveRendering()) {
+                return LightCoordsUtil.FULL_BRIGHT;
+            }
+            short s = stamp;
+            int packed;
+            if (colorStamp[idx] == s) {
+                if (STATS_ENABLED) STAT_LIGHT_HITS.incrementAndGet();
+                packed = colorVal[idx];
+            } else {
+                packed = LightCoordsUtil.BrightnessGetter.DEFAULT.packedBrightness(getter, scratch.set(x, y, z));
+                colorVal[idx] = packed;
+                colorStamp[idx] = s;
+                if (STATS_ENABLED) STAT_LIGHT_MISSES.incrementAndGet();
+            }
+            int emission = state.getLightEmission();
+            if (emission > 0) {
+                int blockLight = LightCoordsUtil.block(packed);
+                if (blockLight < emission) {
+                    return LightCoordsUtil.withBlock(packed, emission);
+                }
+            }
+            return packed;
+        }
+
+        float getShadeAt(
+            BlockAndTintGetter getter,
+            BlockState state,
+            int idx,
+            int x, int y, int z,
+            BlockPos.MutableBlockPos scratch
+        ) {
+            short s = stamp;
+            if (shadeStamp[idx] == s) {
+                if (STATS_ENABLED) STAT_LIGHT_HITS.incrementAndGet();
+                return shadeVal[idx];
+            }
+            float v = state.getShadeBrightness(getter, scratch.set(x, y, z));
+            shadeVal[idx] = v;
+            shadeStamp[idx] = s;
+            if (STATS_ENABLED) STAT_LIGHT_MISSES.incrementAndGet();
+            return v;
         }
 
         private void ensureAnchor(Object getter, int x, int y, int z) {
@@ -3997,6 +5645,378 @@ public final class RenderpearlTerrainAccel {
             h *= 0xBF58476D1CE4E5B9L;
             h ^= (h >>> 27);
             return (int) h & FB_MASK;
+        }
+    }
+
+    private static final class ModelEntry {
+        final BlockStateModel model;
+        final boolean forceOpaque;
+        final boolean noUnculledQuads;
+        final boolean isMarrowBlock;
+        final boolean isSingleVariant;
+
+        ModelEntry(
+            BlockStateModel model, boolean forceOpaque, boolean noUnculledQuads,
+            boolean isMarrowBlock, boolean isSingleVariant
+        ) {
+            this.model = model;
+            this.forceOpaque = forceOpaque;
+            this.noUnculledQuads = noUnculledQuads;
+            this.isMarrowBlock = isMarrowBlock;
+            this.isSingleVariant = isSingleVariant;
+        }
+    }
+
+    private static final class CompileOutputs implements FluidRenderer.Output {
+        final SectionBufferBuilder[] builders = new SectionBufferBuilder[LAYER_COUNT];
+        SectionBufferBuilderPack pack;
+
+        final BlockQuadOutput blockOut = (ox, oy, oz, quad, qi) -> {
+            ChunkSectionLayer layer = quad.materialInfo().layer();
+            getOrBegin(layer).addQuad(ox, oy, oz, quad, qi);
+        };
+
+        final BlockQuadOutput solidOut = (ox, oy, oz, quad, qi) ->
+            getOrBegin(ChunkSectionLayer.SOLID).addQuad(ox, oy, oz, quad, qi);
+
+        void bind(SectionBufferBuilderPack p) {
+            pack = p;
+            Arrays.fill(builders, null);
+        }
+
+        void release() {
+            pack = null;
+            Arrays.fill(builders, null);
+        }
+
+        SectionBufferBuilder getOrBegin(ChunkSectionLayer layer) {
+            int ord = layer.ordinal();
+            SectionBufferBuilder b = builders[ord];
+            if (b == null) {
+                b = new SectionBufferBuilder(pack.buffer(layer), PrimitiveTopology.QUADS, layer);
+                builders[ord] = b;
+            }
+            return b;
+        }
+
+        @Override
+        public void put(
+            ChunkSectionLayer layer,
+            float ox, float oy, float oz,
+            BakedQuad quad,
+            int tintColor,
+            int shade,
+            int lightCoords
+        ) {
+            getOrBegin(layer).addFluidQuad(ox, oy, oz, quad, tintColor, shade, lightCoords);
+        }
+    }
+
+    /**
+     * Thread-local 20x20x20 region {@link BlockState} cache bound to a {@link RenderSectionRegion}
+     * for one {@code SectionCompiler.compile} call. Center {@code [0..15]^3} blocks unpack into a
+     * 4 KiB primitive {@code byte[4096]} palette-index array (zero G1GC write barriers per block,
+     * zero generation-stamp checks on center reads); border positions in {@code [-2..17]} outside
+     * {@code [0..15]} populate lazily on first miss.
+     */
+    static final class RegionBlockCache {
+        private static final int DIM = 20;
+        private static final int SIZE = DIM * DIM * DIM;
+        static final int MODE_UNIFORM = 0;
+        static final int MODE_PALETTE = 1;
+        static final int MODE_FALLBACK = 2;
+
+        static final int PAL_FLAG_AIR = 1;
+        static final int PAL_FLAG_SOLID = 2;
+        static final int PAL_FLAG_FLUID = 4;
+        static final int PAL_FLAG_BE = 8;
+        static final int PAL_FLAG_MODEL = 16;
+        static final int PAL_FLAG_OCC_MODEL = 32;
+
+        // 4 KiB L1-resident center palette IDs indexed by (y << 8) | (z << 4) | x.
+        final byte[] centerIds = new byte[4096];
+        final BlockState[] palTable = new BlockState[256];
+        final byte[] palFlags = new byte[256];
+        final Fluid[] palFluid = new Fluid[256];
+        final ModelEntry[] palModels = new ModelEntry[256];
+        int palSize;
+        int centerMode;
+        BlockState uniform;
+        PalettedContainer<BlockState> fallbackCenter;
+
+        // Lazy border cache for coordinates in [-2..17] outside [0..15].
+        final BlockState[] states = new BlockState[SIZE];
+        final short[] stamps = new short[SIZE];
+        @SuppressWarnings("unchecked")
+        final PalettedContainer<BlockState>[] containers = (PalettedContainer<BlockState>[]) new PalettedContainer<?>[27];
+
+        short stamp = 1;
+        int originX, originY, originZ;
+        int baseX, baseY, baseZ;
+        int minSX, minSY, minSZ;
+
+        @SuppressWarnings("unchecked")
+        boolean beginAndUnpackCenter(
+            int originX, int originY, int originZ,
+            int minSX, int minSY, int minSZ,
+            Object[] sections,
+            PalettedContainer<BlockState> centerStates,
+            BlockState uniformState,
+            Object[] snap
+        ) {
+            int next = (stamp & 0xFFFF) + 1;
+            if (next > 0xFFFF) {
+                Arrays.fill(stamps, (short) 0);
+                next = 1;
+            }
+            this.stamp = (short) next;
+            this.originX = originX;
+            this.originY = originY;
+            this.originZ = originZ;
+            this.baseX = originX - 2;
+            this.baseY = originY - 2;
+            this.baseZ = originZ - 2;
+            this.minSX = minSX;
+            this.minSY = minSY;
+            this.minSZ = minSZ;
+            this.palSize = 0;
+            this.uniform = null;
+            this.fallbackCenter = null;
+
+            int nSec = Math.min(sections.length, 27);
+            for (int i = 0; i < nSec; i++) {
+                Object raw = sections[i];
+                containers[i] = raw instanceof SectionCopyAccess sca
+                    ? (PalettedContainer<BlockState>) sca.marrow$section()
+                    : null;
+            }
+
+            if (uniformState != null) {
+                if (uniformState.isAir()) {
+                    return false;
+                }
+                this.centerMode = MODE_UNIFORM;
+                this.uniform = uniformState;
+                return true;
+            }
+
+            if (centerStates instanceof MarrowPalettedContainerAccess acc) {
+                acc.marrow$snapshotData(snap);
+                Object palObj = snap[0];
+                Object stoObj = snap[1];
+                snap[0] = null;
+                snap[1] = null;
+                if (stoObj instanceof SimpleBitStorage sbs
+                    && (palObj instanceof LinearPalette || palObj instanceof HashMapPalette)) {
+                    int rc = unpackSimplePalette((Palette<BlockState>) palObj, sbs);
+                    if (rc == 0) {
+                        return false;
+                    }
+                    if (rc > 0) {
+                        return true;
+                    }
+                }
+            }
+
+            // Generic fallback (e.g. GlobalPalette > 256 unique states in one section).
+            this.centerMode = MODE_FALLBACK;
+            this.fallbackCenter = centerStates;
+            return true;
+        }
+
+        /** Returns 1 if unpacked with non-air, 0 if all-air, -1 to fall back. */
+        int unpackSimplePalette(Palette<BlockState> pal, SimpleBitStorage sbs) {
+            int bits = sbs.getBits();
+            int pSize = pal.getSize();
+            if (bits < 1 || bits > 8 || pSize <= 0 || pSize > (1 << bits) || sbs.getSize() != 4096) {
+                return -1;
+            }
+            int valuesPerLong = 64 / bits;
+            int expectedWords = (4096 + valuesPerLong - 1) / valuesPerLong;
+            long[] raw = sbs.getRaw();
+            if (raw == null || raw.length != expectedWords) {
+                return -1;
+            }
+            BlockState[] pt = this.palTable;
+            byte[] pf = this.palFlags;
+            Fluid[] pfl = this.palFluid;
+            ModelEntry[] pm = this.palModels;
+            boolean anyNonAir = false;
+            for (int i = 0; i < pSize; i++) {
+                BlockState bs = pal.valueFor(i);
+                pt[i] = bs;
+                pm[i] = null;
+                int f = 0;
+                if (bs.isAir()) {
+                    f = PAL_FLAG_AIR;
+                    pfl[i] = null;
+                } else {
+                    anyNonAir = true;
+                    boolean solid = bs.isSolidRender();
+                    boolean model = bs.getRenderShape() == RenderShape.MODEL;
+                    if (solid) f |= PAL_FLAG_SOLID;
+                    if (model) f |= PAL_FLAG_MODEL;
+                    if (solid && model && bs.canOcclude()) f |= PAL_FLAG_OCC_MODEL;
+                    if (bs.hasBlockEntity()) f |= PAL_FLAG_BE;
+                    FluidState fs = bs.getFluidState();
+                    if (!fs.isEmpty()) {
+                        f |= PAL_FLAG_FLUID;
+                        pfl[i] = fs.getType();
+                    } else {
+                        pfl[i] = null;
+                    }
+                }
+                pf[i] = (byte) f;
+            }
+            if (!anyNonAir) {
+                Arrays.fill(pt, 0, pSize, null);
+                Arrays.fill(pfl, 0, pSize, null);
+                return 0;
+            }
+            if (pSize < pf.length) {
+                Arrays.fill(pf, pSize, pf.length, (byte) 0);
+            }
+            if (bits == 4) {
+                unpackBits4(raw, this.centerIds);
+            } else {
+                unpackBitsGeneral(raw, bits, valuesPerLong, this.centerIds);
+            }
+            if (pSize < (1 << bits)) {
+                byte[] ids = this.centerIds;
+                for (int i = 0; i < 4096; i++) {
+                    if ((ids[i] & 0xFF) >= pSize) {
+                        Arrays.fill(pt, 0, pSize, null);
+                        Arrays.fill(pfl, 0, pSize, null);
+                        return -1;
+                    }
+                }
+            }
+            this.palSize = pSize;
+            this.centerMode = MODE_PALETTE;
+            return 1;
+        }
+
+        static void unpackBits4(long[] raw, byte[] dst) {
+            for (int w = 0, base = 0; w < 256; w++, base += 16) {
+                long word = raw[w];
+                dst[base]      = (byte) (word & 15L);
+                dst[base + 1]  = (byte) ((word >>> 4) & 15L);
+                dst[base + 2]  = (byte) ((word >>> 8) & 15L);
+                dst[base + 3]  = (byte) ((word >>> 12) & 15L);
+                dst[base + 4]  = (byte) ((word >>> 16) & 15L);
+                dst[base + 5]  = (byte) ((word >>> 20) & 15L);
+                dst[base + 6]  = (byte) ((word >>> 24) & 15L);
+                dst[base + 7]  = (byte) ((word >>> 28) & 15L);
+                dst[base + 8]  = (byte) ((word >>> 32) & 15L);
+                dst[base + 9]  = (byte) ((word >>> 36) & 15L);
+                dst[base + 10] = (byte) ((word >>> 40) & 15L);
+                dst[base + 11] = (byte) ((word >>> 44) & 15L);
+                dst[base + 12] = (byte) ((word >>> 48) & 15L);
+                dst[base + 13] = (byte) ((word >>> 52) & 15L);
+                dst[base + 14] = (byte) ((word >>> 56) & 15L);
+                dst[base + 15] = (byte) ((word >>> 60) & 15L);
+            }
+        }
+
+        static void unpackBitsGeneral(long[] raw, int bits, int valuesPerLong, byte[] dst) {
+            int mask = (1 << bits) - 1;
+            int wordIdx = 0;
+            int rem = 0;
+            long word = 0L;
+            for (int i = 0; i < 4096; i++) {
+                if (rem == 0) {
+                    word = raw[wordIdx++];
+                    rem = valuesPerLong;
+                }
+                dst[i] = (byte) ((int) word & mask);
+                word >>>= bits;
+                rem--;
+            }
+        }
+
+        BlockState getCenterFallback(int x, int y, int z, int gridIdx) {
+            if (centerMode == MODE_UNIFORM) {
+                return uniform;
+            }
+            if (stamps[gridIdx] == stamp) {
+                return states[gridIdx];
+            }
+            BlockState bs = fallbackCenter.get(x, y, z);
+            states[gridIdx] = bs;
+            stamps[gridIdx] = stamp;
+            return bs;
+        }
+
+        void detach() {
+            if (palSize > 0) {
+                Arrays.fill(palTable, 0, palSize, null);
+                Arrays.fill(palFluid, 0, palSize, null);
+                Arrays.fill(palModels, 0, palSize, null);
+                palSize = 0;
+            }
+            uniform = null;
+            fallbackCenter = null;
+            Arrays.fill(containers, null);
+        }
+
+        BlockState getOrFetch(int x, int y, int z) {
+            int lx = x - originX;
+            int ly = y - originY;
+            int lz = z - originZ;
+            if (((lx | ly | lz) & ~15) == 0) {
+                int mode = centerMode;
+                if (mode == MODE_PALETTE) {
+                    return palTable[centerIds[(ly << 8) | (lz << 4) | lx] & 0xFF];
+                }
+                if (mode == MODE_UNIFORM) {
+                    return uniform;
+                }
+            }
+            int dx = lx + 2;
+            int dy = ly + 2;
+            int dz = lz + 2;
+            if ((dx | dy | dz) >= 0 && dx < DIM && dy < DIM && dz < DIM) {
+                int idx = (dy * DIM + dz) * DIM + dx;
+                if (stamps[idx] == stamp) {
+                    return states[idx];
+                }
+                return fetchAndStore(idx, x, y, z);
+            }
+            return null;
+        }
+
+        BlockState getAt(int idx, int x, int y, int z) {
+            int lx = x - originX;
+            int ly = y - originY;
+            int lz = z - originZ;
+            if (((lx | ly | lz) & ~15) == 0) {
+                int mode = centerMode;
+                if (mode == MODE_PALETTE) {
+                    return palTable[centerIds[(ly << 8) | (lz << 4) | lx] & 0xFF];
+                }
+                if (mode == MODE_UNIFORM) {
+                    return uniform;
+                }
+            }
+            if (stamps[idx] == stamp) {
+                return states[idx];
+            }
+            return fetchAndStore(idx, x, y, z);
+        }
+
+        private BlockState fetchAndStore(int idx, int x, int y, int z) {
+            int sx = (x >> 4) - minSX;
+            int sy = (y >> 4) - minSY;
+            int sz = (z >> 4) - minSZ;
+            if (sx < 0 || sx >= 3 || sy < 0 || sy >= 3 || sz < 0 || sz >= 3) {
+                return Blocks.AIR.defaultBlockState();
+            }
+            int secIdx = sx + sy * 3 + sz * 9;
+            PalettedContainer<BlockState> c = containers[secIdx];
+            BlockState bs = c == null ? Blocks.AIR.defaultBlockState() : c.get(x & 15, y & 15, z & 15);
+            states[idx] = bs;
+            stamps[idx] = stamp;
+            return bs;
         }
     }
 
