@@ -13,10 +13,8 @@ import java.lang.classfile.FieldModel;
 import java.lang.classfile.Label;
 import java.lang.classfile.MethodModel;
 import java.lang.classfile.MethodTransform;
-import java.lang.classfile.TypeKind;
 import java.lang.classfile.constantpool.ClassEntry;
 import java.lang.classfile.instruction.InvokeInstruction;
-import java.lang.classfile.instruction.ReturnInstruction;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.ConstantDescs;
 import java.lang.constant.MethodTypeDesc;
@@ -61,11 +59,34 @@ public final class Mc264WorldgenAccelHooks {
         "(Lnet/minecraft/world/level/chunk/Strategy;)"
             + "Lnet/minecraft/world/level/chunk/PalettedContainerRO$PackedData;";
 
-    static final String METHOD_RTREE_SEARCH = "search";
-    static final String DESC_RTREE_SEARCH =
-        "(Lnet/minecraft/world/level/biome/Climate$TargetPoint;"
-            + "Lnet/minecraft/world/level/biome/Climate$DistanceMetric;)"
-            + "Ljava/lang/Object;";
+    private static final String CLIMATE = "net/minecraft/world/level/biome/Climate$";
+    public static final String CLS_CLIMATE_PARAMETER_LIST = CLIMATE + "ParameterList";
+    public static final String CLS_CLIMATE_RTREE_NODE = CLS_CLIMATE_RTREE + "$Node";
+    public static final String CLS_CLIMATE_RTREE_SUBTREE = CLS_CLIMATE_RTREE + "$SubTree";
+    public static final String CLS_CLIMATE_RTREE_LEAF = CLS_CLIMATE_RTREE + "$Leaf";
+    private static final String FIND = "findValueIndex";
+    private static final String FIND_DESC = "(L" + CLIMATE + "TargetPoint;)Ljava/lang/Object;";
+
+    public interface RTreeBridge {
+        Object marrow$root();
+        ThreadLocal<Object> marrow$lastResult();
+        Object marrow$getFlat();
+        void marrow$setFlat(Object flat);
+    }
+
+    public interface RTreeNodeBridge {
+        Object[] marrow$parameterSpace();
+    }
+
+    public interface RTreeSubTreeBridge extends RTreeNodeBridge {
+        Object[] marrow$children();
+    }
+
+    public interface RTreeLeafBridge extends RTreeNodeBridge {
+        Object marrow$value();
+        int marrow$getLeafIdx();
+        void marrow$setLeafIdx(int index);
+    }
 
     private static final int ACC_PUBLIC_SYNTHETIC =
         ClassFile.ACC_PUBLIC | ClassFile.ACC_SYNTHETIC;
@@ -82,9 +103,6 @@ public final class Mc264WorldgenAccelHooks {
         ClassDesc.ofInternalName("net/minecraft/world/level/chunk/Configuration");
     private static final ClassDesc CD_RTREE =
         ClassDesc.ofInternalName(CLS_CLIMATE_RTREE);
-    private static final ClassDesc CD_THREAD_LOCAL =
-        ClassDesc.ofInternalName("java/lang/ThreadLocal");
-
     private static final MethodTypeDesc MTD_TRY_FILL_BIOMES = MethodTypeDesc.ofDescriptor(
         "(Lnet/minecraft/world/level/chunk/ChunkAccess;"
             + "Lnet/minecraft/world/level/biome/NoiseBiomeResolver;"
@@ -100,26 +118,14 @@ public final class Mc264WorldgenAccelHooks {
         "()Lnet/minecraft/world/level/chunk/Palette;");
     private static final MethodTypeDesc MTD_DATA_STORAGE = MethodTypeDesc.ofDescriptor(
         "()Lnet/minecraft/util/BitStorage;");
-    private static final MethodTypeDesc MTD_TL_GET = MethodTypeDesc.ofDescriptor(
-        "()Ljava/lang/Object;");
-    private static final MethodTypeDesc MTD_LOOKUP_CLIMATE = MethodTypeDesc.ofDescriptor(
-        "(Ljava/lang/Object;"
-            + "Lnet/minecraft/world/level/biome/Climate$TargetPoint;"
-            + "Ljava/lang/Object;"
-            + "Ljava/lang/ThreadLocal;"
-            + "Ljava/lang/Object;)Ljava/lang/Object;");
-    private static final MethodTypeDesc MTD_RECORD_CLIMATE = MethodTypeDesc.ofDescriptor(
-        "(Ljava/lang/Object;"
-            + "Ljava/lang/Object;"
-            + "Lnet/minecraft/world/level/biome/Climate$TargetPoint;"
-            + "Ljava/lang/Object;"
-            + "Ljava/lang/Object;"
-            + "Ljava/lang/Object;)V");
+    private static final MethodTypeDesc MTD_FIND = MethodTypeDesc.ofDescriptor(
+        "(Ljava/lang/Object;" + FIND_DESC.substring(1));
 
     private static final Set<String> ALL_TARGETS = Set.of(
         CLS_CHUNK_GENERATOR,
         CLS_PALETTED_CONTAINER,
-        CLS_CLIMATE_RTREE
+        CLS_CLIMATE_PARAMETER_LIST, CLS_CLIMATE_RTREE, CLS_CLIMATE_RTREE_NODE,
+        CLS_CLIMATE_RTREE_SUBTREE, CLS_CLIMATE_RTREE_LEAF
     );
 
     /**
@@ -174,7 +180,9 @@ public final class Mc264WorldgenAccelHooks {
         return switch (internalName) {
             case CLS_CHUNK_GENERATOR -> patchChunkGenerator(classBytes, eff);
             case CLS_PALETTED_CONTAINER -> patchPalettedContainer(classBytes, eff);
-            case CLS_CLIMATE_RTREE -> patchClimateRTree(classBytes, eff);
+            case CLS_CLIMATE_PARAMETER_LIST -> patchParameterList(classBytes, eff);
+            case CLS_CLIMATE_RTREE, CLS_CLIMATE_RTREE_NODE, CLS_CLIMATE_RTREE_SUBTREE,
+                CLS_CLIMATE_RTREE_LEAF -> patchTreeBridge(internalName, classBytes, eff);
             default -> null;
         };
     }
@@ -298,89 +306,93 @@ public final class Mc264WorldgenAccelHooks {
             MethodTransform.transformingCode(head)));
     }
 
-    private static byte[] patchClimateRTree(byte[] classBytes, ClassHierarchyResolver resolver) {
+    private static byte[] patchParameterList(byte[] bytes, ClassHierarchyResolver resolver) {
         ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolver));
-        ClassModel model = cf.parse(classBytes);
-        if (methodInvokes(
-            model, METHOD_RTREE_SEARCH, DESC_RTREE_SEARCH,
-            RUNTIME, "lookupClimate")) {
+        ClassModel model = cf.parse(bytes);
+        if (methodInvokes(model, FIND, FIND_DESC, RUNTIME, "tryFindClimate")) {
             return null;
         }
-        require(
-            hasInstanceField(model, "lastResult", "Ljava/lang/ThreadLocal;"),
-            CLS_CLIMATE_RTREE,
-            "instance field lastResult");
-        require(
-            hasMethod(model, METHOD_RTREE_SEARCH, DESC_RTREE_SEARCH, false),
-            CLS_CLIMATE_RTREE,
-            METHOD_RTREE_SEARCH + DESC_RTREE_SEARCH);
-
-        CodeTransform wrap = new CodeTransform() {
-            private int capturedSlot = -1;
-            private int prevSlot = -1;
-
+        require(hasInstanceField(model, "index", CD_RTREE.descriptorString()), CLS_CLIMATE_PARAMETER_LIST, "index");
+        require(hasMethod(model, FIND, FIND_DESC, false), CLS_CLIMATE_PARAMETER_LIST, FIND + FIND_DESC);
+        CodeTransform head = new CodeTransform() {
             @Override
             public void atStart(CodeBuilder cb) {
-                capturedSlot = cb.allocateLocal(TypeKind.INT);
-                prevSlot = cb.allocateLocal(TypeKind.REFERENCE);
-                cb.iconst_0();
-                cb.istore(capturedSlot);
-                cb.aconst_null();
-                cb.astore(prevSlot);
-
                 Label skip = cb.newLabel();
-                cb.getstatic(CD_STATE, "worldgenAccel", ConstantDescs.CD_boolean);
-                cb.ifeq(skip);
-
-                cb.aload(0);
-                cb.getfield(CD_RTREE, "lastResult", CD_THREAD_LOCAL);
-                cb.invokevirtual(CD_THREAD_LOCAL, "get", MTD_TL_GET);
-                cb.astore(prevSlot);
-
-                cb.aload(0);
-                cb.aload(1);
-                cb.aload(2);
-                cb.aload(0);
-                cb.getfield(CD_RTREE, "lastResult", CD_THREAD_LOCAL);
-                cb.aload(prevSlot);
-                cb.invokestatic(CD_RUNTIME, "lookupClimate", MTD_LOOKUP_CLIMATE);
-                cb.dup();
-                cb.getstatic(CD_RUNTIME, "CLIMATE_MISS", ConstantDescs.CD_Object);
                 Label miss = cb.newLabel();
-                cb.if_acmpeq(miss);
-                cb.areturn();
-
-                cb.labelBinding(miss);
-                cb.pop();
-                cb.iconst_1();
-                cb.istore(capturedSlot);
-                cb.labelBinding(skip);
+                cb.getstatic(CD_STATE, "worldgenAccel", ConstantDescs.CD_boolean).ifeq(skip);
+                cb.aload(0).getfield(ClassDesc.ofInternalName(CLS_CLIMATE_PARAMETER_LIST), "index", CD_RTREE);
+                cb.aload(1).invokestatic(CD_RUNTIME, "tryFindClimate", MTD_FIND);
+                cb.dup().getstatic(CD_RUNTIME, "CLIMATE_MISS", ConstantDescs.CD_Object);
+                cb.if_acmpeq(miss).areturn();
+                cb.labelBinding(miss).pop().labelBinding(skip);
             }
 
             @Override
             public void accept(CodeBuilder cb, CodeElement el) {
-                if (el instanceof ReturnInstruction ri && ri.typeKind() == TypeKind.REFERENCE) {
-                    Label skipRec = cb.newLabel();
-                    cb.iload(capturedSlot);
-                    cb.ifeq(skipRec);
-                    cb.dup();
-                    cb.aload(0);
-                    cb.aload(1);
-                    cb.aload(2);
-                    cb.aload(prevSlot);
-                    cb.aload(0);
-                    cb.getfield(CD_RTREE, "lastResult", CD_THREAD_LOCAL);
-                    cb.invokevirtual(CD_THREAD_LOCAL, "get", MTD_TL_GET);
-                    cb.invokestatic(CD_RUNTIME, "recordClimate", MTD_RECORD_CLIMATE);
-                    cb.labelBinding(skipRec);
-                }
                 cb.with(el);
             }
         };
         return cf.transformClass(model, ClassTransform.transformingMethods(
-            mm -> METHOD_RTREE_SEARCH.equals(mm.methodName().stringValue())
-                && DESC_RTREE_SEARCH.equals(mm.methodType().stringValue()),
-            MethodTransform.transformingCode(wrap)));
+            mm -> FIND.equals(mm.methodName().stringValue()) && FIND_DESC.equals(mm.methodType().stringValue()),
+            MethodTransform.transformingCode(head)));
+    }
+
+    private static MethodSpec getter(ClassModel model, String field, ClassDesc type, ClassDesc result) {
+        String name = model.thisClass().asInternalName();
+        require(hasInstanceField(model, field, type.descriptorString()), name, field);
+        return new MethodSpec(ACC_PUBLIC_SYNTHETIC, "marrow$" + field, "()" + result.descriptorString(),
+            cb -> cb.aload(0).getfield(ClassDesc.ofInternalName(name), field, type).areturn());
+    }
+
+    private static byte[] patchTreeBridge(String name, byte[] bytes, ClassHierarchyResolver resolver) {
+        ClassModel model = ClassFile.of().parse(bytes);
+        String bridge = "com/marrow/hostcore/Mc264WorldgenAccelHooks$" + switch (name) {
+            case CLS_CLIMATE_RTREE -> "RTreeBridge";
+            case CLS_CLIMATE_RTREE_NODE -> "RTreeNodeBridge";
+            case CLS_CLIMATE_RTREE_SUBTREE -> "RTreeSubTreeBridge";
+            default -> "RTreeLeafBridge";
+        };
+        if (hasInterface(model, bridge)) {
+            return null;
+        }
+        ClassDesc node = ClassDesc.ofInternalName(CLS_CLIMATE_RTREE_NODE);
+        ClassDesc object = ConstantDescs.CD_Object;
+        ClassDesc local = ClassDesc.ofInternalName("java/lang/ThreadLocal");
+        ClassDesc leaf = ClassDesc.ofInternalName(CLS_CLIMATE_RTREE_LEAF);
+        int flags = ClassFile.ACC_PRIVATE | ClassFile.ACC_SYNTHETIC;
+        List<ClassFileHooker.FieldSpec> fields = List.of();
+        List<MethodSpec> methods;
+        switch (name) {
+            case CLS_CLIMATE_RTREE -> {
+                fields = List.of(new ClassFileHooker.FieldSpec(flags | ClassFile.ACC_VOLATILE,
+                    "marrow$flat", object.descriptorString()));
+                methods = List.of(
+                    getter(model, "root", node, object),
+                    getter(model, "lastResult", local, local),
+                    new MethodSpec(ACC_PUBLIC_SYNTHETIC, "marrow$getFlat", "()Ljava/lang/Object;",
+                        cb -> cb.aload(0).getfield(CD_RTREE, "marrow$flat", object).areturn()),
+                    new MethodSpec(ACC_PUBLIC_SYNTHETIC, "marrow$setFlat", "(Ljava/lang/Object;)V",
+                        cb -> cb.aload(0).aload(1).putfield(CD_RTREE, "marrow$flat", object).return_()));
+            }
+            case CLS_CLIMATE_RTREE_NODE -> methods = List.of(getter(model, "parameterSpace",
+                ClassDesc.ofInternalName(CLIMATE + "Parameter").arrayType(), object.arrayType()));
+            case CLS_CLIMATE_RTREE_SUBTREE -> methods = List.of(
+                getter(model, "children", node.arrayType(), object.arrayType()));
+            default -> {
+                // Store index + 1 so the JVM default zero decodes to an unassigned index.
+                fields = List.of(new ClassFileHooker.FieldSpec(flags, "marrow$leafIdx", "I"));
+                methods = List.of(
+                    getter(model, "value", object, object),
+                    new MethodSpec(ACC_PUBLIC_SYNTHETIC, "marrow$getLeafIdx", "()I",
+                        cb -> cb.aload(0).getfield(leaf, "marrow$leafIdx", ConstantDescs.CD_int)
+                            .iconst_1().isub().ireturn()),
+                    new MethodSpec(ACC_PUBLIC_SYNTHETIC, "marrow$setLeafIdx", "(I)V",
+                        cb -> cb.aload(0).iload(1).iconst_1().iadd()
+                            .putfield(leaf, "marrow$leafIdx", ConstantDescs.CD_int).return_()));
+            }
+        }
+        return ClassFileHooker.apply(bytes, List.of(), fields, List.of(bridge), methods,
+            ClassFileHooker.offlineResolver(resolver));
     }
 
     private static boolean hasInterface(ClassModel model, String internalName) {

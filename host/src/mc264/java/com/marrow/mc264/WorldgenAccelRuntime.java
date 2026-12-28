@@ -1,13 +1,15 @@
 package com.marrow.mc264;
 
+import com.marrow.hostcore.Mc264WorldgenAccelHooks.RTreeBridge;
+import com.marrow.hostcore.Mc264WorldgenAccelHooks.RTreeLeafBridge;
+import com.marrow.hostcore.Mc264WorldgenAccelHooks.RTreeNodeBridge;
+import com.marrow.hostcore.Mc264WorldgenAccelHooks.RTreeSubTreeBridge;
 import com.marrow.hostcore.Mc264WorldgenAccelHooks.PackBridge;
 import it.unimi.dsi.fastutil.objects.ObjectArraySet;
-import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.IdentityHashMap;
 import java.util.Optional;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.IntUnaryOperator;
 import net.minecraft.core.Holder;
 import net.minecraft.core.QuartPos;
@@ -42,7 +44,7 @@ import net.minecraft.world.level.levelgen.RandomState;
  */
 public final class WorldgenAccelRuntime {
 
-    /** Sentinel returned by {@link #lookupClimate} on a cache miss (distinct from {@code null} values). */
+    /** Sentinel returned by {@link #tryFindClimate} for vanilla fallback (distinct from {@code null} values). */
     public static final Object CLIMATE_MISS = new Object();
 
     private static final int MAX_COMPACT_SECTIONS = 4096;
@@ -50,11 +52,6 @@ public final class WorldgenAccelRuntime {
     private static final int LINEAR_PALETTE_LIMIT = 16;
     private static final int SLICE_SIZE = 6;
     private static final int SLICE_CELLS = SLICE_SIZE * SLICE_SIZE;
-    private static final int CLIMATE_SLOTS = 32;
-    private static final int CLIMATE_MASK = CLIMATE_SLOTS - 1;
-
-    private static final AtomicLong CLIMATE_EPOCH = new AtomicLong(1L);
-
     /** Primitive-only scratch buffer for {@link #tryPack}; retains zero object references. */
     private static final ThreadLocal<int[]> PACK_REMAP_SCRATCH =
         ThreadLocal.withInitial(() -> new int[MAX_COMPACT_PALETTE]);
@@ -63,21 +60,7 @@ public final class WorldgenAccelRuntime {
     private static final ThreadLocal<Object[]> PACK_PAIR_SCRATCH =
         ThreadLocal.withInitial(() -> new Object[2]);
 
-    /** Per-thread weak-referenced direct-mapped cache for {@code Climate.RTree.search}. */
-    private static final ThreadLocal<ClimateCache> CLIMATE_CACHE =
-        ThreadLocal.withInitial(ClimateCache::new);
-
     private WorldgenAccelRuntime() {}
-
-    /**
-     * Invalidates all per-thread climate caches across every thread and clears the calling thread's
-     * weak-reference slots immediately. Idle foreign threads hold only {@link WeakReference}s, so
-     * unloaded worlds and {@code Climate.RTree} instances remain immediately collectable.
-     */
-    public static void clearCaches() {
-        CLIMATE_EPOCH.incrementAndGet();
-        CLIMATE_CACHE.remove();
-    }
 
     // -------------------------------------------------------------------------
     // 1. Compact chunk biome snapshot (ChunkGenerator.lambda$createBiomes$0)
@@ -992,223 +975,228 @@ public final class WorldgenAccelRuntime {
     }
 
     // -------------------------------------------------------------------------
-    // 3. Exact-key Climate.RTree.search cache
-    // -------------------------------------------------------------------------
+    // 3. Flat default-metric climate search. Only the owning tree retains the index.
 
-    /**
-     * Checks the calling thread's weak-referenced cache for an exact match on
-     * {@code (tree, metric, target)} and compatible {@code lastResult} leaf.
-     *
-     * <p>A hit is valid only when {@code currentPrev == foundLeaf} (starting a search from the
-     * winning leaf of the exact same key can only prune a superset of subtrees, preserving ties,
-     * offsets, and {@code long} overflow semantics without modifying {@code lastResult}) or when
-     * {@code currentPrev == prevLeaf} (identical inputs to the recorded search, updating
-     * {@code lastResult} to {@code foundLeaf}).
-     */
-    @SuppressWarnings({"rawtypes", "unchecked"})
-    public static Object lookupClimate(
-        Object tree,
-        Climate.TargetPoint target,
-        Object metric,
-        ThreadLocal lastResult,
-        Object currentPrev
-    ) {
-        if (!WorldgenAccelState.isClimateCacheEnabled()
-            || tree == null
-            || target == null
-            || metric == null
-            || lastResult == null) {
-            return CLIMATE_MISS;
+    public static Object tryFindClimate(Object index, Climate.TargetPoint target) {
+        if (!WorldgenAccelState.isClimateRTreeEnabled() || !(index instanceof RTreeBridge tree)
+            || target == null) {
+            return climateFallback();
         }
-        long epoch = CLIMATE_EPOCH.get();
-        ClimateCache cache = CLIMATE_CACHE.get();
-        if (cache.epoch != epoch) {
-            cache.clear(epoch);
-            return recordClimateMiss();
+        long t = target.temperature(), h = target.humidity(), c = target.continentalness();
+        long e = target.erosion(), d = target.depth(), w = target.weirdness();
+        if (!safeAll(t, h, c, e, d, w)) {
+            return climateFallback();
         }
-        if (cache.treeRef == null || cache.treeRef.get() != tree
-            || cache.metricRef == null || cache.metricRef.get() != metric) {
-            return recordClimateMiss();
+        Object compiled = tree.marrow$getFlat();
+        if (compiled == null) {
+            compiled = compile(tree);
         }
-        long t = target.temperature();
-        long h = target.humidity();
-        long c = target.continentalness();
-        long e = target.erosion();
-        long d = target.depth();
-        long w = target.weirdness();
-        ClimateSlot slot = cache.slots[climateSlotIndex(t, h, c, e, d, w)];
-        if (slot.gen != cache.gen
-            || slot.t != t || slot.h != h || slot.c != c
-            || slot.e != e || slot.d != d || slot.w != w) {
-            return recordClimateMiss();
+        if (!(compiled instanceof FlatRTree flat) || !flat.overflowSafe) {
+            return climateFallback();
         }
-        Object foundLeaf = slot.foundLeafRef != null ? slot.foundLeafRef.get() : null;
-        if (foundLeaf == null) {
-            return recordClimateMiss();
+        ThreadLocal<Object> last = tree.marrow$lastResult();
+        Object previous = last.get();
+        int hint = previous instanceof RTreeLeafBridge leaf ? leaf.marrow$getLeafIdx() : -1;
+        if (previous != null && (hint < 0 || hint >= flat.leafNodes.length || flat.leafNodes[hint] != previous)) {
+            return climateFallback();
         }
-        Object value;
-        if (slot.valueIsNull) {
-            value = null;
-        } else {
-            value = slot.valueRef != null ? slot.valueRef.get() : null;
-            if (value == null) {
-                return recordClimateMiss();
-            }
-        }
-        if (currentPrev == foundLeaf) {
-            if (WorldgenAccelState.STATS) {
-                WorldgenAccelState.climateHits.increment();
-            }
-            return value;
-        }
-        boolean prevMatches = slot.prevWasNull
-            ? (currentPrev == null)
-            : (currentPrev != null && slot.prevLeafRef != null && slot.prevLeafRef.get() == currentPrev);
-        if (prevMatches) {
-            lastResult.set(foundLeaf);
-            if (WorldgenAccelState.STATS) {
-                WorldgenAccelState.climateHits.increment();
-            }
-            return value;
-        }
-        return recordClimateMiss();
-    }
-
-    /** Records a completed {@code Climate.RTree.search} result in the calling thread's weak cache. */
-    public static void recordClimate(
-        Object value,
-        Object tree,
-        Climate.TargetPoint target,
-        Object metric,
-        Object prevLeaf,
-        Object foundLeaf
-    ) {
-        if (!WorldgenAccelState.isClimateCacheEnabled()
-            || tree == null
-            || target == null
-            || metric == null
-            || foundLeaf == null) {
-            return;
-        }
-        long epoch = CLIMATE_EPOCH.get();
-        ClimateCache cache = CLIMATE_CACHE.get();
-        if (cache.epoch != epoch) {
-            cache.clear(epoch);
-        }
-        if (cache.treeRef == null || cache.treeRef.get() != tree
-            || cache.metricRef == null || cache.metricRef.get() != metric) {
-            cache.resetOwner(tree, metric);
-        }
-        long t = target.temperature();
-        long h = target.humidity();
-        long c = target.continentalness();
-        long e = target.erosion();
-        long d = target.depth();
-        long w = target.weirdness();
-        ClimateSlot slot = cache.slots[climateSlotIndex(t, h, c, e, d, w)];
-        slot.t = t;
-        slot.h = h;
-        slot.c = c;
-        slot.e = e;
-        slot.d = d;
-        slot.w = w;
-        if (prevLeaf == null) {
-            slot.prevWasNull = true;
-            slot.prevLeafRef = null;
-        } else {
-            slot.prevWasNull = false;
-            if (slot.prevLeafRef == null || slot.prevLeafRef.get() != prevLeaf) {
-                slot.prevLeafRef = new WeakReference<>(prevLeaf);
-            }
-        }
-        if (slot.foundLeafRef == null || slot.foundLeafRef.get() != foundLeaf) {
-            slot.foundLeafRef = new WeakReference<>(foundLeaf);
-        }
-        if (value == null) {
-            slot.valueIsNull = true;
-            slot.valueRef = null;
-        } else {
-            slot.valueIsNull = false;
-            if (slot.valueRef == null || slot.valueRef.get() != value) {
-                slot.valueRef = new WeakReference<>(value);
-            }
-        }
-        slot.gen = cache.gen;
-    }
-
-    private static Object recordClimateMiss() {
         if (WorldgenAccelState.STATS) {
-            WorldgenAccelState.climateMisses.increment();
+            WorldgenAccelState.climateFlatSearches.increment();
+        }
+        int best = flat.search(t, h, c, e, d, w, hint);
+        if (best != hint) {
+            last.set(flat.leafNodes[best]);
+        }
+        return flat.leafValues[best];
+    }
+
+    private static Object compile(RTreeBridge tree) {
+        synchronized (tree) {
+            Object compiled = tree.marrow$getFlat();
+            if (compiled == null) {
+                Object root = tree.marrow$root();
+                Counts counts = new Counts();
+                compiled = counts.visit(root) ? new FlatRTree(root, counts) : CLIMATE_MISS;
+                tree.marrow$setFlat(compiled);
+            }
+            return compiled;
+        }
+    }
+
+    private static Object climateFallback() {
+        if (WorldgenAccelState.STATS) {
+            WorldgenAccelState.climateFallbacks.increment();
         }
         return CLIMATE_MISS;
     }
 
-    private static int climateSlotIndex(long t, long h, long c, long e, long d, long w) {
-        long x = t * 0x9E3779B97F4A7C15L;
-        x ^= h * 0xBF58476D1CE4E5B9L;
-        x ^= c * 0x94D049BB133111EBL;
-        x ^= e * 0xD6E8FEB866AFD5B5L;
-        x ^= d * 0xA0761D6478BD642FL;
-        x ^= w * 0xE7037ED1A0B428DBL;
-        x ^= x >>> 32;
-        x ^= x >>> 16;
-        return (int) x & CLIMATE_MASK;
+    // Even seven squared differences of 2,000,001 fit comfortably in a signed long.
+    private static final long SAFE_LIMIT = 1_000_000L;
+
+    private static boolean safe(long v) {
+        return ((v + SAFE_LIMIT) | (SAFE_LIMIT - v)) >= 0L;
     }
 
-    private static final class ClimateSlot {
-        int gen;
-        long t;
-        long h;
-        long c;
-        long e;
-        long d;
-        long w;
-        boolean prevWasNull;
-        boolean valueIsNull;
-        WeakReference<Object> prevLeafRef;
-        WeakReference<Object> foundLeafRef;
-        WeakReference<Object> valueRef;
+    private static boolean safeAll(long t, long h, long c, long e, long d, long w) {
+        long bad = (t + SAFE_LIMIT) | (SAFE_LIMIT - t)
+            | (h + SAFE_LIMIT) | (SAFE_LIMIT - h)
+            | (c + SAFE_LIMIT) | (SAFE_LIMIT - c)
+            | (e + SAFE_LIMIT) | (SAFE_LIMIT - e)
+            | (d + SAFE_LIMIT) | (SAFE_LIMIT - d)
+            | (w + SAFE_LIMIT) | (SAFE_LIMIT - w);
+        return bad >= 0L;
+    }
 
-        void clearRefs() {
-            gen = 0;
-            prevWasNull = false;
-            valueIsNull = false;
-            prevLeafRef = null;
-            foundLeafRef = null;
-            valueRef = null;
+    private static final class Counts {
+        int nodes;
+        int leaves;
+
+        boolean visit(Object node) {
+            if (!(node instanceof RTreeNodeBridge bridge)
+                || !(bridge.marrow$parameterSpace() instanceof Climate.Parameter[] space)
+                || space.length != 7 || ++nodes > Integer.MAX_VALUE / 13) {
+                return false;
+            }
+            if (node instanceof RTreeLeafBridge) {
+                leaves++;
+                return true;
+            }
+            if (!(node instanceof RTreeSubTreeBridge branch)) {
+                return false;
+            }
+            Object[] children = branch.marrow$children();
+            for (Object child : children) {
+                if (!visit(child)) {
+                    return false;
+                }
+            }
+            return children.length != 0;
         }
     }
 
-    private static final class ClimateCache {
-        long epoch;
-        int gen = 1;
-        WeakReference<Object> treeRef;
-        WeakReference<Object> metricRef;
-        final ClimateSlot[] slots = new ClimateSlot[CLIMATE_SLOTS];
+    private static final class FlatRTree {
+        final long[] bounds;
+        final int[] childStart;
+        final int[] childEnd;
+        final Object[] leafValues;
+        final Object[] leafNodes;
+        final int[] leafNodeIds;
+        final long minLeafOffsetSq;
+        boolean overflowSafe = true;
 
-        ClimateCache() {
-            for (int i = 0; i < CLIMATE_SLOTS; i++) {
-                slots[i] = new ClimateSlot();
+        FlatRTree(Object root, Counts counts) {
+            bounds = new long[counts.nodes * 13];
+            childStart = new int[counts.nodes];
+            childEnd = new int[counts.nodes];
+            leafValues = new Object[counts.leaves];
+            leafNodes = new Object[counts.leaves];
+            leafNodeIds = new int[counts.leaves];
+            long[] minOff = { Long.MAX_VALUE };
+            Counts alloc = new Counts();
+            alloc.nodes = 1; // node 0 is root
+            // Contiguous-child layout: siblings of every SubTree live at [childStart[id]..childEnd[id]).
+            populateNode(0, root, alloc, minOff);
+            minLeafOffsetSq = minOff[0];
+        }
+
+        private void populateNode(int id, Object node, Counts alloc, long[] minOff) {
+            int base = id * 13;
+            Climate.Parameter[] space = (Climate.Parameter[]) ((RTreeNodeBridge) node).marrow$parameterSpace();
+            for (int i = 0; i < 7; i++) {
+                Climate.Parameter p = space[i];
+                overflowSafe &= safe(p.min()) && safe(p.max());
+                if (i < 6) {
+                    bounds[base + i * 2] = p.min();
+                    bounds[base + i * 2 + 1] = p.max();
+                }
+            }
+            long offset = space[6].distance(0L);
+            long offsetSq = offset * offset;
+            bounds[base + 12] = offsetSq;
+            if (node instanceof RTreeLeafBridge leaf) {
+                int idx = alloc.leaves++;
+                childStart[id] = ~idx;
+                childEnd[id] = -1;
+                leafNodes[idx] = leaf;
+                leafValues[idx] = leaf.marrow$value();
+                leafNodeIds[idx] = id;
+                leaf.marrow$setLeafIdx(idx);
+                if (offsetSq < minOff[0]) {
+                    minOff[0] = offsetSq;
+                }
+            } else {
+                Object[] children = ((RTreeSubTreeBridge) node).marrow$children();
+                int start = alloc.nodes;
+                int end = start + children.length;
+                alloc.nodes = end;
+                childStart[id] = start;
+                childEnd[id] = end;
+                for (int c = 0; c < children.length; c++) {
+                    populateNode(start + c, children[c], alloc, minOff);
+                }
             }
         }
 
-        void clear(long newEpoch) {
-            this.epoch = newEpoch;
-            this.treeRef = null;
-            this.metricRef = null;
-            for (int i = 0; i < CLIMATE_SLOTS; i++) {
-                slots[i].clearRefs();
+        int search(long t, long h, long c, long e, long d, long w, int hint) {
+            long best = hint < 0 ? Long.MAX_VALUE : distanceFull(leafNodeIds[hint], t, h, c, e, d, w);
+            // No leaf can strictly beat the global minimum leaf offset squared (1L for vanilla singleton offsets).
+            if (best <= minLeafOffsetSq) {
+                if (WorldgenAccelState.STATS) {
+                    WorldgenAccelState.climateMinDistHits.increment();
+                }
+                return hint;
             }
-            this.gen = 1;
+            return childStart[0] < 0 ? ~childStart[0] : walk(0, hint, best, t, h, c, e, d, w);
         }
 
-        void resetOwner(Object tree, Object metric) {
-            this.treeRef = new WeakReference<>(tree);
-            this.metricRef = new WeakReference<>(metric);
-            for (int i = 0; i < CLIMATE_SLOTS; i++) {
-                slots[i].clearRefs();
+        private int walk(int id, int winner, long best, long t, long h, long c, long e, long d, long w) {
+            long[] b = this.bounds;
+            int[] cs = this.childStart;
+            int end = this.childEnd[id];
+            for (int i = cs[id]; i < end; i++) {
+                int off = i * 13;
+                long dist = b[off + 12];
+                if (dist >= best) continue;
+                dist += square(b, off, t);
+                dist += square(b, off + 2, h);
+                if (dist >= best) continue;
+                dist += square(b, off + 4, c);
+                dist += square(b, off + 6, e);
+                if (dist >= best) continue;
+                dist += square(b, off + 8, d);
+                dist += square(b, off + 10, w);
+                if (dist >= best) continue;
+                int start = cs[i];
+                if (start < 0) {
+                    winner = ~start;
+                    best = dist;
+                } else {
+                    int candidate = walk(i, winner, best, t, h, c, e, d, w);
+                    // Recursion only replaces the incumbent on strict improvement.
+                    if (candidate != winner) {
+                        winner = candidate;
+                        best = distanceFull(leafNodeIds[winner], t, h, c, e, d, w);
+                    }
+                }
+                if (best <= minLeafOffsetSq) {
+                    break;
+                }
             }
-            this.gen = (this.gen == Integer.MAX_VALUE) ? 1 : (this.gen + 1);
+            return winner;
+        }
+
+        private long distanceFull(int id, long t, long h, long c, long e, long d, long w) {
+            long[] b = this.bounds;
+            int i = id * 13;
+            return square(b, i, t) + square(b, i + 2, h) + square(b, i + 4, c) + square(b, i + 6, e)
+                + square(b, i + 8, d) + square(b, i + 10, w) + b[i + 12];
+        }
+
+        private static long square(long[] b, int i, long v) {
+            // MC 26.4.1 uses an exclusive upper bound.
+            long above = v - b[i + 1] + 1L;
+            long delta = above > 0L ? above : Math.max(b[i] - v, 0L);
+            return delta * delta;
         }
     }
 }
