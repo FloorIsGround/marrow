@@ -26,6 +26,7 @@ import com.mojang.renderpearl.api.pipeline.IndexType;
 import com.mojang.renderpearl.api.pipeline.PrimitiveTopology;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+import it.unimi.dsi.fastutil.objects.Object2IntMap;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap;
 import it.unimi.dsi.fastutil.objects.Reference2ObjectOpenHashMap;
@@ -110,6 +111,7 @@ import net.minecraft.client.resources.model.sprite.Material;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.SectionPos;
+import net.minecraft.tags.BlockTags;
 import net.minecraft.util.ARGB;
 import net.minecraft.util.LightCoordsUtil;
 import net.minecraft.util.Mth;
@@ -138,6 +140,8 @@ import net.minecraft.world.level.chunk.SingleValuePalette;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.material.Fluid;
 import net.minecraft.world.level.material.FluidState;
+import net.minecraft.world.level.material.LavaFluid;
+import net.minecraft.world.level.material.WaterFluid;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.Shapes;
 import net.minecraft.world.phys.shapes.VoxelShape;
@@ -230,6 +234,9 @@ public final class RenderpearlTerrainAccel {
     /** Ablation flag: {@code fluid_fast} (also disabled by {@code fast_compile} / {@code all}). */
     public static final boolean DISABLE_FLUID_FAST =
         DISABLE_FAST_COMPILE || DISABLED.contains("fluid_fast") || DISABLED.contains("all");
+    /** Ablation flag: {@code fluid_quad_cache} (also disabled by {@code fluid_fast} / {@code fast_compile} / {@code all}). */
+    public static final boolean DISABLE_FLUID_QUAD_CACHE =
+        DISABLE_FLUID_FAST || DISABLED.contains("fluid_quad_cache");
     /** Ablation flag: {@code fast_ao} (also disabled by {@code fast_compile} / {@code all}). */
     public static final boolean DISABLE_FAST_AO =
         DISABLE_FAST_COMPILE || DISABLED.contains("fast_ao") || DISABLED.contains("all");
@@ -448,6 +455,10 @@ public final class RenderpearlTerrainAccel {
     private static final AtomicLong STAT_BURIED_FLUIDS_SKIPPED = new AtomicLong();
     private static final AtomicLong STAT_FAST_AO_HITS = new AtomicLong();
     private static final AtomicLong STAT_FAST_AO_FALLBACKS = new AtomicLong();
+    private static final AtomicLong STAT_FLUID_QUAD_HITS = new AtomicLong();
+    private static final AtomicLong STAT_FLUID_QUAD_MISSES = new AtomicLong();
+    private static final AtomicLong STAT_FLUID_QUAD_OVERFLOW = new AtomicLong();
+    private static final AtomicLong STAT_FLUID_STILL_FAST = new AtomicLong();
     private static final AtomicBoolean STATS_PRINTED = new AtomicBoolean();
 
     static {
@@ -630,7 +641,7 @@ public final class RenderpearlTerrainAccel {
                 + "quads(total=%d,drawn=%d,bucketCulled=%d,%.1f%%,occCulled=%d,unassigned=%d,unbucketed=%d) cmds=%d groups=%d "
                 + "last(vis=%d,frustum=%d,fog=%d,occ=%d/%dq/%db,quads=%d,culled=%d/%.1f%%,unassigned=%d,cmds=%d,groups=%d) "
                 + "uploads(skip=%d,run=%d) dirtyScan(skip=%d,def=%d,full=%d) resort(skip=%d,run=%d) "
-                + "compile(sec=%d,fast=%d,emptySkip=%d,solidSkip=%d,buriedBlk=%d,buriedFld=%d,aoFast=%d/%d,bucketed=%d,compactQuads=%d,clamped=%d,lightHit=%.1f%%) "
+                + "compile(sec=%d,fast=%d,emptySkip=%d,solidSkip=%d,buriedBlk=%d,buriedFld=%d,aoFast=%d/%d,fluidQuad=%d/%d/%d,fluidStill=%d,bucketed=%d,compactQuads=%d,clamped=%d,lightHit=%.1f%%) "
                 + "heaps(v=%dMiB,i=%dMiB,stg=%dMiB) animSprites=%d disabled=%s",
             terrainRebuildEnabled, terrainDrawEnabled, TerrainShaderAccel.compactQuadActive,
             TerrainShaderAccel.terrainMvpActive,
@@ -654,6 +665,8 @@ public final class RenderpearlTerrainAccel {
             STAT_EMPTY_SECTIONS_SKIPPED.get(), STAT_SOLID_SECTIONS_SKIPPED.get(),
             STAT_BURIED_BLOCKS_SKIPPED.get(), STAT_BURIED_FLUIDS_SKIPPED.get(),
             STAT_FAST_AO_HITS.get(), STAT_FAST_AO_FALLBACKS.get(),
+            STAT_FLUID_QUAD_HITS.get(), STAT_FLUID_QUAD_MISSES.get(), STAT_FLUID_QUAD_OVERFLOW.get(),
+            STAT_FLUID_STILL_FAST.get(),
             STAT_LAYERS_BUCKETED.get(),
             STAT_COMPACT_QUADS_WRITTEN.get(), STAT_COMPACT_QUADS_CLAMPED.get(), lightHitPct,
             statLastVertexHeapBytes >>> 20, statLastIndexHeapBytes >>> 20, statLastStagingBytes >>> 20,
@@ -3169,6 +3182,8 @@ public final class RenderpearlTerrainAccel {
             }
             ctx.paletteSnap[0] = null;
             ctx.paletteSnap[1] = null;
+            ctx.canonicalFluidQuad = null;
+            ctx.fluidQuadCache.clearSectionTransient();
             if (!compiledCleanly) {
                 ctx.active = false;
                 ctx.lastFluid = null;
@@ -3223,6 +3238,7 @@ public final class RenderpearlTerrainAccel {
     }
 
     private static void compileFluidBlockHelper(
+        CompileContext ctx,
         FluidStateModelSet fluidModelSet,
         FluidRenderer fluidRenderer,
         RenderSectionRegion region,
@@ -3256,8 +3272,8 @@ public final class RenderpearlTerrainAccel {
         onSectionFluid(fluidModelSet, fluidState);
         if (fastFluid && !isInverted) {
             tesselateFluidFast(
-                fluidModelSet, region, rbc, flc, pos, scratchPos,
-                wx, wy, wz, lx, ly, lz, idx, outputs, state, fluidState
+                ctx, fluidModelSet, region, rbc, flc, pos, scratchPos,
+                wx, wy, wz, lx, ly, lz, idx, outputs, state, fluidState, !DISABLE_FLUID_QUAD_CACHE
             );
         } else {
             Mc264FluidsClient.onTesselateFluid(fluidRenderer, region, pos, outputs, state, fluidState);
@@ -3329,7 +3345,7 @@ public final class RenderpearlTerrainAccel {
                         int idx = yzBase + x;
                         if ((pf & RegionBlockCache.PAL_FLAG_FLUID) != 0) {
                             compileFluidBlockHelper(
-                                fluidModelSet, fluidRenderer, region, rbc, flc, cursor, scratchPos,
+                                ctx, fluidModelSet, fluidRenderer, region, rbc, flc, cursor, scratchPos,
                                 wx, wy, wz, x, y, z, idx, cIdx, interior, outputs, state, skipBuried, fastFluid
                             );
                         }
@@ -3430,7 +3446,7 @@ public final class RenderpearlTerrainAccel {
                         }
                         if (!state.getFluidState().isEmpty()) {
                             compileFluidBlockHelper(
-                                fluidModelSet, fluidRenderer, region, rbc, flc, cursor, scratchPos,
+                                ctx, fluidModelSet, fluidRenderer, region, rbc, flc, cursor, scratchPos,
                                 wx, wy, wz, x, y, z, idx, 0, false, outputs, state, skipBuried, fastFluid
                             );
                         }
@@ -3644,20 +3660,20 @@ public final class RenderpearlTerrainAccel {
     private static boolean isFluidCompletelyBuried(
         RegionBlockCache rbc, Fluid fluidType, int idx, int wx, int wy, int wz
     ) {
-        if (!rbc.getAt(idx + 400, wx, wy + 1, wz).getFluidState().is(fluidType)) {
+        if (rbc.getAt(idx + 400, wx, wy + 1, wz).getFluidState().getType() != fluidType) {
             return false;
         }
         BlockState s;
         s = rbc.getAt(idx - 400, wx, wy - 1, wz);
-        if (!s.isSolidRender() && !s.getFluidState().is(fluidType)) return false;
+        if (!s.isSolidRender() && s.getFluidState().getType() != fluidType) return false;
         s = rbc.getAt(idx - 20, wx, wy, wz - 1);
-        if (!s.isSolidRender() && !s.getFluidState().is(fluidType)) return false;
+        if (!s.isSolidRender() && s.getFluidState().getType() != fluidType) return false;
         s = rbc.getAt(idx + 20, wx, wy, wz + 1);
-        if (!s.isSolidRender() && !s.getFluidState().is(fluidType)) return false;
+        if (!s.isSolidRender() && s.getFluidState().getType() != fluidType) return false;
         s = rbc.getAt(idx - 1, wx - 1, wy, wz);
-        if (!s.isSolidRender() && !s.getFluidState().is(fluidType)) return false;
+        if (!s.isSolidRender() && s.getFluidState().getType() != fluidType) return false;
         s = rbc.getAt(idx + 1, wx + 1, wy, wz);
-        return s.isSolidRender() || s.getFluidState().is(fluidType);
+        return s.isSolidRender() || s.getFluidState().getType() == fluidType;
     }
 
     // -------------------------------------------------------------------------
@@ -3675,10 +3691,25 @@ public final class RenderpearlTerrainAccel {
         return Shapes.blockOccludes(Shapes.box(0.0, 0.0, 0.0, 1.0, height, 1.0), shape, dir);
     }
 
+    private static final float FULL_FLUID_OWN_HEIGHT = 8.0f / 9.0f;
+    // Bit-exact IEEE-754 result of FluidRenderer.calculateAverageHeight(8/9, 8/9, 8/9, 8/9).
+    private static final float FLAT_FULL_FLUID_AVG_HEIGHT =
+        (((FULL_FLUID_OWN_HEIGHT * 10.0f) + (FULL_FLUID_OWN_HEIGHT * 10.0f)
+            + (FULL_FLUID_OWN_HEIGHT * 10.0f) + (FULL_FLUID_OWN_HEIGHT * 10.0f)) / 40.0f);
+
+    static CompileContext compileContextForTest() {
+        return TL_COMPILE.get();
+    }
+
+    static boolean isVanillaFlowingFluid(Fluid fluidType) {
+        Class<?> cls = fluidType.getClass();
+        return cls == WaterFluid.class || cls == LavaFluid.class;
+    }
+
     private static boolean shouldRenderFluidFace(
         Fluid fluidType, BlockState selfState, Direction dir, FluidState neighborFluid
     ) {
-        return !neighborFluid.is(fluidType)
+        return neighborFluid.getType() != fluidType
             && !isFluidFaceOccludedByState(dir.getOpposite(), 1.0f, selfState);
     }
 
@@ -3687,14 +3718,73 @@ public final class RenderpearlTerrainAccel {
         RegionBlockCache rbc, Fluid fluidType, int x, int y, int z, int idx,
         BlockState state, FluidState fluidState
     ) {
-        if (fluidState.is(fluidType)) {
+        if (fluidState.getType() == fluidType) {
             BlockState above = rbc.getAt(idx + 400, x, y + 1, z);
-            if (above.getFluidState().is(fluidType)) {
+            if (above.getFluidState().getType() == fluidType) {
                 return 1.0f;
             }
             return fluidState.getOwnHeight();
         }
         return !state.isSolid() ? 0.0f : -1.0f;
+    }
+
+    private static float calcFlatCornerHeightFast(
+        RegionBlockCache rbc, Fluid fluidType, FluidState selfFluid, float hCenter,
+        int dx, int dy, int dz, int diagIdx
+    ) {
+        BlockState diagState = rbc.getAt(diagIdx, dx, dy, dz);
+        if (diagState.getFluidState() == selfFluid
+            && rbc.getAt(diagIdx + 400, dx, dy + 1, dz).getFluidState().getType() != fluidType) {
+            return FLAT_FULL_FLUID_AVG_HEIGHT;
+        }
+        return calcAvgFluidHeightFast(rbc, fluidType, hCenter, hCenter, hCenter, dx, dy, dz, diagIdx);
+    }
+
+    private static float vanillaFlowDiff(
+        RegionBlockCache rbc, Fluid fluidType, float selfH,
+        int nx, int ny, int nz, int nIdx, BlockState nState, FluidState nFluid
+    ) {
+        if (nFluid.isEmpty()) {
+            FluidState belowFluid = rbc.getAt(nIdx - 400, nx, ny - 1, nz).getFluidState();
+            if (belowFluid.getType() == fluidType && !nState.is(BlockTags.BLOCKS_FLUID_FLOW)) {
+                float nbH = belowFluid.getOwnHeight();
+                if (nbH > 0.0f) {
+                    return selfH - (nbH - 0.8888889f);
+                }
+            }
+            return 0.0f;
+        }
+        if (nFluid.getType() != fluidType) {
+            return 0.0f;
+        }
+        float nbH = nFluid.getOwnHeight();
+        return nbH > 0.0f ? (selfH - nbH) : 0.0f;
+    }
+
+    private static boolean shouldRenderBackwardUpFaceFast(
+        RegionBlockCache rbc, Fluid fluidType, BlockState upState,
+        int idx, int wx, int wy, int wz
+    ) {
+        // FluidState is final; renderUp already proved upFluid.getType() != fluidType.
+        if (!upState.isSolidRender()) {
+            return true;
+        }
+        int upBase = idx + 400;
+        int uy = wy + 1;
+        for (int ddz = -1; ddz <= 1; ddz++) {
+            int zRow = upBase + ddz * 20;
+            int nz = wz + ddz;
+            for (int ddx = -1; ddx <= 1; ddx++) {
+                if (ddx == 0 && ddz == 0) {
+                    continue;
+                }
+                BlockState s = rbc.getAt(zRow + ddx, wx + ddx, uy, nz);
+                if (s.getFluidState().getType() != fluidType && !s.isSolidRender()) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static float calcAvgFluidHeightFast(
@@ -3742,25 +3832,71 @@ public final class RenderpearlTerrainAccel {
         return LightCoordsUtil.max(lightSelf, lightAbove);
     }
 
-    private static void emitFluidQuad(
+    private static void emitFluidQuadUncached(
         ChunkSectionLayer layer, FluidRenderer.Output out,
         float ox, float oy, float oz,
-        Vector3fc p0, float u0, float v0,
-        Vector3fc p1, float u1, float v1,
-        Vector3fc p2, float u2, float v2,
-        Vector3fc p3, float u3, float v3,
+        float x0, float y0, float z0, long uv0,
+        float x1, float y1, float z1, long uv1,
+        float x2, float y2, float z2, long uv2,
+        float x3, float y3, float z3, long uv3,
         int tint, int shade, int light,
         Direction dir, boolean doubleSided
     ) {
-        long uv0 = UVPair.pack(u0, v0);
-        long uv1 = UVPair.pack(u1, v1);
-        long uv2 = UVPair.pack(u2, v2);
-        long uv3 = UVPair.pack(u3, v3);
+        Vector3f p0 = new Vector3f(x0, y0, z0);
+        Vector3f p1 = new Vector3f(x1, y1, z1);
+        Vector3f p2 = new Vector3f(x2, y2, z2);
+        Vector3f p3 = new Vector3f(x3, y3, z3);
         BakedQuad q = new BakedQuad(p0, p1, p2, p3, uv0, uv1, uv2, uv3, dir, null);
         out.put(layer, ox, oy, oz, q, tint, shade, light);
         if (doubleSided) {
             BakedQuad back = new BakedQuad(p0, p3, p2, p1, uv0, uv3, uv2, uv1, dir.getOpposite(), null);
             out.put(layer, ox, oy, oz, back, tint, shade, light);
+        }
+    }
+
+    private static void emitFluidQuadCached(
+        CompileContext ctx, FluidQuadCache fqc,
+        ChunkSectionLayer layer, FluidRenderer.Output out,
+        float ox, float oy, float oz,
+        float x0, float y0, float z0, long uv0,
+        float x1, float y1, float z1, long uv1,
+        float x2, float y2, float z2, long uv2,
+        float x3, float y3, float z3, long uv3,
+        int tint, int shade, int light,
+        Direction dir, boolean doubleSided
+    ) {
+        BakedQuad fwd = fqc.getOrCreate(
+            x0, y0, z0, x1, y1, z1, x2, y2, z2, x3, y3, z3,
+            uv0, uv1, uv2, uv3, dir
+        );
+        if (fwd == null) {
+            emitFluidQuadUncached(
+                layer, out, ox, oy, oz,
+                x0, y0, z0, uv0, x1, y1, z1, uv1, x2, y2, z2, uv2, x3, y3, z3, uv3,
+                tint, shade, light, dir, doubleSided
+            );
+            return;
+        }
+        ctx.canonicalFluidQuad = fwd;
+        try {
+            out.put(layer, ox, oy, oz, fwd, tint, shade, light);
+            if (doubleSided) {
+                Direction opp = dir.getOpposite();
+                BakedQuad back = fqc.getOrCreateBack(fwd, uv0, uv3, uv2, uv1, opp);
+                if (back != null) {
+                    ctx.canonicalFluidQuad = back;
+                    out.put(layer, ox, oy, oz, back, tint, shade, light);
+                } else {
+                    ctx.canonicalFluidQuad = null;
+                    BakedQuad freshBack = new BakedQuad(
+                        fwd.position0(), fwd.position3(), fwd.position2(), fwd.position1(),
+                        uv0, uv3, uv2, uv1, opp, null
+                    );
+                    out.put(layer, ox, oy, oz, freshBack, tint, shade, light);
+                }
+            }
+        } finally {
+            ctx.canonicalFluidQuad = null;
         }
     }
 
@@ -3778,6 +3914,28 @@ public final class RenderpearlTerrainAccel {
         BlockState blockState,
         FluidState fluidState
     ) {
+        tesselateFluidFast(
+            TL_COMPILE.get(), fluidModelSet, region, rbc, flc, pos, scratchPos,
+            wx, wy, wz, lx, ly, lz, idx, out, blockState, fluidState, !DISABLE_FLUID_QUAD_CACHE
+        );
+    }
+
+    static void tesselateFluidFast(
+        CompileContext ctx,
+        FluidStateModelSet fluidModelSet,
+        BlockAndTintGetter region,
+        RegionBlockCache rbc,
+        FastLightCache flc,
+        BlockPos pos,
+        BlockPos.MutableBlockPos scratchPos,
+        int wx, int wy, int wz,
+        int lx, int ly, int lz,
+        int idx,
+        FluidRenderer.Output out,
+        BlockState blockState,
+        FluidState fluidState,
+        boolean useQuadCache
+    ) {
         Fluid fluidType = fluidState.getType();
         BlockState downState = rbc.getAt(idx - 400, wx, wy - 1, wz);
         FluidState downFluid = downState.getFluidState();
@@ -3792,7 +3950,7 @@ public final class RenderpearlTerrainAccel {
         BlockState eastState = rbc.getAt(idx + 1, wx + 1, wy, wz);
         FluidState eastFluid = eastState.getFluidState();
 
-        boolean renderUp = !upFluid.is(fluidType);
+        boolean renderUp = upFluid.getType() != fluidType;
         boolean renderDown = shouldRenderFluidFace(fluidType, blockState, Direction.DOWN, downFluid)
             && !isFluidFaceOccludedByState(Direction.DOWN, 0.8888889f, downState);
         boolean renderNorth = shouldRenderFluidFace(fluidType, blockState, Direction.NORTH, northFluid);
@@ -3803,13 +3961,20 @@ public final class RenderpearlTerrainAccel {
             return;
         }
 
-        FluidModel model = fluidModelSet.get(fluidState);
+        FluidQuadCache fqc = useQuadCache ? ctx.fluidQuadCache : null;
+        FluidModel model;
+        CardinalLighting cl = region.cardinalLighting();
+        if (fqc != null) {
+            model = fqc.resolveModel(fluidModelSet, fluidType, fluidState);
+            fqc.resolveShades(cl);
+        } else {
+            model = fluidModelSet.get(fluidState);
+        }
         ChunkSectionLayer layer = model.layer();
         BlockTintSource tintSource = model.tintSource();
         int tint = tintSource != null ? tintSource.colorInWorld(blockState, region, pos) : -1;
-        CardinalLighting cl = region.cardinalLighting();
 
-        float hCenter = getFluidHeightFast(rbc, fluidType, wx, wy, wz, idx, blockState, fluidState);
+        float hCenter = !renderUp ? 1.0f : fluidState.getOwnHeight();
         float hNE, hNW, hSE, hSW;
         if (hCenter >= 1.0f) {
             hNE = 1.0f;
@@ -3821,10 +3986,22 @@ public final class RenderpearlTerrainAccel {
             float hS = getFluidHeightFast(rbc, fluidType, wx, wy, wz + 1, idx + 20, southState, southFluid);
             float hE = getFluidHeightFast(rbc, fluidType, wx + 1, wy, wz, idx + 1, eastState, eastFluid);
             float hW = getFluidHeightFast(rbc, fluidType, wx - 1, wy, wz, idx - 1, westState, westFluid);
-            hNE = calcAvgFluidHeightFast(rbc, fluidType, hCenter, hN, hE, wx + 1, wy, wz - 1, idx - 19);
-            hNW = calcAvgFluidHeightFast(rbc, fluidType, hCenter, hN, hW, wx - 1, wy, wz - 1, idx - 21);
-            hSE = calcAvgFluidHeightFast(rbc, fluidType, hCenter, hS, hE, wx + 1, wy, wz + 1, idx + 21);
-            hSW = calcAvgFluidHeightFast(rbc, fluidType, hCenter, hS, hW, wx - 1, wy, wz + 1, idx + 19);
+            if (useQuadCache
+                && hCenter == FULL_FLUID_OWN_HEIGHT
+                && hN == FULL_FLUID_OWN_HEIGHT
+                && hS == FULL_FLUID_OWN_HEIGHT
+                && hE == FULL_FLUID_OWN_HEIGHT
+                && hW == FULL_FLUID_OWN_HEIGHT) {
+                hNE = calcFlatCornerHeightFast(rbc, fluidType, fluidState, hCenter, wx + 1, wy, wz - 1, idx - 19);
+                hNW = calcFlatCornerHeightFast(rbc, fluidType, fluidState, hCenter, wx - 1, wy, wz - 1, idx - 21);
+                hSE = calcFlatCornerHeightFast(rbc, fluidType, fluidState, hCenter, wx + 1, wy, wz + 1, idx + 21);
+                hSW = calcFlatCornerHeightFast(rbc, fluidType, fluidState, hCenter, wx - 1, wy, wz + 1, idx + 19);
+            } else {
+                hNE = calcAvgFluidHeightFast(rbc, fluidType, hCenter, hN, hE, wx + 1, wy, wz - 1, idx - 19);
+                hNW = calcAvgFluidHeightFast(rbc, fluidType, hCenter, hN, hW, wx - 1, wy, wz - 1, idx - 21);
+                hSE = calcAvgFluidHeightFast(rbc, fluidType, hCenter, hS, hE, wx + 1, wy, wz + 1, idx + 21);
+                hSW = calcAvgFluidHeightFast(rbc, fluidType, hCenter, hS, hW, wx - 1, wy, wz + 1, idx + 19);
+            }
         }
 
         float ox = (float) lx;
@@ -3842,14 +4019,16 @@ public final class RenderpearlTerrainAccel {
             hNE -= 0.001f;
             selfLight = getFluidLightFast(region, rbc, flc, scratchPos, wx, wy, wz, idx, blockState, upState);
             emitFluidUpFace(
-                layer, out, model, region, pos, scratchPos, wx, wy, wz,
-                ox, oy, oz, hNW, hSW, hSE, hNE, tint, cl, selfLight, fluidState
+                ctx, fqc, layer, out, model, region, rbc, pos, scratchPos, wx, wy, wz, idx,
+                ox, oy, oz, hCenter, hNW, hSW, hSE, hNE, tint, cl, selfLight,
+                fluidType, fluidState, upState, northState, northFluid, eastState, eastFluid,
+                southState, southFluid, westState, westFluid
             );
         }
 
         if (renderDown) {
             emitFluidDownFace(
-                layer, out, model, region, rbc, flc, scratchPos, wx, wy, wz, idx,
+                ctx, fqc, layer, out, model, region, rbc, flc, scratchPos, wx, wy, wz, idx,
                 ox, oy, oz, yMin, tint, cl, downState, blockState
             );
         }
@@ -3861,82 +4040,228 @@ public final class RenderpearlTerrainAccel {
             ? selfLight
             : getFluidLightFast(region, rbc, flc, scratchPos, wx, wy, wz, idx, blockState, upState);
         emitFluidSideFaces(
-            layer, out, model, ox, oy, oz, yMin, hNW, hNE, hSE, hSW, tint, cl, sideLight,
+            ctx, fqc, layer, out, model, ox, oy, oz, yMin, hNW, hNE, hSE, hSW, tint, cl, sideLight,
             renderNorth, renderEast, renderSouth, renderWest, northState, eastState, southState, westState
         );
     }
 
     private static void emitFluidUpFace(
+        CompileContext ctx, FluidQuadCache fqc,
         ChunkSectionLayer layer, FluidRenderer.Output out, FluidModel model,
-        BlockAndTintGetter region, BlockPos pos, BlockPos.MutableBlockPos scratchPos,
-        int wx, int wy, int wz,
+        BlockAndTintGetter region, RegionBlockCache rbc, BlockPos pos, BlockPos.MutableBlockPos scratchPos,
+        int wx, int wy, int wz, int idx,
         float ox, float oy, float oz,
+        float selfHeight,
         float hNW, float hSW, float hSE, float hNE,
-        int tint, CardinalLighting cl, int selfLight, FluidState fluidState
+        int tint, CardinalLighting cl, int selfLight,
+        Fluid fluidType, FluidState fluidState, BlockState upState,
+        BlockState northState, FluidState northFluid,
+        BlockState eastState, FluidState eastFluid,
+        BlockState southState, FluidState southFluid,
+        BlockState westState, FluidState westFluid
     ) {
-        Vec3 flow = fluidState.getFlow(region, pos);
-        float u0, u1, u2, u3, v0, v1, v2, v3;
-        if (flow.x == 0.0 && flow.z == 0.0) {
-            TextureAtlasSprite sprite = model.stillMaterial().sprite();
-            u0 = sprite.getU0();
-            v0 = sprite.getV0();
-            u1 = u0;
-            v1 = sprite.getV1();
-            u2 = sprite.getU1();
-            v2 = v1;
-            u3 = u2;
-            v3 = v0;
+        boolean stillFlow;
+        double flowX = 0.0;
+        double flowZ = 0.0;
+        if (fqc != null && isVanillaFlowingFluid(fluidType)) {
+            if (northFluid == fluidState && southFluid == fluidState
+                && westFluid == fluidState && eastFluid == fluidState) {
+                stillFlow = true;
+                if (STATS_ENABLED) STAT_FLUID_STILL_FAST.incrementAndGet();
+            } else {
+                float diffN = vanillaFlowDiff(rbc, fluidType, selfHeight, wx, wy, wz - 1, idx - 20, northState, northFluid);
+                float diffE = vanillaFlowDiff(rbc, fluidType, selfHeight, wx + 1, wy, wz, idx + 1, eastState, eastFluid);
+                float diffS = vanillaFlowDiff(rbc, fluidType, selfHeight, wx, wy, wz + 1, idx + 20, southState, southFluid);
+                float diffW = vanillaFlowDiff(rbc, fluidType, selfHeight, wx - 1, wy, wz, idx - 1, westState, westFluid);
+                double vx = 0.0;
+                double vz = 0.0;
+                if (diffN != 0.0f) vz += (double) (-diffN);
+                if (diffE != 0.0f) vx += (double) diffE;
+                if (diffS != 0.0f) vz += (double) diffS;
+                if (diffW != 0.0f) vx += (double) (-diffW);
+                if (vx == 0.0 && vz == 0.0) {
+                    stillFlow = true;
+                    if (STATS_ENABLED) STAT_FLUID_STILL_FAST.incrementAndGet();
+                } else if (!fluidState.isFalling()) {
+                    double len = Math.sqrt(vx * vx + vz * vz);
+                    if (len < 1.0E-5F) {
+                        stillFlow = true;
+                        if (STATS_ENABLED) STAT_FLUID_STILL_FAST.incrementAndGet();
+                    } else {
+                        flowX = vx / len;
+                        flowZ = vz / len;
+                        stillFlow = false;
+                    }
+                } else {
+                    Vec3 flow = fluidState.getFlow(region, pos);
+                    flowX = flow.x;
+                    flowZ = flow.z;
+                    stillFlow = flowX == 0.0 && flowZ == 0.0;
+                }
+            }
         } else {
-            float angle = (float) Mth.atan2(flow.z, flow.x) - 1.5707964f;
+            Vec3 flow = fluidState.getFlow(region, pos);
+            flowX = flow.x;
+            flowZ = flow.z;
+            stillFlow = flowX == 0.0 && flowZ == 0.0;
+        }
+
+        int upShade = fqc != null ? fqc.secUpShade : (Math.round(cl.up() * 255.0f) & 0xFF);
+        boolean backUp = fqc != null
+            ? shouldRenderBackwardUpFaceFast(rbc, fluidType, upState, idx, wx, wy, wz)
+            : fluidState.shouldRenderBackwardUpFace(region, scratchPos.set(wx, wy + 1, wz));
+
+        if (fqc != null) {
+            if (stillFlow && hNW == hSW && hSW == hSE && hSE == hNE) {
+                long uv0 = fqc.secStillUpUv0;
+                long uv1 = fqc.secStillUpUv1;
+                long uv2 = fqc.secStillUpUv2;
+                long uv3 = fqc.secStillUpUv3;
+                if (fqc.getOrCreateFlatUpPair(hNW, uv0, uv1, uv2, uv3, backUp)) {
+                    BakedQuad fwd = fqc.pairFwd;
+                    BakedQuad back = fqc.pairBack;
+                    ctx.canonicalFluidQuad = fwd;
+                    try {
+                        out.put(layer, ox, oy, oz, fwd, tint, upShade, selfLight);
+                        if (backUp) {
+                            if (back != null) {
+                                ctx.canonicalFluidQuad = back;
+                                out.put(layer, ox, oy, oz, back, tint, upShade, selfLight);
+                            } else {
+                                ctx.canonicalFluidQuad = null;
+                                BakedQuad freshBack = new BakedQuad(
+                                    fwd.position0(), fwd.position3(), fwd.position2(), fwd.position1(),
+                                    uv0, uv3, uv2, uv1, Direction.DOWN, null
+                                );
+                                out.put(layer, ox, oy, oz, freshBack, tint, upShade, selfLight);
+                            }
+                        }
+                    } finally {
+                        ctx.canonicalFluidQuad = null;
+                    }
+                    return;
+                }
+                emitFluidQuadUncached(
+                    layer, out, ox, oy, oz,
+                    0.0f, hNW, 0.0f, uv0,
+                    0.0f, hSW, 1.0f, uv1,
+                    1.0f, hSE, 1.0f, uv2,
+                    1.0f, hNE, 0.0f, uv3,
+                    tint, upShade, selfLight, Direction.UP, backUp
+                );
+                return;
+            }
+            long uv0, uv1, uv2, uv3;
+            if (stillFlow) {
+                uv0 = fqc.secStillUpUv0;
+                uv1 = fqc.secStillUpUv1;
+                uv2 = fqc.secStillUpUv2;
+                uv3 = fqc.secStillUpUv3;
+            } else {
+                float angle = (float) Mth.atan2(flowZ, flowX) - 1.5707964f;
+                float sin = Mth.sin(angle) * 0.25f;
+                float cos = Mth.cos(angle) * 0.25f;
+                TextureAtlasSprite sprite = fqc.secFlowSprite;
+                uv0 = UVPair.pack(sprite.getU(0.5f + (-cos - sin)), sprite.getV(0.5f + (-cos + sin)));
+                uv1 = UVPair.pack(sprite.getU(0.5f + (-cos + sin)), sprite.getV(0.5f + (cos + sin)));
+                uv2 = UVPair.pack(sprite.getU(0.5f + (cos + sin)), sprite.getV(0.5f + (cos - sin)));
+                uv3 = UVPair.pack(sprite.getU(0.5f + (cos - sin)), sprite.getV(0.5f + (-cos - sin)));
+            }
+            emitFluidQuadCached(
+                ctx, fqc, layer, out, ox, oy, oz,
+                0.0f, hNW, 0.0f, uv0,
+                0.0f, hSW, 1.0f, uv1,
+                1.0f, hSE, 1.0f, uv2,
+                1.0f, hNE, 0.0f, uv3,
+                tint, upShade, selfLight, Direction.UP, backUp
+            );
+            return;
+        }
+
+        long uv0, uv1, uv2, uv3;
+        if (stillFlow) {
+            TextureAtlasSprite sprite = model.stillMaterial().sprite();
+            float u0 = sprite.getU0();
+            float v0 = sprite.getV0();
+            float u1 = sprite.getU1();
+            float v1 = sprite.getV1();
+            uv0 = UVPair.pack(u0, v0);
+            uv1 = UVPair.pack(u0, v1);
+            uv2 = UVPair.pack(u1, v1);
+            uv3 = UVPair.pack(u1, v0);
+        } else {
+            float angle = (float) Mth.atan2(flowZ, flowX) - 1.5707964f;
             float sin = Mth.sin(angle) * 0.25f;
             float cos = Mth.cos(angle) * 0.25f;
             TextureAtlasSprite sprite = model.flowingMaterial().sprite();
-            u0 = sprite.getU(0.5f + (-cos - sin));
-            v0 = sprite.getV(0.5f + (-cos + sin));
-            u1 = sprite.getU(0.5f + (-cos + sin));
-            v1 = sprite.getV(0.5f + (cos + sin));
-            u2 = sprite.getU(0.5f + (cos + sin));
-            v2 = sprite.getV(0.5f + (cos - sin));
-            u3 = sprite.getU(0.5f + (cos - sin));
-            v3 = sprite.getV(0.5f + (-cos - sin));
+            uv0 = UVPair.pack(sprite.getU(0.5f + (-cos - sin)), sprite.getV(0.5f + (-cos + sin)));
+            uv1 = UVPair.pack(sprite.getU(0.5f + (-cos + sin)), sprite.getV(0.5f + (cos + sin)));
+            uv2 = UVPair.pack(sprite.getU(0.5f + (cos + sin)), sprite.getV(0.5f + (cos - sin)));
+            uv3 = UVPair.pack(sprite.getU(0.5f + (cos - sin)), sprite.getV(0.5f + (-cos - sin)));
         }
-        int upShade = Math.round(cl.up() * 255.0f) & 0xFF;
-        boolean backUp = fluidState.shouldRenderBackwardUpFace(region, scratchPos.set(wx, wy + 1, wz));
-        emitFluidQuad(
+        emitFluidQuadUncached(
             layer, out, ox, oy, oz,
-            new Vector3f(0.0f, hNW, 0.0f), u0, v0,
-            new Vector3f(0.0f, hSW, 1.0f), u1, v1,
-            new Vector3f(1.0f, hSE, 1.0f), u2, v2,
-            new Vector3f(1.0f, hNE, 0.0f), u3, v3,
+            0.0f, hNW, 0.0f, uv0,
+            0.0f, hSW, 1.0f, uv1,
+            1.0f, hSE, 1.0f, uv2,
+            1.0f, hNE, 0.0f, uv3,
             tint, upShade, selfLight, Direction.UP, backUp
         );
     }
 
     private static void emitFluidDownFace(
+        CompileContext ctx, FluidQuadCache fqc,
         ChunkSectionLayer layer, FluidRenderer.Output out, FluidModel model,
         BlockAndTintGetter region, RegionBlockCache rbc, FastLightCache flc, BlockPos.MutableBlockPos scratchPos,
         int wx, int wy, int wz, int idx,
         float ox, float oy, float oz, float yMin,
         int tint, CardinalLighting cl, BlockState downState, BlockState blockState
     ) {
+        int downLight = getFluidLightFast(region, rbc, flc, scratchPos, wx, wy - 1, wz, idx - 400, downState, blockState);
+        if (fqc != null) {
+            int downShade = fqc.secDownShade;
+            long uv0 = fqc.secStillDownUv0;
+            long uv1 = fqc.secStillDownUv1;
+            long uv2 = fqc.secStillDownUv2;
+            long uv3 = fqc.secStillDownUv3;
+            BakedQuad q = fqc.getOrCreateFlatDown(yMin, uv0, uv1, uv2, uv3);
+            if (q != null) {
+                ctx.canonicalFluidQuad = q;
+                try {
+                    out.put(layer, ox, oy, oz, q, tint, downShade, downLight);
+                } finally {
+                    ctx.canonicalFluidQuad = null;
+                }
+                return;
+            }
+            emitFluidQuadUncached(
+                layer, out, ox, oy, oz,
+                0.0f, yMin, 0.0f, uv0,
+                1.0f, yMin, 0.0f, uv1,
+                1.0f, yMin, 1.0f, uv2,
+                0.0f, yMin, 1.0f, uv3,
+                tint, downShade, downLight, Direction.DOWN, false
+            );
+            return;
+        }
         TextureAtlasSprite sprite = model.stillMaterial().sprite();
         float u0 = sprite.getU0();
         float u1 = sprite.getU1();
         float v0 = sprite.getV0();
         float v1 = sprite.getV1();
         int downShade = Math.round(cl.down() * 255.0f) & 0xFF;
-        int downLight = getFluidLightFast(region, rbc, flc, scratchPos, wx, wy - 1, wz, idx - 400, downState, blockState);
-        emitFluidQuad(
+        emitFluidQuadUncached(
             layer, out, ox, oy, oz,
-            new Vector3f(0.0f, yMin, 0.0f), u0, v0,
-            new Vector3f(1.0f, yMin, 0.0f), u1, v0,
-            new Vector3f(1.0f, yMin, 1.0f), u1, v1,
-            new Vector3f(0.0f, yMin, 1.0f), u0, v1,
+            0.0f, yMin, 0.0f, UVPair.pack(u0, v0),
+            1.0f, yMin, 0.0f, UVPair.pack(u1, v0),
+            1.0f, yMin, 1.0f, UVPair.pack(u1, v1),
+            0.0f, yMin, 1.0f, UVPair.pack(u0, v1),
             tint, downShade, downLight, Direction.DOWN, false
         );
     }
 
     private static void emitFluidSideFaces(
+        CompileContext ctx, FluidQuadCache fqc,
         ChunkSectionLayer layer, FluidRenderer.Output out, FluidModel model,
         float ox, float oy, float oz, float yMin,
         float hNW, float hNE, float hSE, float hSW,
@@ -3946,24 +4271,25 @@ public final class RenderpearlTerrainAccel {
     ) {
         // Exact Direction.Plane.HORIZONTAL iteration order: NORTH, EAST, SOUTH, WEST.
         if (renderNorth && !isFluidFaceOccludedByState(Direction.NORTH, Math.max(hNW, hNE), northState)) {
-            emitOneFluidSide(layer, out, model, ox, oy, oz, 0.0f, 1.0f, 0.001f, 0.001f, hNW, hNE, yMin,
+            emitOneFluidSide(ctx, fqc, layer, out, model, ox, oy, oz, 0.0f, 1.0f, 0.001f, 0.001f, hNW, hNE, yMin,
                 tint, cl, sideLight, Direction.NORTH, northState);
         }
         if (renderEast && !isFluidFaceOccludedByState(Direction.EAST, Math.max(hNE, hSE), eastState)) {
-            emitOneFluidSide(layer, out, model, ox, oy, oz, 1.0f - 0.001f, 1.0f - 0.001f, 0.0f, 1.0f, hNE, hSE, yMin,
+            emitOneFluidSide(ctx, fqc, layer, out, model, ox, oy, oz, 1.0f - 0.001f, 1.0f - 0.001f, 0.0f, 1.0f, hNE, hSE, yMin,
                 tint, cl, sideLight, Direction.EAST, eastState);
         }
         if (renderSouth && !isFluidFaceOccludedByState(Direction.SOUTH, Math.max(hSE, hSW), southState)) {
-            emitOneFluidSide(layer, out, model, ox, oy, oz, 1.0f, 0.0f, 1.0f - 0.001f, 1.0f - 0.001f, hSE, hSW, yMin,
+            emitOneFluidSide(ctx, fqc, layer, out, model, ox, oy, oz, 1.0f, 0.0f, 1.0f - 0.001f, 1.0f - 0.001f, hSE, hSW, yMin,
                 tint, cl, sideLight, Direction.SOUTH, southState);
         }
         if (renderWest && !isFluidFaceOccludedByState(Direction.WEST, Math.max(hSW, hNW), westState)) {
-            emitOneFluidSide(layer, out, model, ox, oy, oz, 0.001f, 0.001f, 1.0f, 0.0f, hSW, hNW, yMin,
+            emitOneFluidSide(ctx, fqc, layer, out, model, ox, oy, oz, 0.001f, 0.001f, 1.0f, 0.0f, hSW, hNW, yMin,
                 tint, cl, sideLight, Direction.WEST, westState);
         }
     }
 
     private static void emitOneFluidSide(
+        CompileContext ctx, FluidQuadCache fqc,
         ChunkSectionLayer layer, FluidRenderer.Output out, FluidModel model,
         float ox, float oy, float oz,
         float rx1, float rx2, float rz1, float rz2,
@@ -3971,6 +4297,39 @@ public final class RenderpearlTerrainAccel {
         int tint, CardinalLighting cl, int sideLight,
         Direction dir, BlockState neighbor
     ) {
+        if (fqc != null) {
+            TextureAtlasSprite sprite = fqc.secFlowSprite;
+            float u0 = fqc.secFlowU0;
+            float u1 = fqc.secFlowU1;
+            float v2 = fqc.secFlowV2;
+            boolean isOverlay = false;
+            if (fqc.secOverlaySprite != null) {
+                Block nb = neighbor.getBlock();
+                if (nb instanceof HalfTransparentBlock || nb instanceof LeavesBlock) {
+                    sprite = fqc.secOverlaySprite;
+                    u0 = fqc.secOverlayU0;
+                    u1 = fqc.secOverlayU1;
+                    v2 = fqc.secOverlayV2;
+                    isOverlay = true;
+                }
+            }
+            float v0 = sprite.getV((1.0f - h1) * 0.5f);
+            float v1 = sprite.getV((1.0f - h2) * 0.5f);
+            long uv0 = UVPair.pack(u0, v0);
+            long uv1 = UVPair.pack(u1, v1);
+            long uv2 = UVPair.pack(u1, v2);
+            long uv3 = UVPair.pack(u0, v2);
+            int shade = dir.getAxis() == Direction.Axis.Z ? fqc.secSideZShade : fqc.secSideXShade;
+            emitFluidQuadCached(
+                ctx, fqc, layer, out, ox, oy, oz,
+                rx1, h1, rz1, uv0,
+                rx2, h2, rz2, uv1,
+                rx2, yMin, rz2, uv2,
+                rx1, yMin, rz1, uv3,
+                tint, shade, sideLight, dir, !isOverlay
+            );
+            return;
+        }
         TextureAtlasSprite sprite = model.flowingMaterial().sprite();
         boolean isOverlay = false;
         Material.Baked overlayMat = model.overlayMaterial();
@@ -3988,12 +4347,12 @@ public final class RenderpearlTerrainAccel {
         float v2 = sprite.getV(0.5f);
         float dirShade = dir.getAxis() == Direction.Axis.Z ? cl.north() : cl.west();
         int shade = Math.round(cl.up() * dirShade * 255.0f) & 0xFF;
-        emitFluidQuad(
+        emitFluidQuadUncached(
             layer, out, ox, oy, oz,
-            new Vector3f(rx1, h1, rz1), u0, v0,
-            new Vector3f(rx2, h2, rz2), u1, v1,
-            new Vector3f(rx2, yMin, rz2), u1, v2,
-            new Vector3f(rx1, yMin, rz1), u0, v2,
+            rx1, h1, rz1, UVPair.pack(u0, v0),
+            rx2, h2, rz2, UVPair.pack(u1, v1),
+            rx2, yMin, rz2, UVPair.pack(u1, v2),
+            rx1, yMin, rz1, UVPair.pack(u0, v2),
             tint, shade, sideLight, dir, !isOverlay
         );
     }
@@ -4379,9 +4738,10 @@ public final class RenderpearlTerrainAccel {
     /**
      * Hook at the head of {@code SectionBufferBuilder.getOrRegisterBakedQuad}.
      * Uses identity equality ({@link Reference2IntOpenHashMap}) for shared immutable block
-     * {@link BakedQuad}s ({@code materialInfo != null}), while returning {@code -1} so freshly
-     * allocated fluid quads ({@code materialInfo == null}) still deduplicate by value in vanilla's
-     * {@code Object2IntOpenHashMap}.
+     * {@link BakedQuad}s ({@code materialInfo != null}) and canonical cached fluid quads from
+     * {@link FluidQuadCache} (with a 2-slot MRU for repeated flat fluid quad pairs), while
+     * safely backfilling {@code vanillaCache} and falling back to vanilla value deduplication
+     * if any non-canonical fluid quad is encountered.
      */
     public static int tryGetOrRegisterBakedQuad(
         SectionBufferBuilder builder,
@@ -4389,11 +4749,82 @@ public final class RenderpearlTerrainAccel {
         ArrayList<BakedQuad> bakedQuads,
         ChunkSectionLayer layer
     ) {
-        if (!terrainRebuildEnabled || DISABLE_FAST_COMPILE || quad == null || quad.materialInfo() == null) {
+        return tryGetOrRegisterBakedQuad(builder, quad, bakedQuads, layer, null);
+    }
+
+    /**
+     * Five-argument hook at the head of {@code SectionBufferBuilder.getOrRegisterBakedQuad}
+     * receiving {@code SectionBufferBuilder.bakedQuadCache} for exact vanilla deduplication
+     * backfill on mixed canonical/non-canonical fluid builders.
+     */
+    public static int tryGetOrRegisterBakedQuad(
+        SectionBufferBuilder builder,
+        BakedQuad quad,
+        ArrayList<BakedQuad> bakedQuads,
+        ChunkSectionLayer layer,
+        Object2IntMap<BakedQuad> vanillaCache
+    ) {
+        if (!terrainRebuildEnabled || DISABLE_FAST_COMPILE || quad == null) {
             return -1;
         }
         if (!(builder instanceof MetaHolder mh)) {
             return -1;
+        }
+        if (quad.materialInfo() == null) {
+            if (DISABLE_FLUID_QUAD_CACHE) {
+                return -1;
+            }
+            CompileContext ctx = TL_COMPILE.get();
+            BuilderState bs = (BuilderState) mh.marrow$getMeta();
+            if (bs == null) {
+                if (quad != ctx.canonicalFluidQuad || (vanillaCache != null && !vanillaCache.isEmpty())) {
+                    return -1;
+                }
+                bs = acquireBuilderState(layer);
+                mh.marrow$setMeta(bs);
+            } else if (bs.hasNonCanonicalFluid) {
+                return -1;
+            } else if (quad != ctx.canonicalFluidQuad || (vanillaCache != null && !vanillaCache.isEmpty())) {
+                bs.hasNonCanonicalFluid = true;
+                bs.lastFluidQuad0 = null;
+                bs.lastFluidQuad1 = null;
+                if (bs.canonicalFluidCount > 0 && vanillaCache != null) {
+                    for (int i = 0, n = bakedQuads.size(); i < n; i++) {
+                        BakedQuad existingQuad = bakedQuads.get(i);
+                        if (existingQuad.materialInfo() == null) {
+                            vanillaCache.putIfAbsent(existingQuad, i);
+                        }
+                    }
+                }
+                return -1;
+            }
+            if (quad == bs.lastFluidQuad0) {
+                return bs.lastFluidIdx0;
+            }
+            if (quad == bs.lastFluidQuad1) {
+                return bs.lastFluidIdx1;
+            }
+            Reference2IntOpenHashMap<BakedQuad> map = bs.refMap;
+            if (map == null) {
+                map = new Reference2IntOpenHashMap<>(64);
+                map.defaultReturnValue(-1);
+                bs.refMap = map;
+            }
+            int next = bakedQuads.size();
+            int existing = map.putIfAbsent(quad, next);
+            int idx;
+            if (existing != -1) {
+                idx = existing;
+            } else {
+                bakedQuads.add(quad);
+                bs.canonicalFluidCount++;
+                idx = next;
+            }
+            bs.lastFluidQuad1 = bs.lastFluidQuad0;
+            bs.lastFluidIdx1 = bs.lastFluidIdx0;
+            bs.lastFluidQuad0 = quad;
+            bs.lastFluidIdx0 = idx;
+            return idx;
         }
         BuilderState bs = (BuilderState) mh.marrow$getMeta();
         if (bs == null) {
@@ -4421,7 +4852,7 @@ public final class RenderpearlTerrainAccel {
         if (ord >= 0 && ord < LAYER_COUNT && !ctx.builderInUse[ord]) {
             ctx.builderInUse[ord] = true;
             BuilderState bs = ctx.builderStates[ord];
-            bs.compact = false;
+            bs.reset();
             return bs;
         }
         return new BuilderState(-1);
@@ -4622,10 +5053,7 @@ public final class RenderpearlTerrainAccel {
 
     private static void releaseBuilderState(CompileContext ctx, BuilderState bs) {
         if (bs != null && bs.pooledSlot >= 0) {
-            if (bs.refMap != null) {
-                bs.refMap.clear();
-            }
-            bs.compact = false;
+            bs.reset();
             ctx.builderInUse[bs.pooledSlot] = false;
         }
     }
@@ -5124,9 +5552,448 @@ public final class RenderpearlTerrainAccel {
         final int pooledSlot;
         Reference2IntOpenHashMap<BakedQuad> refMap;
         boolean compact;
+        boolean hasNonCanonicalFluid;
+        int canonicalFluidCount;
+        BakedQuad lastFluidQuad0;
+        int lastFluidIdx0 = -1;
+        BakedQuad lastFluidQuad1;
+        int lastFluidIdx1 = -1;
 
         BuilderState(int pooledSlot) {
             this.pooledSlot = pooledSlot;
+        }
+
+        void reset() {
+            if (refMap != null) {
+                refMap.clear();
+            }
+            compact = false;
+            hasNonCanonicalFluid = false;
+            canonicalFluidCount = 0;
+            lastFluidQuad0 = null;
+            lastFluidIdx0 = -1;
+            lastFluidQuad1 = null;
+            lastFluidIdx1 = -1;
+        }
+    }
+
+    /**
+     * Bounded worker-local canonical cache for immutable fluid {@link BakedQuad}s ({@code materialInfo == null}).
+     * Every cached quad is unique for its exact {@code Float.floatToIntBits} vertex positions, packed UVs,
+     * and {@link Direction}, so {@code a.equals(b) <==> a == b} holds for all cached instances.
+     */
+    static final class FluidQuadCache {
+        static final int TABLE_CAP = 4096;
+        static final int TABLE_MASK = TABLE_CAP - 1;
+        static final int MAX_ENTRIES = 2048;
+        static final int FLUSH_THRESHOLD = 1536;
+
+        private BakedQuad[] table;
+        private int[] hashes;
+        int size;
+        WeakReference<FluidStateModelSet> boundModelSetRef;
+
+        // Tier 1 zero-hash MRU for flat still-fluid UP face pairs.
+        private int flatUpH0, flatUpH1;
+        private long flatUpUv0_0, flatUpUv1_0, flatUpUv2_0, flatUpUv3_0;
+        private long flatUpUv0_1, flatUpUv1_1, flatUpUv2_1, flatUpUv3_1;
+        private BakedQuad flatUpFwd0, flatUpBack0;
+        private BakedQuad flatUpFwd1, flatUpBack1;
+
+        // Tier 1 zero-hash MRU for flat still-fluid DOWN faces.
+        private int flatDownY0, flatDownY1;
+        private long flatDownUv0_0, flatDownUv1_0, flatDownUv2_0, flatDownUv3_0;
+        private long flatDownUv0_1, flatDownUv1_1, flatDownUv2_1, flatDownUv3_1;
+        private BakedQuad flatDownQuad0, flatDownQuad1;
+
+        // Per-section transient sprite/UV and CardinalLighting caches (cleared in finally / clear()).
+        FluidStateModelSet secModelSet;
+        Fluid secFluid;
+        FluidModel secModel;
+        long secStillUpUv0, secStillUpUv1, secStillUpUv2, secStillUpUv3;
+        long secStillDownUv0, secStillDownUv1, secStillDownUv2, secStillDownUv3;
+        TextureAtlasSprite secFlowSprite;
+        float secFlowU0, secFlowU1, secFlowV2;
+        TextureAtlasSprite secOverlaySprite;
+        float secOverlayU0, secOverlayU1, secOverlayV2;
+
+        CardinalLighting secCl;
+        int secUpShade, secDownShade, secSideZShade, secSideXShade;
+
+        BakedQuad pairFwd;
+        BakedQuad pairBack;
+
+        void clearSectionTransient() {
+            secModelSet = null;
+            secFluid = null;
+            secModel = null;
+            secFlowSprite = null;
+            secOverlaySprite = null;
+            secCl = null;
+            pairFwd = null;
+            pairBack = null;
+        }
+
+        void clear() {
+            if (table != null && size > 0) {
+                Arrays.fill(table, null);
+            }
+            size = 0;
+            flatUpFwd0 = null;
+            flatUpBack0 = null;
+            flatUpFwd1 = null;
+            flatUpBack1 = null;
+            flatDownQuad0 = null;
+            flatDownQuad1 = null;
+            clearSectionTransient();
+        }
+
+        void maybeFlushBetweenSections() {
+            if (size >= FLUSH_THRESHOLD) {
+                clear();
+            }
+        }
+
+        FluidModel resolveModel(FluidStateModelSet modelSet, Fluid fluidType, FluidState fluidState) {
+            if (secModelSet == modelSet && secFluid == fluidType && secModel != null) {
+                return secModel;
+            }
+            FluidStateModelSet prevBound = boundModelSetRef != null ? boundModelSetRef.get() : null;
+            if (prevBound != modelSet) {
+                clear();
+                boundModelSetRef = new WeakReference<>(modelSet);
+            }
+            FluidModel model = modelSet.get(fluidState);
+            secModelSet = modelSet;
+            secFluid = fluidType;
+            secModel = model;
+
+            TextureAtlasSprite stillSprite = model.stillMaterial().sprite();
+            float su0 = stillSprite.getU0();
+            float su1 = stillSprite.getU1();
+            float sv0 = stillSprite.getV0();
+            float sv1 = stillSprite.getV1();
+            long suv00 = UVPair.pack(su0, sv0);
+            long suv01 = UVPair.pack(su0, sv1);
+            long suv11 = UVPair.pack(su1, sv1);
+            long suv10 = UVPair.pack(su1, sv0);
+            secStillUpUv0 = suv00;
+            secStillUpUv1 = suv01;
+            secStillUpUv2 = suv11;
+            secStillUpUv3 = suv10;
+            secStillDownUv0 = suv00;
+            secStillDownUv1 = suv10;
+            secStillDownUv2 = suv11;
+            secStillDownUv3 = suv01;
+
+            TextureAtlasSprite flowSprite = model.flowingMaterial().sprite();
+            secFlowSprite = flowSprite;
+            secFlowU0 = flowSprite.getU(0.0f);
+            secFlowU1 = flowSprite.getU(0.5f);
+            secFlowV2 = flowSprite.getV(0.5f);
+
+            Material.Baked overlayMat = model.overlayMaterial();
+            if (overlayMat != null) {
+                TextureAtlasSprite ovSprite = overlayMat.sprite();
+                secOverlaySprite = ovSprite;
+                secOverlayU0 = ovSprite.getU(0.0f);
+                secOverlayU1 = ovSprite.getU(0.5f);
+                secOverlayV2 = ovSprite.getV(0.5f);
+            } else {
+                secOverlaySprite = null;
+            }
+            return model;
+        }
+
+        void resolveShades(CardinalLighting cl) {
+            if (secCl == cl) {
+                return;
+            }
+            secCl = cl;
+            float up = cl.up();
+            secUpShade = Math.round(up * 255.0f) & 0xFF;
+            secDownShade = Math.round(cl.down() * 255.0f) & 0xFF;
+            secSideZShade = Math.round(up * cl.north() * 255.0f) & 0xFF;
+            secSideXShade = Math.round(up * cl.west() * 255.0f) & 0xFF;
+        }
+
+        boolean getOrCreateFlatUpPair(float h, long uv0, long uv1, long uv2, long uv3, boolean needBack) {
+            int hb = Float.floatToIntBits(h);
+            if (flatUpFwd0 != null && hb == flatUpH0
+                && uv0 == flatUpUv0_0 && uv1 == flatUpUv1_0 && uv2 == flatUpUv2_0 && uv3 == flatUpUv3_0) {
+                if (!needBack || flatUpBack0 != null) {
+                    pairFwd = flatUpFwd0;
+                    pairBack = needBack ? flatUpBack0 : null;
+                    if (STATS_ENABLED) STAT_FLUID_QUAD_HITS.addAndGet(needBack ? 2L : 1L);
+                    return true;
+                }
+                BakedQuad back = getOrCreateBack(flatUpFwd0, uv0, uv3, uv2, uv1, Direction.DOWN);
+                if (back != null) {
+                    flatUpBack0 = back;
+                }
+                pairFwd = flatUpFwd0;
+                pairBack = back;
+                if (STATS_ENABLED) STAT_FLUID_QUAD_HITS.incrementAndGet();
+                return true;
+            }
+            if (flatUpFwd1 != null && hb == flatUpH1
+                && uv0 == flatUpUv0_1 && uv1 == flatUpUv1_1 && uv2 == flatUpUv2_1 && uv3 == flatUpUv3_1) {
+                if (!needBack || flatUpBack1 != null) {
+                    pairFwd = flatUpFwd1;
+                    pairBack = needBack ? flatUpBack1 : null;
+                    if (STATS_ENABLED) STAT_FLUID_QUAD_HITS.addAndGet(needBack ? 2L : 1L);
+                    return true;
+                }
+                BakedQuad back = getOrCreateBack(flatUpFwd1, uv0, uv3, uv2, uv1, Direction.DOWN);
+                if (back != null) {
+                    flatUpBack1 = back;
+                }
+                pairFwd = flatUpFwd1;
+                pairBack = back;
+                if (STATS_ENABLED) STAT_FLUID_QUAD_HITS.incrementAndGet();
+                return true;
+            }
+            BakedQuad fwd = getOrCreate(
+                0.0f, h, 0.0f,
+                0.0f, h, 1.0f,
+                1.0f, h, 1.0f,
+                1.0f, h, 0.0f,
+                uv0, uv1, uv2, uv3, Direction.UP
+            );
+            if (fwd == null) {
+                pairFwd = null;
+                pairBack = null;
+                return false;
+            }
+            BakedQuad back = needBack
+                ? getOrCreateBack(fwd, uv0, uv3, uv2, uv1, Direction.DOWN)
+                : null;
+            flatUpH1 = flatUpH0;
+            flatUpUv0_1 = flatUpUv0_0;
+            flatUpUv1_1 = flatUpUv1_0;
+            flatUpUv2_1 = flatUpUv2_0;
+            flatUpUv3_1 = flatUpUv3_0;
+            flatUpFwd1 = flatUpFwd0;
+            flatUpBack1 = flatUpBack0;
+
+            flatUpH0 = hb;
+            flatUpUv0_0 = uv0;
+            flatUpUv1_0 = uv1;
+            flatUpUv2_0 = uv2;
+            flatUpUv3_0 = uv3;
+            flatUpFwd0 = fwd;
+            flatUpBack0 = back;
+
+            pairFwd = fwd;
+            pairBack = back;
+            return true;
+        }
+
+        BakedQuad getOrCreateFlatDown(float yMin, long uv0, long uv1, long uv2, long uv3) {
+            int yb = Float.floatToIntBits(yMin);
+            if (flatDownQuad0 != null && yb == flatDownY0
+                && uv0 == flatDownUv0_0 && uv1 == flatDownUv1_0 && uv2 == flatDownUv2_0 && uv3 == flatDownUv3_0) {
+                if (STATS_ENABLED) STAT_FLUID_QUAD_HITS.incrementAndGet();
+                return flatDownQuad0;
+            }
+            if (flatDownQuad1 != null && yb == flatDownY1
+                && uv0 == flatDownUv0_1 && uv1 == flatDownUv1_1 && uv2 == flatDownUv2_1 && uv3 == flatDownUv3_1) {
+                if (STATS_ENABLED) STAT_FLUID_QUAD_HITS.incrementAndGet();
+                return flatDownQuad1;
+            }
+            BakedQuad q = getOrCreate(
+                0.0f, yMin, 0.0f,
+                1.0f, yMin, 0.0f,
+                1.0f, yMin, 1.0f,
+                0.0f, yMin, 1.0f,
+                uv0, uv1, uv2, uv3, Direction.DOWN
+            );
+            if (q != null) {
+                flatDownY1 = flatDownY0;
+                flatDownUv0_1 = flatDownUv0_0;
+                flatDownUv1_1 = flatDownUv1_0;
+                flatDownUv2_1 = flatDownUv2_0;
+                flatDownUv3_1 = flatDownUv3_0;
+                flatDownQuad1 = flatDownQuad0;
+
+                flatDownY0 = yb;
+                flatDownUv0_0 = uv0;
+                flatDownUv1_0 = uv1;
+                flatDownUv2_0 = uv2;
+                flatDownUv3_0 = uv3;
+                flatDownQuad0 = q;
+            }
+            return q;
+        }
+
+        BakedQuad getOrCreate(
+            float x0, float y0, float z0,
+            float x1, float y1, float z1,
+            float x2, float y2, float z2,
+            float x3, float y3, float z3,
+            long uv0, long uv1, long uv2, long uv3,
+            Direction dir
+        ) {
+            int x0b = Float.floatToIntBits(x0), y0b = Float.floatToIntBits(y0), z0b = Float.floatToIntBits(z0);
+            int x1b = Float.floatToIntBits(x1), y1b = Float.floatToIntBits(y1), z1b = Float.floatToIntBits(z1);
+            int x2b = Float.floatToIntBits(x2), y2b = Float.floatToIntBits(y2), z2b = Float.floatToIntBits(z2);
+            int x3b = Float.floatToIntBits(x3), y3b = Float.floatToIntBits(y3), z3b = Float.floatToIntBits(z3);
+            int dirOrd = dir != null ? dir.ordinal() : -1;
+            int hash = hashKey(
+                x0b, y0b, z0b, x1b, y1b, z1b, x2b, y2b, z2b, x3b, y3b, z3b,
+                uv0, uv1, uv2, uv3, dirOrd
+            );
+            BakedQuad[] tab = this.table;
+            int[] hTab = this.hashes;
+            if (tab == null) {
+                tab = new BakedQuad[TABLE_CAP];
+                hTab = new int[TABLE_CAP];
+                this.table = tab;
+                this.hashes = hTab;
+            }
+            int slot = hash & TABLE_MASK;
+            while (true) {
+                BakedQuad q = tab[slot];
+                if (q == null) {
+                    if (size >= MAX_ENTRIES) {
+                        if (STATS_ENABLED) STAT_FLUID_QUAD_OVERFLOW.incrementAndGet();
+                        return null;
+                    }
+                    BakedQuad created = new BakedQuad(
+                        new Vector3f(x0, y0, z0),
+                        new Vector3f(x1, y1, z1),
+                        new Vector3f(x2, y2, z2),
+                        new Vector3f(x3, y3, z3),
+                        uv0, uv1, uv2, uv3, dir, null
+                    );
+                    tab[slot] = created;
+                    hTab[slot] = hash;
+                    size++;
+                    if (STATS_ENABLED) STAT_FLUID_QUAD_MISSES.incrementAndGet();
+                    return created;
+                }
+                if (hTab[slot] == hash && matches(
+                    q, x0b, y0b, z0b, x1b, y1b, z1b, x2b, y2b, z2b, x3b, y3b, z3b,
+                    uv0, uv1, uv2, uv3, dir)) {
+                    if (STATS_ENABLED) STAT_FLUID_QUAD_HITS.incrementAndGet();
+                    return q;
+                }
+                slot = (slot + 1) & TABLE_MASK;
+            }
+        }
+
+        BakedQuad getOrCreateBack(
+            BakedQuad fwd, long uv0, long uv1, long uv2, long uv3, Direction oppDir
+        ) {
+            Vector3fc p0 = fwd.position0();
+            Vector3fc p1 = fwd.position3();
+            Vector3fc p2 = fwd.position2();
+            Vector3fc p3 = fwd.position1();
+            int x0b = Float.floatToIntBits(p0.x()), y0b = Float.floatToIntBits(p0.y()), z0b = Float.floatToIntBits(p0.z());
+            int x1b = Float.floatToIntBits(p1.x()), y1b = Float.floatToIntBits(p1.y()), z1b = Float.floatToIntBits(p1.z());
+            int x2b = Float.floatToIntBits(p2.x()), y2b = Float.floatToIntBits(p2.y()), z2b = Float.floatToIntBits(p2.z());
+            int x3b = Float.floatToIntBits(p3.x()), y3b = Float.floatToIntBits(p3.y()), z3b = Float.floatToIntBits(p3.z());
+            int dirOrd = oppDir != null ? oppDir.ordinal() : -1;
+            int hash = hashKey(
+                x0b, y0b, z0b, x1b, y1b, z1b, x2b, y2b, z2b, x3b, y3b, z3b,
+                uv0, uv1, uv2, uv3, dirOrd
+            );
+            BakedQuad[] tab = this.table;
+            int[] hTab = this.hashes;
+            if (tab == null) {
+                tab = new BakedQuad[TABLE_CAP];
+                hTab = new int[TABLE_CAP];
+                this.table = tab;
+                this.hashes = hTab;
+            }
+            int slot = hash & TABLE_MASK;
+            while (true) {
+                BakedQuad q = tab[slot];
+                if (q == null) {
+                    if (size >= MAX_ENTRIES) {
+                        if (STATS_ENABLED) STAT_FLUID_QUAD_OVERFLOW.incrementAndGet();
+                        return null;
+                    }
+                    BakedQuad created = new BakedQuad(p0, p1, p2, p3, uv0, uv1, uv2, uv3, oppDir, null);
+                    tab[slot] = created;
+                    hTab[slot] = hash;
+                    size++;
+                    if (STATS_ENABLED) STAT_FLUID_QUAD_MISSES.incrementAndGet();
+                    return created;
+                }
+                if (hTab[slot] == hash && matches(
+                    q, x0b, y0b, z0b, x1b, y1b, z1b, x2b, y2b, z2b, x3b, y3b, z3b,
+                    uv0, uv1, uv2, uv3, oppDir)) {
+                    if (STATS_ENABLED) STAT_FLUID_QUAD_HITS.incrementAndGet();
+                    return q;
+                }
+                slot = (slot + 1) & TABLE_MASK;
+            }
+        }
+
+        private static int hashKey(
+            int x0, int y0, int z0,
+            int x1, int y1, int z1,
+            int x2, int y2, int z2,
+            int x3, int y3, int z3,
+            long uv0, long uv1, long uv2, long uv3,
+            int dirOrd
+        ) {
+            int h = dirOrd;
+            h = h * 31 + x0; h = h * 31 + y0; h = h * 31 + z0;
+            h = h * 31 + x1; h = h * 31 + y1; h = h * 31 + z1;
+            h = h * 31 + x2; h = h * 31 + y2; h = h * 31 + z2;
+            h = h * 31 + x3; h = h * 31 + y3; h = h * 31 + z3;
+            h = h * 31 + Long.hashCode(uv0);
+            h = h * 31 + Long.hashCode(uv1);
+            h = h * 31 + Long.hashCode(uv2);
+            h = h * 31 + Long.hashCode(uv3);
+            h ^= (h >>> 16);
+            h *= 0x85ebca6b;
+            h ^= (h >>> 13);
+            h *= 0xc2b2ae35;
+            h ^= (h >>> 16);
+            return h;
+        }
+
+        private static boolean matches(
+            BakedQuad q,
+            int x0b, int y0b, int z0b,
+            int x1b, int y1b, int z1b,
+            int x2b, int y2b, int z2b,
+            int x3b, int y3b, int z3b,
+            long uv0, long uv1, long uv2, long uv3,
+            Direction dir
+        ) {
+            if (q.direction() != dir
+                || q.packedUV0() != uv0
+                || q.packedUV1() != uv1
+                || q.packedUV2() != uv2
+                || q.packedUV3() != uv3) {
+                return false;
+            }
+            Vector3fc p0 = q.position0();
+            if (Float.floatToIntBits(p0.x()) != x0b
+                || Float.floatToIntBits(p0.y()) != y0b
+                || Float.floatToIntBits(p0.z()) != z0b) {
+                return false;
+            }
+            Vector3fc p1 = q.position1();
+            if (Float.floatToIntBits(p1.x()) != x1b
+                || Float.floatToIntBits(p1.y()) != y1b
+                || Float.floatToIntBits(p1.z()) != z1b) {
+                return false;
+            }
+            Vector3fc p2 = q.position2();
+            if (Float.floatToIntBits(p2.x()) != x2b
+                || Float.floatToIntBits(p2.y()) != y2b
+                || Float.floatToIntBits(p2.z()) != z2b) {
+                return false;
+            }
+            Vector3fc p3 = q.position3();
+            return Float.floatToIntBits(p3.x()) == x3b
+                && Float.floatToIntBits(p3.y()) == y3b
+                && Float.floatToIntBits(p3.z()) == z3b;
         }
     }
 
@@ -5181,6 +6048,8 @@ public final class RenderpearlTerrainAccel {
         final ArrayList<BlockStateModelPart> scratchParts = new ArrayList<>(4);
         final RandomSource scratchRandom = RandomSource.createThreadLocalInstance(0L);
         final Reference2IntOpenHashMap<BakedQuad> quadShapeCache = new Reference2IntOpenHashMap<>(256);
+        final FluidQuadCache fluidQuadCache = new FluidQuadCache();
+        BakedQuad canonicalFluidQuad;
 
         {
             quadShapeCache.defaultReturnValue(-1);
@@ -5194,6 +6063,9 @@ public final class RenderpearlTerrainAccel {
             cachedFluidRendererRef = null;
             modelCache.clear();
             quadShapeCache.clear();
+            fluidQuadCache.clear();
+            fluidQuadCache.boundModelSetRef = null;
+            canonicalFluidQuad = null;
         }
 
         ModelBlockRenderer acquireModelRenderer(boolean ao, BlockColors colors) {
@@ -5333,14 +6205,14 @@ public final class RenderpearlTerrainAccel {
                 Arrays.fill(occCounts, (byte) 0);
             }
             lastFluid = null;
+            canonicalFluidQuad = null;
+            fluidQuadCache.maybeFlushBetweenSections();
             finishedResults = null;
             hasLastBuiltCompact = false;
             clearOutputs();
             for (int i = 0; i < LAYER_COUNT; i++) {
                 if (builderInUse[i]) {
-                    if (builderStates[i].refMap != null) {
-                        builderStates[i].refMap.clear();
-                    }
+                    builderStates[i].reset();
                     builderInUse[i] = false;
                 }
             }
