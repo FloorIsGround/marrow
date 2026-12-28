@@ -202,6 +202,7 @@ public final class HostCoreIntegrationTest {
         props.setProperty("marrow.bloodstream.pack", "0");
         props.setProperty(HostCoreRuntime.PROP_BLOODSTREAM_GPU_PROFILE, "true");
         props.setProperty("marrow.accel.light", "true");
+        props.setProperty("marrow.accel.lightPollBudgetUs", "750");
         props.setProperty("marrow.accel.worldgen", "true");
         props.setProperty("marrow.accel.features", "true");
         props.setProperty("marrow.accel.features.parallel", "true");
@@ -233,6 +234,9 @@ public final class HostCoreIntegrationTest {
         check(!errText.contains("marrow.bloodstream.gpu_profile"), "marrow.bloodstream.gpu_profile does not warn IGNORED_PROPERTY");
         check(!backend.configs.containsKey("accel.light"), "marrow.accel.light stays host-only");
         check(!errText.contains("marrow.accel.light"), "marrow.accel.light does not warn IGNORED_PROPERTY");
+        check(!backend.configs.containsKey("accel.lightPollBudgetUs"), "marrow.accel.lightPollBudgetUs stays host-only");
+        check(!errText.contains("marrow.accel.lightPollBudgetUs"),
+            "marrow.accel.lightPollBudgetUs does not warn IGNORED_PROPERTY");
         check(!backend.configs.containsKey("accel.worldgen"), "marrow.accel.worldgen stays host-only");
         check(!errText.contains("marrow.accel.worldgen"), "marrow.accel.worldgen does not warn IGNORED_PROPERTY");
         check(!backend.configs.containsKey("accel.features"), "marrow.accel.features stays host-only");

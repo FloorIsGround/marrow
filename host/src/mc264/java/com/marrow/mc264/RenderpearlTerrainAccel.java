@@ -462,6 +462,7 @@ public final class RenderpearlTerrainAccel {
      * (not when a brand-new {@code UNCOMPILED} section finishes compiling).
      */
     public static void onSectionMeshReplaced(SectionMesh oldMesh, SectionRenderDispatcher.RenderSection sec) {
+        ClientArrivalAccel.clearPreVisCache(sec);
         if (oldMesh instanceof CompiledSectionMesh && oldMesh instanceof MetaHolder mh) {
             MeshMeta meta = (MeshMeta) mh.marrow$getMeta();
             if (meta != null && meta.occMask != 0 && (meta.solid == null || meta.solid.ready)) {
@@ -498,6 +499,7 @@ public final class RenderpearlTerrainAccel {
         visibleAnimatedSpritesEpoch = 0L;
         AnimatedSpriteAccel.updateVisibleTerrainSprites(null, 0L);
         RenderpearlFrameAccel.clearMovingBlockCache();
+        ClientArrivalAccel.onLevelReset();
     }
 
     /** Releases GPU ring buffers and prints shutdown statistics when enabled. */
@@ -577,7 +579,7 @@ public final class RenderpearlTerrainAccel {
             STAT_COMPACT_QUADS_WRITTEN.get(), STAT_COMPACT_QUADS_CLAMPED.get(), lightHitPct,
             statLastVertexHeapBytes >>> 20, statLastIndexHeapBytes >>> 20, statLastStagingBytes >>> 20,
             Math.max(visibleAnimatedSprites.length, statPeakAnimSprites), DISABLED
-        );
+        ) + ClientArrivalAccel.statsSummary();
     }
 
     // -------------------------------------------------------------------------

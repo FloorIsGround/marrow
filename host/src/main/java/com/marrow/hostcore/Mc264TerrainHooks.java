@@ -10,6 +10,7 @@ import java.lang.classfile.CodeBuilder;
 import java.lang.classfile.CodeElement;
 import java.lang.classfile.CodeModel;
 import java.lang.classfile.CodeTransform;
+import java.lang.classfile.FieldModel;
 import java.lang.classfile.Interfaces;
 import java.lang.classfile.Label;
 import java.lang.classfile.MethodModel;
@@ -69,8 +70,33 @@ public final class Mc264TerrainHooks {
         void marrow$setTag(int tag);
     }
 
+    /**
+     * Quota accessor interface injected onto {@code SectionTaskDynamicQueue} so
+     * {@code ClientArrivalAccel} preserves exact vanilla {@code recompileQuota} semantics
+     * without reflection.
+     */
+    public interface TaskQueueAccess {
+        /** Returns the current {@code recompileQuota} value. */
+        int marrow$getRecompileQuota();
+
+        /** Updates {@code recompileQuota}. */
+        void marrow$setRecompileQuota(int quota);
+    }
+
+    /**
+     * Cancellation-flag accessor interface injected onto
+     * {@code SectionRenderDispatcher$RenderSection$SectionTask} so {@code ClientArrivalAccel}
+     * skips cancelled tasks without reflection.
+     */
+    public interface TaskStateAccess {
+        /** Returns {@code true} when {@code isCancelled} is set. */
+        boolean marrow$isCancelled();
+    }
+
     /** Internal name of the runtime terrain accelerator. */
     public static final String ACCEL = "com/marrow/mc264/RenderpearlTerrainAccel";
+    /** Internal name of the runtime client arrival-latency accelerator. */
+    public static final String ARRIVAL_ACCEL = "com/marrow/mc264/ClientArrivalAccel";
     /** Internal name of the runtime terrain shader accelerator. */
     public static final String SHADER_ACCEL = "com/marrow/mc264/TerrainShaderAccel";
     /** Internal name of the composable terrain shader hook planner/composer. */
@@ -116,12 +142,20 @@ public final class Mc264TerrainHooks {
     /** Target class: {@code ChunkSectionsToRender}. */
     public static final String CLS_CHUNK_SECTIONS_TO_RENDER =
         "net/minecraft/client/renderer/chunk/ChunkSectionsToRender";
+    /** Target class: {@code ClientLevel}. */
+    public static final String CLS_CLIENT_LEVEL = "net/minecraft/client/multiplayer/ClientLevel";
+    /** Target class: {@code SectionTaskDynamicQueue}. */
+    public static final String CLS_TASK_QUEUE = "net/minecraft/client/renderer/chunk/SectionTaskDynamicQueue";
+    /** Target class: {@code SectionRenderDispatcher$RenderSection$SectionTask}. */
+    public static final String CLS_SECTION_TASK =
+        "net/minecraft/client/renderer/chunk/SectionRenderDispatcher$RenderSection$SectionTask";
 
     private static final String FIELD_META = "marrow$meta";
     private static final String FIELD_DIRTY = "marrow$dirty";
     private static final String FIELD_TAG = "marrow$tag";
 
     private static final ClassDesc CD_ACCEL = ClassDesc.ofInternalName(ACCEL);
+    private static final ClassDesc CD_ARRIVAL_ACCEL = ClassDesc.ofInternalName(ARRIVAL_ACCEL);
     private static final ClassDesc CD_SHADER_ACCEL = ClassDesc.ofInternalName(SHADER_ACCEL);
     private static final ClassDesc CD_SHADER_HOOKS = ClassDesc.ofInternalName(SHADER_HOOKS);
     private static final ClassDesc CD_POSED_SCENES = ClassDesc.ofInternalName(POSED_SCENES);
@@ -129,6 +163,10 @@ public final class Mc264TerrainHooks {
         ClassDesc.ofInternalName("com/marrow/hostcore/Mc264TerrainHooks$MetaHolder");
     private static final ClassDesc CD_UBER_TAG_HOLDER =
         ClassDesc.ofInternalName("com/marrow/hostcore/Mc264TerrainHooks$UberTagHolder");
+    private static final ClassDesc CD_TASK_QUEUE_ACCESS =
+        ClassDesc.ofInternalName("com/marrow/hostcore/Mc264TerrainHooks$TaskQueueAccess");
+    private static final ClassDesc CD_TASK_STATE_ACCESS =
+        ClassDesc.ofInternalName("com/marrow/hostcore/Mc264TerrainHooks$TaskStateAccess");
 
     private static final Set<String> CLIENT_TARGETS = Set.of(
         CLS_LEVEL_RENDERER,
@@ -148,7 +186,10 @@ public final class Mc264TerrainHooks {
         CLS_SHADER_MANAGER,
         CLS_GLSL_COMPILER,
         CLS_PIPELINE_BUILDER,
-        CLS_CHUNK_SECTIONS_TO_RENDER
+        CLS_CHUNK_SECTIONS_TO_RENDER,
+        CLS_CLIENT_LEVEL,
+        CLS_TASK_QUEUE,
+        CLS_SECTION_TASK
     );
 
     private Mc264TerrainHooks() {}
@@ -201,6 +242,9 @@ public final class Mc264TerrainHooks {
             case CLS_GLSL_COMPILER -> patchGlslCompiler(cf, model);
             case CLS_PIPELINE_BUILDER -> patchPipelineBuilder(cf, model);
             case CLS_CHUNK_SECTIONS_TO_RENDER -> patchChunkSectionsToRender(cf, model);
+            case CLS_CLIENT_LEVEL -> patchClientLevel(cf, model);
+            case CLS_TASK_QUEUE -> patchTaskQueue(cf, model);
+            case CLS_SECTION_TASK -> patchSectionTask(cf, model);
             default -> null;
         };
     }
@@ -369,7 +413,8 @@ public final class Mc264TerrainHooks {
                 + "Lnet/minecraft/client/renderer/state/OptionsRenderState;)"
                 + "Lcom/mojang/renderpearl/api/buffers/GpuBufferSlice;"
         );
-        boolean[] matched = new boolean[8];
+        String reposDesc = "(Lnet/minecraft/client/renderer/state/level/CameraRenderState;)V";
+        boolean[] matched = new boolean[9];
         byte[] out = cf.transformClass(model, (cb, ce) -> {
             if (ce instanceof MethodModel mm && mm.code().isPresent()) {
                 String name = mm.methodName().stringValue();
@@ -487,6 +532,26 @@ public final class Mc264TerrainHooks {
                     cb.transformMethod(mm, prependVoidStatic(CD_ACCEL, "onLevelRendererClose"));
                     return;
                 }
+                if ("repositionCamera".equals(name) && reposDesc.equals(desc)) {
+                    matched[8] = true;
+                    cb.transformMethod(mm, MethodTransform.transformingCode(new CodeTransform() {
+                        @Override
+                        public void atStart(CodeBuilder code) {
+                            code.aload(1);
+                            code.invokestatic(
+                                CD_ARRIVAL_ACCEL,
+                                "updateCameraPriorityState",
+                                MethodTypeDesc.ofDescriptor(reposDesc)
+                            );
+                        }
+
+                        @Override
+                        public void accept(CodeBuilder code, CodeElement el) {
+                            code.with(el);
+                        }
+                    }));
+                    return;
+                }
             }
             cb.with(ce);
         });
@@ -498,23 +563,51 @@ public final class Mc264TerrainHooks {
         require(matched[5], CLS_LEVEL_RENDERER, "close");
         require(matched[6], CLS_LEVEL_RENDERER, "prepareChunkRendersIndirect.writeTerrainTransform");
         require(matched[7], CLS_LEVEL_RENDERER, "prepareChunkRenders.writeTerrainTransform");
+        require(matched[8], CLS_LEVEL_RENDERER, "repositionCamera");
         return out;
     }
 
     private static byte[] patchOcclusionGraph(ClassFile cf, ClassModel model) {
         String addDesc = "(Lnet/minecraft/client/renderer/culling/Frustum;Ljava/util/List;Ljava/util/List;)V";
-        boolean[] matched = { false };
+        String runUpdatesDesc = "(Lnet/minecraft/client/renderer/SectionOcclusionGraph$GraphStorage;"
+            + "Lnet/minecraft/world/phys/Vec3;"
+            + "Ljava/util/Queue;ZLjava/util/function/Consumer;"
+            + "Lit/unimi/dsi/fastutil/longs/LongOpenHashSet;"
+            + "Lit/unimi/dsi/fastutil/longs/LongOpenHashSet;)V";
+        String getMeshDesc = "()Lnet/minecraft/client/renderer/chunk/SectionMesh;";
+        MethodTypeDesc resolveMeshDesc = MethodTypeDesc.ofDescriptor(
+            "(Lnet/minecraft/client/renderer/chunk/SectionRenderDispatcher$RenderSection;"
+                + "Lnet/minecraft/client/renderer/chunk/SectionMesh;)"
+                + "Lnet/minecraft/client/renderer/chunk/SectionMesh;"
+        );
+        boolean[] matched = { false, false };
         byte[] out = cf.transformClass(model, (cb, ce) -> {
-            if (ce instanceof MethodModel mm && mm.code().isPresent()
-                && "addSectionsInFrustum".equals(mm.methodName().stringValue())
-                && addDesc.equals(mm.methodType().stringValue())) {
-                matched[0] = true;
-                cb.transformMethod(mm, appendVoidStatic(CD_ACCEL, "bumpVisibleSectionsEpoch"));
-                return;
+            if (ce instanceof MethodModel mm && mm.code().isPresent()) {
+                String name = mm.methodName().stringValue();
+                String desc = mm.methodType().stringValue();
+                if ("addSectionsInFrustum".equals(name) && addDesc.equals(desc)) {
+                    matched[0] = true;
+                    cb.transformMethod(mm, appendVoidStatic(CD_ACCEL, "bumpVisibleSectionsEpoch"));
+                    return;
+                }
+                if ("runUpdates".equals(name) && runUpdatesDesc.equals(desc)) {
+                    cb.transformMethod(mm, MethodTransform.transformingCode((code, el) -> {
+                        if (isInvoke(el, CLS_RENDER_SECTION, "getSectionMesh", getMeshDesc)) {
+                            matched[1] = true;
+                            code.dup();
+                            code.with(el);
+                            code.invokestatic(CD_ARRIVAL_ACCEL, "resolveOcclusionMesh", resolveMeshDesc);
+                            return;
+                        }
+                        code.with(el);
+                    }));
+                    return;
+                }
             }
             cb.with(ce);
         });
         require(matched[0], CLS_OCCLUSION_GRAPH, "addSectionsInFrustum");
+        require(matched[1], CLS_OCCLUSION_GRAPH, "runUpdates.getSectionMesh");
         return out;
     }
 
@@ -748,73 +841,103 @@ public final class Mc264TerrainHooks {
                 + "Lnet/minecraft/client/renderer/chunk/CompiledSectionMesh;"
                 + "Lnet/minecraft/client/renderer/chunk/ChunkSectionLayer;Z)V"
         );
+        boolean already = hasInterface(model, "com/marrow/hostcore/Mc264TerrainHooks$MetaHolder");
+        boolean[] sawIfaces = { false };
         boolean[] matched = new boolean[4];
-        byte[] out = cf.transformClass(model, (cb, ce) -> {
-            if (ce instanceof MethodModel mm && mm.code().isPresent()) {
-                String name = mm.methodName().stringValue();
-                String desc = mm.methodType().stringValue();
-                if ("setSectionMesh".equals(name) && setMeshDesc.equals(desc)) {
-                    matched[0] = true;
-                    MethodTypeDesc repDesc = MethodTypeDesc.ofDescriptor(
-                        "(Lnet/minecraft/client/renderer/chunk/SectionMesh;"
-                        + "Lnet/minecraft/client/renderer/chunk/SectionRenderDispatcher$RenderSection;)V");
-                    cb.transformMethod(mm, MethodTransform.transformingCode((code, el) -> {
-                        if (el instanceof ReturnInstruction ri && ri.opcode() == Opcode.ARETURN) {
-                            code.dup();
-                            code.aload(0);
-                            code.invokestatic(CD_ACCEL, "onSectionMeshReplaced", repDesc);
-                        }
-                        code.with(el);
-                    }));
+        byte[] out = cf.transformClass(model, new ClassTransform() {
+            @Override
+            public void accept(ClassBuilder cb, ClassElement ce) {
+                if (ce instanceof Interfaces inf) {
+                    sawIfaces[0] = true;
+                    emitInterfacesWith(cb, inf, CD_META_HOLDER);
                     return;
                 }
-                if ("reset".equals(name) && "()V".equals(desc)) {
-                    matched[1] = true;
-                    cb.transformMethod(mm, appendVoidStatic(CD_ACCEL, "bumpMeshAndOccEpoch"));
-                    return;
-                }
-                if ("vertexBufferUploadCallback".equals(name) && vbCbDesc.equals(desc)) {
-                    matched[2] = true;
-                    cb.transformMethod(mm, MethodTransform.transformingCode(new CodeTransform() {
-                        @Override
-                        public void atStart(CodeBuilder code) {
-                            code.aload(0);
-                            code.getfield(cdSelf, "this$0", cdDisp);
-                            code.aload(1);
-                            code.aload(2);
-                            code.iconst_0();
-                            code.invokestatic(CD_ACCEL, "onLayerBufferUploaded", onUploadDesc);
-                        }
-
-                        @Override
-                        public void accept(CodeBuilder code, CodeElement el) {
+                if (ce instanceof MethodModel mm && mm.code().isPresent()) {
+                    String name = mm.methodName().stringValue();
+                    String desc = mm.methodType().stringValue();
+                    if ("setSectionMesh".equals(name) && setMeshDesc.equals(desc)) {
+                        matched[0] = true;
+                        MethodTypeDesc repDesc = MethodTypeDesc.ofDescriptor(
+                            "(Lnet/minecraft/client/renderer/chunk/SectionMesh;"
+                            + "Lnet/minecraft/client/renderer/chunk/SectionRenderDispatcher$RenderSection;)V");
+                        cb.transformMethod(mm, MethodTransform.transformingCode((code, el) -> {
+                            if (el instanceof ReturnInstruction ri && ri.opcode() == Opcode.ARETURN) {
+                                code.dup();
+                                code.aload(0);
+                                code.invokestatic(CD_ACCEL, "onSectionMeshReplaced", repDesc);
+                            }
                             code.with(el);
-                        }
-                    }));
-                    return;
-                }
-                if ("indexBufferUploadCallback".equals(name) && ibCbDesc.equals(desc)) {
-                    matched[3] = true;
-                    cb.transformMethod(mm, MethodTransform.transformingCode(new CodeTransform() {
-                        @Override
-                        public void atStart(CodeBuilder code) {
-                            code.aload(0);
-                            code.getfield(cdSelf, "this$0", cdDisp);
-                            code.aload(1);
-                            code.aload(2);
-                            code.iconst_1();
-                            code.invokestatic(CD_ACCEL, "onLayerBufferUploaded", onUploadDesc);
-                        }
-
-                        @Override
-                        public void accept(CodeBuilder code, CodeElement el) {
+                        }));
+                        return;
+                    }
+                    if ("reset".equals(name) && "()V".equals(desc)) {
+                        matched[1] = true;
+                        cb.transformMethod(mm, MethodTransform.transformingCode((code, el) -> {
+                            if (el instanceof ReturnInstruction) {
+                                code.aload(0);
+                                code.aconst_null();
+                                code.putfield(cdSelf, FIELD_META, ConstantDescs.CD_Object);
+                                code.invokestatic(
+                                    CD_ACCEL, "bumpMeshAndOccEpoch", MethodTypeDesc.of(ConstantDescs.CD_void)
+                                );
+                            }
                             code.with(el);
-                        }
-                    }));
-                    return;
+                        }));
+                        return;
+                    }
+                    if ("vertexBufferUploadCallback".equals(name) && vbCbDesc.equals(desc)) {
+                        matched[2] = true;
+                        cb.transformMethod(mm, MethodTransform.transformingCode(new CodeTransform() {
+                            @Override
+                            public void atStart(CodeBuilder code) {
+                                code.aload(0);
+                                code.getfield(cdSelf, "this$0", cdDisp);
+                                code.aload(1);
+                                code.aload(2);
+                                code.iconst_0();
+                                code.invokestatic(CD_ACCEL, "onLayerBufferUploaded", onUploadDesc);
+                            }
+
+                            @Override
+                            public void accept(CodeBuilder code, CodeElement el) {
+                                code.with(el);
+                            }
+                        }));
+                        return;
+                    }
+                    if ("indexBufferUploadCallback".equals(name) && ibCbDesc.equals(desc)) {
+                        matched[3] = true;
+                        cb.transformMethod(mm, MethodTransform.transformingCode(new CodeTransform() {
+                            @Override
+                            public void atStart(CodeBuilder code) {
+                                code.aload(0);
+                                code.getfield(cdSelf, "this$0", cdDisp);
+                                code.aload(1);
+                                code.aload(2);
+                                code.iconst_1();
+                                code.invokestatic(CD_ACCEL, "onLayerBufferUploaded", onUploadDesc);
+                            }
+
+                            @Override
+                            public void accept(CodeBuilder code, CodeElement el) {
+                                code.with(el);
+                            }
+                        }));
+                        return;
+                    }
+                }
+                cb.with(ce);
+            }
+
+            @Override
+            public void atEnd(ClassBuilder cb) {
+                if (!sawIfaces[0]) {
+                    cb.withInterfaceSymbols(CD_META_HOLDER);
+                }
+                if (!already) {
+                    emitMetaHolderMembers(cb, cdSelf, true);
                 }
             }
-            cb.with(ce);
         });
         require(matched[0], CLS_RENDER_SECTION, "setSectionMesh");
         require(matched[1], CLS_RENDER_SECTION, "reset");
@@ -1779,6 +1902,182 @@ public final class Mc264TerrainHooks {
         });
         require(matched[0], CLS_CHUNK_SECTIONS_TO_RENDER, "renderLayers");
         require(matched[1], CLS_CHUNK_SECTIONS_TO_RENDER, "renderLayers.render");
+        return out;
+    }
+
+    private static boolean hasInstanceField(ClassModel model, String name, String descriptor) {
+        for (FieldModel fm : model.fields()) {
+            if ((fm.flags().flagsMask() & ClassFile.ACC_STATIC) == 0
+                && name.equals(fm.fieldName().stringValue())
+                && descriptor.equals(fm.fieldType().stringValue())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static byte[] patchClientLevel(ClassFile cf, ClassModel model) {
+        require(hasInstanceField(model, "lightUpdateQueue", "Ljava/util/Deque;"),
+            CLS_CLIENT_LEVEL, "field lightUpdateQueue");
+        ClassDesc cdSelf = ClassDesc.ofInternalName(CLS_CLIENT_LEVEL);
+        ClassDesc cdDeque = ClassDesc.ofInternalName("java/util/Deque");
+        MethodTypeDesc hookDesc = MethodTypeDesc.ofDescriptor("(Ljava/util/Deque;)Z");
+        boolean[] matched = { false };
+        byte[] out = cf.transformClass(model, (cb, ce) -> {
+            if (ce instanceof MethodModel mm && mm.code().isPresent()
+                && "pollLightUpdates".equals(mm.methodName().stringValue())
+                && "()V".equals(mm.methodType().stringValue())) {
+                matched[0] = true;
+                cb.transformMethod(mm, MethodTransform.transformingCode(new CodeTransform() {
+                    @Override
+                    public void atStart(CodeBuilder code) {
+                        Label fallback = code.newLabel();
+                        code.aload(0);
+                        code.getfield(cdSelf, "lightUpdateQueue", cdDeque);
+                        code.invokestatic(CD_ARRIVAL_ACCEL, "tryPollLightUpdates", hookDesc);
+                        code.ifeq(fallback);
+                        code.return_();
+                        code.labelBinding(fallback);
+                    }
+
+                    @Override
+                    public void accept(CodeBuilder code, CodeElement el) {
+                        code.with(el);
+                    }
+                }));
+                return;
+            }
+            cb.with(ce);
+        });
+        require(matched[0], CLS_CLIENT_LEVEL, "pollLightUpdates");
+        return out;
+    }
+
+    private static byte[] patchTaskQueue(ClassFile cf, ClassModel model) {
+        require(hasInstanceField(model, "tasks", "Ljava/util/List;"),
+            CLS_TASK_QUEUE, "field tasks");
+        require(hasInstanceField(model, "recompileQuota", "I"),
+            CLS_TASK_QUEUE, "field recompileQuota");
+        ClassDesc cdSelf = ClassDesc.ofInternalName(CLS_TASK_QUEUE);
+        ClassDesc cdList = ClassDesc.ofInternalName("java/util/List");
+        String pollDesc = "(Lnet/minecraft/world/phys/Vec3;)"
+            + "Lnet/minecraft/client/renderer/chunk/SectionRenderDispatcher$RenderSection$SectionTask;";
+        MethodTypeDesc activeDesc = MethodTypeDesc.of(ConstantDescs.CD_boolean);
+        MethodTypeDesc hookDesc = MethodTypeDesc.ofDescriptor(
+            "(Lcom/marrow/hostcore/Mc264TerrainHooks$TaskQueueAccess;"
+                + "Ljava/util/List;Lnet/minecraft/world/phys/Vec3;)"
+                + "Lnet/minecraft/client/renderer/chunk/SectionRenderDispatcher$RenderSection$SectionTask;"
+        );
+        boolean already = hasInterface(model, "com/marrow/hostcore/Mc264TerrainHooks$TaskQueueAccess");
+        boolean[] sawIfaces = { false };
+        boolean[] matched = { false };
+        byte[] out = cf.transformClass(model, new ClassTransform() {
+            @Override
+            public void accept(ClassBuilder cb, ClassElement ce) {
+                if (ce instanceof Interfaces inf) {
+                    sawIfaces[0] = true;
+                    emitInterfacesWith(cb, inf, CD_TASK_QUEUE_ACCESS);
+                    return;
+                }
+                if (ce instanceof MethodModel mm && mm.code().isPresent()
+                    && "poll".equals(mm.methodName().stringValue())
+                    && pollDesc.equals(mm.methodType().stringValue())) {
+                    matched[0] = true;
+                    cb.transformMethod(mm, MethodTransform.transformingCode(new CodeTransform() {
+                        @Override
+                        public void atStart(CodeBuilder code) {
+                            Label fallback = code.newLabel();
+                            code.invokestatic(CD_ARRIVAL_ACCEL, "isTaskQueuePriorityActive", activeDesc);
+                            code.ifeq(fallback);
+                            code.aload(0);
+                            code.aload(0);
+                            code.getfield(cdSelf, "tasks", cdList);
+                            code.aload(1);
+                            code.invokestatic(CD_ARRIVAL_ACCEL, "pollPrioritized", hookDesc);
+                            code.areturn();
+                            code.labelBinding(fallback);
+                        }
+
+                        @Override
+                        public void accept(CodeBuilder code, CodeElement el) {
+                            code.with(el);
+                        }
+                    }));
+                    return;
+                }
+                cb.with(ce);
+            }
+
+            @Override
+            public void atEnd(ClassBuilder cb) {
+                if (!sawIfaces[0]) {
+                    cb.withInterfaceSymbols(CD_TASK_QUEUE_ACCESS);
+                }
+                if (!already) {
+                    cb.withMethodBody(
+                        "marrow$getRecompileQuota",
+                        MethodTypeDesc.of(ConstantDescs.CD_int),
+                        ClassFile.ACC_PUBLIC,
+                        code -> {
+                            code.aload(0);
+                            code.getfield(cdSelf, "recompileQuota", ConstantDescs.CD_int);
+                            code.ireturn();
+                        }
+                    );
+                    cb.withMethodBody(
+                        "marrow$setRecompileQuota",
+                        MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_int),
+                        ClassFile.ACC_PUBLIC,
+                        code -> {
+                            code.aload(0);
+                            code.iload(1);
+                            code.putfield(cdSelf, "recompileQuota", ConstantDescs.CD_int);
+                            code.return_();
+                        }
+                    );
+                }
+            }
+        });
+        require(matched[0], CLS_TASK_QUEUE, "poll");
+        return out;
+    }
+
+    private static byte[] patchSectionTask(ClassFile cf, ClassModel model) {
+        require(hasInstanceField(model, "isCancelled", "Z"),
+            CLS_SECTION_TASK, "field isCancelled");
+        ClassDesc cdSelf = ClassDesc.ofInternalName(CLS_SECTION_TASK);
+        boolean already = hasInterface(model, "com/marrow/hostcore/Mc264TerrainHooks$TaskStateAccess");
+        boolean[] sawIfaces = { false };
+        byte[] out = cf.transformClass(model, new ClassTransform() {
+            @Override
+            public void accept(ClassBuilder cb, ClassElement ce) {
+                if (ce instanceof Interfaces inf) {
+                    sawIfaces[0] = true;
+                    emitInterfacesWith(cb, inf, CD_TASK_STATE_ACCESS);
+                    return;
+                }
+                cb.with(ce);
+            }
+
+            @Override
+            public void atEnd(ClassBuilder cb) {
+                if (!sawIfaces[0]) {
+                    cb.withInterfaceSymbols(CD_TASK_STATE_ACCESS);
+                }
+                if (!already) {
+                    cb.withMethodBody(
+                        "marrow$isCancelled",
+                        MethodTypeDesc.of(ConstantDescs.CD_boolean),
+                        ClassFile.ACC_PUBLIC,
+                        code -> {
+                            code.aload(0);
+                            code.getfield(cdSelf, "isCancelled", ConstantDescs.CD_boolean);
+                            code.ireturn();
+                        }
+                    );
+                }
+            }
+        });
         return out;
     }
 }

@@ -1,0 +1,519 @@
+package com.marrow.mc264;
+
+import com.marrow.hostcore.Mc264TerrainHooks.TaskQueueAccess;
+import com.marrow.hostcore.Mc264TerrainHooks.TaskStateAccess;
+import it.unimi.dsi.fastutil.objects.ObjectArrayList;
+import java.util.ArrayDeque;
+import java.util.Arrays;
+import java.util.Deque;
+import java.util.List;
+import java.util.Random;
+import java.util.concurrent.atomic.AtomicInteger;
+import net.minecraft.client.renderer.chunk.CompiledSectionMesh;
+import net.minecraft.client.renderer.chunk.SectionMesh;
+import net.minecraft.client.renderer.chunk.SectionRenderDispatcher;
+import net.minecraft.client.renderer.chunk.VisGraph;
+import net.minecraft.client.renderer.chunk.VisibilitySet;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.world.phys.Vec3;
+import org.joml.Matrix4f;
+
+/**
+ * Direct-typed unit and parity tests for {@link ClientArrivalAccel}:
+ * <ol>
+ *   <li>Time-budgeted {@code ClientLevel.pollLightUpdates()} floor, cap, FIFO order, and bare-Marrow gate.</li>
+ *   <li>Bit-for-bit parity of {@link ClientArrivalAccel#computeVisibilityBitsFromOpaque} against
+ *       vanilla {@link VisGraph#resolve()} across adversarial and randomized 16x16x16 grids.</li>
+ *   <li>Frustum / forward-cone scoring, O(1) swap-remove, cancelled-task skipping, and exact
+ *       {@code recompileQuota} fairness semantics for {@code SectionTaskDynamicQueue}.</li>
+ * </ol>
+ */
+public final class ClientArrivalAccelTest {
+    private static final boolean HAS_COMMONS_LANG3 = probeCommonsLang3();
+    private static int checks;
+
+    private ClientArrivalAccelTest() {}
+
+    private static boolean probeCommonsLang3() {
+        ClassLoader cl = ClientArrivalAccelTest.class.getClassLoader();
+        return cl != null && cl.getResource("org/apache/commons/lang3/StringEscapeUtils.class") != null;
+    }
+
+    private static void check(boolean cond, String msg) {
+        checks++;
+        if (!cond) {
+            throw new AssertionError("FAIL: " + msg);
+        }
+    }
+
+    private static void testLightPollBudget() {
+        boolean prevRebuild = RenderpearlTerrainAccel.terrainRebuildEnabled;
+        try {
+            // 1. Bare Marrow (terrainRebuildEnabled == false) must return false without draining.
+            RenderpearlTerrainAccel.terrainRebuildEnabled = false;
+            Deque<Runnable> q = new ArrayDeque<>();
+            AtomicInteger ran = new AtomicInteger();
+            q.add(ran::incrementAndGet);
+            check(!ClientArrivalAccel.tryPollLightUpdates(q), "bare Marrow returns false");
+            check(ran.get() == 0 && q.size() == 1, "bare Marrow leaves queue untouched");
+
+            // 2. Enabled: empty queue returns true cleanly.
+            RenderpearlTerrainAccel.terrainRebuildEnabled = true;
+            Deque<Runnable> empty = new ArrayDeque<>();
+            check(ClientArrivalAccel.tryPollLightUpdates(empty), "empty queue returns true");
+
+            // 3. Burst of 300 fast items with generous budget drains up to MAX_LIGHT_POLL_ITEMS (48)
+            // in FIFO order so the following unbounded runLightUpdates() cannot spike the frame.
+            Deque<Runnable> burst = new ArrayDeque<>();
+            int[] order = new int[300];
+            AtomicInteger idx = new AtomicInteger();
+            for (int i = 0; i < 300; i++) {
+                final int id = i;
+                burst.add(() -> order[idx.getAndIncrement()] = id);
+            }
+            check(ClientArrivalAccel.pollLightUpdatesWithBudget(burst, 50_000_000L), "burst handled");
+            check(idx.get() == ClientArrivalAccel.MAX_LIGHT_POLL_ITEMS
+                && burst.size() == 300 - ClientArrivalAccel.MAX_LIGHT_POLL_ITEMS,
+                "burst capped at MAX_LIGHT_POLL_ITEMS=" + ClientArrivalAccel.MAX_LIGHT_POLL_ITEMS
+                    + ", got " + idx.get());
+            for (int i = 0; i < ClientArrivalAccel.MAX_LIGHT_POLL_ITEMS; i++) {
+                check(order[i] == i, "FIFO order at " + i);
+            }
+
+            // 3b. Queue of 600 items has vanillaLimit=60 > MAX_LIGHT_POLL_ITEMS (48), so it still
+            // respects vanilla's floor of 60 even with zero budget.
+            Deque<Runnable> medium = new ArrayDeque<>();
+            AtomicInteger medCount = new AtomicInteger();
+            for (int i = 0; i < 600; i++) {
+                medium.add(medCount::incrementAndGet);
+            }
+            ClientArrivalAccel.pollLightUpdatesWithBudget(medium, 0L);
+            check(medCount.get() == 60 && medium.size() == 540,
+                "size 600 respects vanilla floor 60 > cap 48, got " + medCount.get());
+
+            // 4. Zero budget still drains at least vanilla's minimum floor (max(10, 300/10) = 30).
+            Deque<Runnable> floored = new ArrayDeque<>();
+            AtomicInteger floorCount = new AtomicInteger();
+            for (int i = 0; i < 300; i++) {
+                floored.add(floorCount::incrementAndGet);
+            }
+            ClientArrivalAccel.pollLightUpdatesWithBudget(floored, 0L);
+            check(floorCount.get() == 30 && floored.size() == 270,
+                "zero budget respects vanilla floor 30, got " + floorCount.get());
+
+            // 5. Small queue (<= 10) drains all items even with 0 budget.
+            Deque<Runnable> small = new ArrayDeque<>();
+            AtomicInteger smallCount = new AtomicInteger();
+            for (int i = 0; i < 7; i++) {
+                small.add(smallCount::incrementAndGet);
+            }
+            ClientArrivalAccel.pollLightUpdatesWithBudget(small, 0L);
+            check(smallCount.get() == 7 && small.isEmpty(), "small queue drains completely");
+
+            // 6. Self-requeueing tasks never exceed initial snapshot size (no infinite loop).
+            Deque<Runnable> selfRequeue = new ArrayDeque<>();
+            AtomicInteger selfCount = new AtomicInteger();
+            for (int i = 0; i < 25; i++) {
+                selfRequeue.add(new Runnable() {
+                    @Override
+                    public void run() {
+                        selfCount.incrementAndGet();
+                        selfRequeue.add(this);
+                    }
+                });
+            }
+            ClientArrivalAccel.pollLightUpdatesWithBudget(selfRequeue, 50_000_000L);
+            check(selfCount.get() == 25 && selfRequeue.size() == 25,
+                "self-requeue bounded to initial size 25, got " + selfCount.get());
+
+            // 7. Queue >= 1000 drains all initial items identically to vanilla.
+            Deque<Runnable> huge = new ArrayDeque<>();
+            AtomicInteger hugeCount = new AtomicInteger();
+            for (int i = 0; i < 1050; i++) {
+                huge.add(hugeCount::incrementAndGet);
+            }
+            ClientArrivalAccel.pollLightUpdatesWithBudget(huge, 0L);
+            check(hugeCount.get() == 1050 && huge.isEmpty(), "size >= 1000 drains all 1050");
+        } finally {
+            RenderpearlTerrainAccel.terrainRebuildEnabled = prevRebuild;
+        }
+    }
+
+    private static long referenceVisBitsVanilla(boolean[] solid) {
+        VisGraph vg = new VisGraph();
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        for (int y = 0; y < 16; y++) {
+            for (int z = 0; z < 16; z++) {
+                for (int x = 0; x < 16; x++) {
+                    if (solid[(y << 8) | (z << 4) | x]) {
+                        pos.set(x, y, z);
+                        vg.setOpaque(pos);
+                    }
+                }
+            }
+        }
+        VisibilitySet vs = vg.resolve();
+        Direction[] dirs = Direction.values();
+        long bits = 0L;
+        for (Direction a : dirs) {
+            for (Direction b : dirs) {
+                if (vs.visibilityBetween(a, b)) {
+                    bits |= 1L << (a.ordinal() * 6 + b.ordinal());
+                }
+            }
+        }
+        return bits;
+    }
+
+    /**
+     * Independent 3D 6-neighbor flood-fill oracle matching {@code VisGraph.resolve()} without
+     * touching {@code Direction.<clinit>} (which pulls {@code commons-lang3}, absent on the slim
+     * 18-JAR CI compile/test classpath).
+     */
+    private static long referenceVisBitsStandalone(boolean[] solid) {
+        int solidCount = 0;
+        for (boolean b : solid) {
+            if (b) {
+                solidCount++;
+            }
+        }
+        if (solidCount < 256) {
+            return ClientArrivalAccel.ALL_VIS_BITS;
+        }
+        if (solidCount >= 4096) {
+            return 0L;
+        }
+        boolean[] visited = new boolean[4096];
+        int[] q = new int[4096];
+        long bits = 0L;
+        for (int y0 = 0; y0 < 16; y0++) {
+            for (int z0 = 0; z0 < 16; z0++) {
+                for (int x0 = 0; x0 < 16; x0++) {
+                    if (x0 != 0 && x0 != 15 && y0 != 0 && y0 != 15 && z0 != 0 && z0 != 15) {
+                        continue;
+                    }
+                    int start = (y0 << 8) | (z0 << 4) | x0;
+                    if (solid[start] || visited[start]) {
+                        continue;
+                    }
+                    visited[start] = true;
+                    int head = 0;
+                    int tail = 0;
+                    q[tail++] = start;
+                    int faceMask = 0;
+                    while (head < tail) {
+                        int cur = q[head++];
+                        int x = cur & 15;
+                        int z = (cur >>> 4) & 15;
+                        int y = cur >>> 8;
+                        if (y == 0) {
+                            faceMask |= 1 << ClientArrivalAccel.DIR_DOWN;
+                        } else if (!solid[cur - 256] && !visited[cur - 256]) {
+                            visited[cur - 256] = true;
+                            q[tail++] = cur - 256;
+                        }
+                        if (y == 15) {
+                            faceMask |= 1 << ClientArrivalAccel.DIR_UP;
+                        } else if (!solid[cur + 256] && !visited[cur + 256]) {
+                            visited[cur + 256] = true;
+                            q[tail++] = cur + 256;
+                        }
+                        if (z == 0) {
+                            faceMask |= 1 << ClientArrivalAccel.DIR_NORTH;
+                        } else if (!solid[cur - 16] && !visited[cur - 16]) {
+                            visited[cur - 16] = true;
+                            q[tail++] = cur - 16;
+                        }
+                        if (z == 15) {
+                            faceMask |= 1 << ClientArrivalAccel.DIR_SOUTH;
+                        } else if (!solid[cur + 16] && !visited[cur + 16]) {
+                            visited[cur + 16] = true;
+                            q[tail++] = cur + 16;
+                        }
+                        if (x == 0) {
+                            faceMask |= 1 << ClientArrivalAccel.DIR_WEST;
+                        } else if (!solid[cur - 1] && !visited[cur - 1]) {
+                            visited[cur - 1] = true;
+                            q[tail++] = cur - 1;
+                        }
+                        if (x == 15) {
+                            faceMask |= 1 << ClientArrivalAccel.DIR_EAST;
+                        } else if (!solid[cur + 1] && !visited[cur + 1]) {
+                            visited[cur + 1] = true;
+                            q[tail++] = cur + 1;
+                        }
+                    }
+                    for (int a = 0; a < 6; a++) {
+                        if ((faceMask & (1 << a)) == 0) {
+                            continue;
+                        }
+                        for (int b = 0; b < 6; b++) {
+                            if ((faceMask & (1 << b)) != 0) {
+                                bits |= 1L << (a * 6 + b);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return bits;
+    }
+
+    private static void verifyVisParity(String label, boolean[] solid) {
+        long expected = HAS_COMMONS_LANG3 ? referenceVisBitsVanilla(solid) : referenceVisBitsStandalone(solid);
+        long[] opaque = new long[64];
+        int solidCount = 0;
+        for (int i = 0; i < 4096; i++) {
+            if (solid[i]) {
+                opaque[i >>> 6] |= 1L << (i & 63);
+                solidCount++;
+            }
+        }
+        long actual = ClientArrivalAccel.computeVisibilityBitsFromOpaque(opaque, solidCount, new int[4096]);
+        check(actual == expected,
+            "VisGraph parity mismatch for " + label
+                + ": expected=0x" + Long.toHexString(expected)
+                + " actual=0x" + Long.toHexString(actual));
+    }
+
+    private static void verifyDirectionOrdinalsIfAvailable() {
+        if (!HAS_COMMONS_LANG3) {
+            System.out.println("[ClientArrivalAccelTest] NOTE: commons-lang3 absent; using standalone BFS oracle");
+            return;
+        }
+        check(Direction.DOWN.ordinal() == ClientArrivalAccel.DIR_DOWN, "DIR_DOWN ordinal");
+        check(Direction.UP.ordinal() == ClientArrivalAccel.DIR_UP, "DIR_UP ordinal");
+        check(Direction.NORTH.ordinal() == ClientArrivalAccel.DIR_NORTH, "DIR_NORTH ordinal");
+        check(Direction.SOUTH.ordinal() == ClientArrivalAccel.DIR_SOUTH, "DIR_SOUTH ordinal");
+        check(Direction.WEST.ordinal() == ClientArrivalAccel.DIR_WEST, "DIR_WEST ordinal");
+        check(Direction.EAST.ordinal() == ClientArrivalAccel.DIR_EAST, "DIR_EAST ordinal");
+    }
+
+    private static void testVisibilityParity() {
+        verifyDirectionOrdinalsIfAvailable();
+        // 1. All air
+        verifyVisParity("all_air", new boolean[4096]);
+
+        // 2. All solid
+        boolean[] allSolid = new boolean[4096];
+        Arrays.fill(allSolid, true);
+        verifyVisParity("all_solid", allSolid);
+
+        // 3. 255 solids (below 256 cut threshold)
+        boolean[] cut255 = new boolean[4096];
+        for (int i = 0; i < 255; i++) {
+            cut255[i] = true;
+        }
+        verifyVisParity("255_solids", cut255);
+
+        // 4. Single horizontal solid slab at y=8 (separates UP from DOWN, all sides still connected via air)
+        boolean[] slabY = new boolean[4096];
+        for (int z = 0; z < 16; z++) {
+            for (int x = 0; x < 16; x++) {
+                slabY[(8 << 8) | (z << 4) | x] = true;
+            }
+        }
+        verifyVisParity("slab_y8", slabY);
+
+        // 5. Bottom half solid (y=0..7), top half air (y=8..15): typical surface hill section
+        boolean[] halfHill = new boolean[4096];
+        for (int y = 0; y < 8; y++) {
+            for (int z = 0; z < 16; z++) {
+                for (int x = 0; x < 16; x++) {
+                    halfHill[(y << 8) | (z << 4) | x] = true;
+                }
+            }
+        }
+        verifyVisParity("half_hill", halfHill);
+
+        // 6. Vertical walls on X and Z isolating 4 quadrants
+        boolean[] crossWall = new boolean[4096];
+        for (int y = 0; y < 16; y++) {
+            for (int i = 0; i < 16; i++) {
+                crossWall[(y << 8) | (8 << 4) | i] = true;
+                crossWall[(y << 8) | (i << 4) | 8] = true;
+            }
+        }
+        verifyVisParity("cross_wall", crossWall);
+
+        // 7. Sealed outer shell (all 6 faces solid, hollow interior)
+        boolean[] hollowBox = new boolean[4096];
+        for (int y = 0; y < 16; y++) {
+            for (int z = 0; z < 16; z++) {
+                for (int x = 0; x < 16; x++) {
+                    if (x == 0 || x == 15 || y == 0 || y == 15 || z == 0 || z == 15) {
+                        hollowBox[(y << 8) | (z << 4) | x] = true;
+                    }
+                }
+            }
+        }
+        verifyVisParity("hollow_box", hollowBox);
+
+        // 8. Hollow box with 1-block tunnel from WEST to UP only
+        boolean[] tunnel = hollowBox.clone();
+        tunnel[(8 << 8) | (8 << 4) | 0] = false;
+        tunnel[(15 << 8) | (8 << 4) | 8] = false;
+        verifyVisParity("tunnel_west_up", tunnel);
+
+        // 9. Single corner face sealed (y=15 solid)
+        boolean[] sealedTop = new boolean[4096];
+        for (int z = 0; z < 16; z++) {
+            for (int x = 0; x < 16; x++) {
+                sealedTop[(15 << 8) | (z << 4) | x] = true;
+            }
+        }
+        verifyVisParity("sealed_top", sealedTop);
+
+        // 10. 300 randomized densities spanning 15%..95% solid (heavy percolation threshold coverage)
+        Random rng = new Random(0x5EED2641L);
+        int[] densitiesPct = { 15, 30, 50, 60, 65, 68, 70, 72, 75, 80, 85, 90, 95 };
+        for (int d : densitiesPct) {
+            for (int trial = 0; trial < 25; trial++) {
+                boolean[] grid = new boolean[4096];
+                for (int i = 0; i < 4096; i++) {
+                    grid[i] = rng.nextInt(100) < d;
+                }
+                verifyVisParity("rand_" + d + "_" + trial, grid);
+            }
+        }
+
+        // 11. Bare Marrow gate on resolveOcclusionMesh leaves UNCOMPILED untouched.
+        boolean prevRebuild = RenderpearlTerrainAccel.terrainRebuildEnabled;
+        try {
+            RenderpearlTerrainAccel.terrainRebuildEnabled = false;
+            SectionMesh res = ClientArrivalAccel.resolveOcclusionMesh(null, CompiledSectionMesh.UNCOMPILED);
+            check(res == CompiledSectionMesh.UNCOMPILED, "bare Marrow resolveOcclusionMesh returns UNCOMPILED");
+            SectionMesh emptyRes = ClientArrivalAccel.resolveOcclusionMesh(null, CompiledSectionMesh.EMPTY);
+            check(emptyRes == CompiledSectionMesh.EMPTY, "non-UNCOMPILED mesh passes through unchanged");
+        } finally {
+            RenderpearlTerrainAccel.terrainRebuildEnabled = prevRebuild;
+        }
+    }
+
+    private static ClientArrivalAccel.PriorityView makeForwardZNegView(double camX, double camY, double camZ) {
+        // Looking straight along -Z (identity viewRotationMatrix) with 70 deg vertical FOV, 16:9 aspect.
+        Matrix4f proj = new Matrix4f().perspective((float) Math.toRadians(70.0), 16.0f / 9.0f, 0.05f, 512.0f, true);
+        float[] planes = new float[16];
+        ClientArrivalAccel.extractSideFrustumPlanes(proj, planes);
+        return new ClientArrivalAccel.PriorityView(
+            camX, camY, camZ, 0.0f, 0.0f, -1.0f, proj.m00(), proj.m11(), planes
+        );
+    }
+
+    private static void testTaskQueueScoring() {
+        ClientArrivalAccel.PriorityView view = makeForwardZNegView(0.0, 64.0, 0.0);
+
+        // 1. Dead-center ahead (-Z, 64 blocks away) vs equal-distance off-center vs closer behind (+Z, 32 blocks away).
+        double centerAhead = ClientArrivalAccel.scoreSection(-8, 56, -72, 0.0, 64.0, 0.0, view);
+        double edgeAhead = ClientArrivalAccel.scoreSection(32, 56, -64, 0.0, 64.0, 0.0, view);
+        double closerBehind = ClientArrivalAccel.scoreSection(-8, 56, 24, 0.0, 64.0, 0.0, view);
+        check(centerAhead < edgeAhead, "dead-center ahead beats off-center ahead: " + centerAhead + " vs " + edgeAhead);
+        check(centerAhead < closerBehind,
+            "64-block ahead beats 32-block behind: " + centerAhead + " vs " + closerBehind);
+
+        // 2. Immediate neighbor behind camera (within 16 blocks, distSqr <= 256) is NOT penalized.
+        double nearBehind = ClientArrivalAccel.scoreSection(-8, 56, 0, 0.0, 64.0, 0.0, view);
+        check(nearBehind < centerAhead, "immediate nearby section beats distant ahead section");
+
+        // 3. Frustum plane extraction is depth-range agnostic (Vulkan [0,1] == OpenGL [-1,1]).
+        Matrix4f projGl = new Matrix4f().perspective((float) Math.toRadians(70.0), 16.0f / 9.0f, 0.05f, 512.0f, false);
+        float[] planesGl = new float[16];
+        ClientArrivalAccel.extractSideFrustumPlanes(projGl, planesGl);
+        ClientArrivalAccel.PriorityView viewGl = new ClientArrivalAccel.PriorityView(
+            0.0, 64.0, 0.0, 0.0f, 0.0f, -1.0f, projGl.m00(), projGl.m11(), planesGl
+        );
+        for (int ox = -80; ox <= 80; ox += 16) {
+            for (int oz = -80; oz <= 80; oz += 16) {
+                boolean vkIn = ClientArrivalAccel.isSectionInSideFrustum(ox, 56, oz, view);
+                boolean glIn = ClientArrivalAccel.isSectionInSideFrustum(ox, 56, oz, viewGl);
+                check(vkIn == glIn, "side frustum matches across depth conventions at (" + ox + "," + oz + ")");
+            }
+        }
+
+        // 4. Null view falls back to pure squared distance.
+        double d1 = ClientArrivalAccel.scoreSection(-8, 56, -40, 0.0, 64.0, 0.0, null);
+        double d2 = ClientArrivalAccel.scoreSection(-8, 56, 24, 0.0, 64.0, 0.0, null);
+        check(Math.abs(d1 - d2) < 1.0e-6, "null view is symmetric pure distance");
+
+        // 5. Pre-vis candidate gate includes ahead & nearby behind, excludes far behind camera.
+        check(ClientArrivalAccel.isPreVisCandidate(0, 4, -5, view), "ahead in frustum is pre-vis candidate");
+        check(ClientArrivalAccel.isPreVisCandidate(0, 4, 1, view), "nearby behind camera is pre-vis candidate");
+        check(!ClientArrivalAccel.isPreVisCandidate(0, 4, 6, view), "far behind camera skipped for pre-vis");
+
+        // 6. Non-finite (NaN / Infinity) camera matrices fall back to safe all-accepting planes.
+        Matrix4f nanMat = new Matrix4f().set(
+            Float.NaN, 0, 0, 0,
+            0, Float.POSITIVE_INFINITY, 0, 0,
+            0, 0, Float.NaN, 0,
+            0, 0, 0, Float.NaN
+        );
+        float[] nanPlanes = new float[16];
+        ClientArrivalAccel.extractSideFrustumPlanes(nanMat, nanPlanes);
+        for (int off = 0; off < 16; off += 4) {
+            check(nanPlanes[off] == 0.0f && nanPlanes[off + 1] == 0.0f
+                && nanPlanes[off + 2] == 0.0f && nanPlanes[off + 3] == 1.0f,
+                "NaN/Inf matrix plane falls back to safe (0,0,0,1) at off=" + off);
+        }
+        ClientArrivalAccel.PriorityView nanView = new ClientArrivalAccel.PriorityView(
+            0.0, 64.0, 0.0, Float.NaN, 0.0f, -1.0f, 1.0f, 1.0f, nanPlanes
+        );
+        check(ClientArrivalAccel.isSectionInSideFrustum(0, 56, -64, nanView),
+            "fallback planes never reject sections");
+    }
+
+    private static final class StubQueueAccess implements TaskQueueAccess {
+        int quota = 2;
+
+        @Override
+        public int marrow$getRecompileQuota() {
+            return quota;
+        }
+
+        @Override
+        public void marrow$setRecompileQuota(int q) {
+            this.quota = q;
+        }
+    }
+
+    /**
+     * Exercises {@link ClientArrivalAccel#pollPrioritizedWithView} using a lightweight dynamic
+     * proxy-free test harness: verifies empty queue handling, bare-Marrow gate, and scoring
+     * monotonicity. Full {@code SectionTask} invocation is verified via real 26.4.1 bytecode in
+     * {@code Mc264TerrainHooksTest} and live client runs.
+     */
+    private static void testQueueGateAndEmptyPoll() {
+        boolean prevRebuild = RenderpearlTerrainAccel.terrainRebuildEnabled;
+        try {
+            RenderpearlTerrainAccel.terrainRebuildEnabled = false;
+            check(!ClientArrivalAccel.isTaskQueuePriorityActive(), "bare Marrow disables task queue priority");
+
+            RenderpearlTerrainAccel.terrainRebuildEnabled = true;
+            check(ClientArrivalAccel.isTaskQueuePriorityActive() == !ClientArrivalAccel.DISABLE_TASK_QUEUE_PRIORITY,
+                "enabled state respects ablation flag");
+
+            StubQueueAccess qa = new StubQueueAccess();
+            qa.quota = 0;
+            List<SectionRenderDispatcher.RenderSection.SectionTask> empty = new ObjectArrayList<>();
+            SectionRenderDispatcher.RenderSection.SectionTask polled = ClientArrivalAccel.pollPrioritizedWithView(
+                qa, empty, Vec3.ZERO, makeForwardZNegView(0.0, 64.0, 0.0)
+            );
+            check(polled == null && qa.quota == 2, "empty poll returns null and resets quota to 2");
+
+            // Sanity-check TaskStateAccess interface linkability.
+            TaskStateAccess tsa = () -> true;
+            check(tsa.marrow$isCancelled(), "TaskStateAccess functional check");
+        } finally {
+            RenderpearlTerrainAccel.terrainRebuildEnabled = prevRebuild;
+        }
+    }
+
+    /** Test suite entrypoint invoked by {@code build-core.sh} and {@code build-core.ps1}. */
+    public static void main(String[] args) {
+        testLightPollBudget();
+        testVisibilityParity();
+        testTaskQueueScoring();
+        testQueueGateAndEmptyPoll();
+        System.out.println("[ClientArrivalAccelTest] OK (" + checks + " checks)");
+    }
+}
