@@ -674,7 +674,25 @@ public final class Mc264RenderAccelHooks {
             : ClassFileHooker.offlineResolver(ClassFileHooker.resolverFor(null));
         byte[] cur = classBytes;
         boolean changed = false;
-        List<Hook> hooks = CLIENT_HOOKS.get(internalName);
+        boolean skipClientHooks = false;
+        if (CLS_CLOUD_RENDERER.equals(internalName)) {
+            ClassModel cm = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(eff)).parse(cur);
+            requireInstanceField(cm, CLS_CLOUD_RENDERER, "texture",
+                "Lnet/minecraft/client/renderer/CloudRenderer$TextureData;");
+            if (hasStaticCall(cm, "buildMesh",
+                "(Lnet/minecraft/client/renderer/CloudRenderer$RelativeCameraPos;Ljava/nio/ByteBuffer;IIZI)V",
+                FRAME_ACCEL, "tryBuildCloudMesh")) {
+                skipClientHooks = true;
+            }
+        } else if (CLS_QUAD_PARTICLE_STATE.equals(internalName)) {
+            ClassModel cm = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(eff)).parse(cur);
+            if (hasStaticCall(cm, "renderRotatedQuad",
+                "(Lcom/mojang/blaze3d/vertex/VertexConsumer;FFFFFFFFFFFFII)V",
+                FRAME_ACCEL, "tryRenderRotatedQuad")) {
+                skipClientHooks = true;
+            }
+        }
+        List<Hook> hooks = skipClientHooks ? null : CLIENT_HOOKS.get(internalName);
         if (hooks != null && !hooks.isEmpty()) {
             byte[] p = ClassFileHooker.apply(cur, hooks, List.of(), eff);
             if (p != null) {
@@ -717,11 +735,17 @@ public final class Mc264RenderAccelHooks {
                 changed = true;
             }
         } else if (CLS_BUFFER_BUILDER.equals(internalName)) {
-            cur = patchBufferBuilder(cur, eff);
-            changed = true;
+            byte[] p = patchBufferBuilder(cur, eff);
+            if (p != null) {
+                cur = p;
+                changed = true;
+            }
         } else if (CLS_QUAD_PARTICLE_STATE.equals(internalName)) {
-            cur = patchQuadParticleRenderState(cur, eff);
-            changed = true;
+            byte[] p = patchQuadParticleRenderState(cur, eff);
+            if (p != null) {
+                cur = p;
+                changed = true;
+            }
         }
         return changed ? cur : null;
     }
@@ -1304,6 +1328,26 @@ public final class Mc264RenderAccelHooks {
         return replaced[0] ? out : null;
     }
 
+    private static boolean hasStaticCall(
+        ClassModel model, String methodName, String methodDesc, String targetOwner, String targetMethod
+    ) {
+        for (MethodModel mm : model.methods()) {
+            if (methodName.equals(mm.methodName().stringValue())
+                && methodDesc.equals(mm.methodType().stringValue())
+                && mm.code().isPresent()) {
+                for (CodeElement ce : mm.code().get()) {
+                    if (ce instanceof InvokeInstruction inv
+                        && inv.opcode() == Opcode.INVOKESTATIC
+                        && targetOwner.equals(inv.owner().asInternalName())
+                        && targetMethod.equals(inv.name().stringValue())) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
     private static boolean hasInstanceField(ClassModel model, String name, String desc) {
         for (FieldModel fm : model.fields()) {
             if (name.equals(fm.fieldName().stringValue())
@@ -1332,7 +1376,7 @@ public final class Mc264RenderAccelHooks {
         for (MethodModel mm : model.methods()) {
             if ("marrow$reserveBulkVertices".equals(mm.methodName().stringValue())
                 && "(Ljava/lang/Object;II)J".equals(mm.methodType().stringValue())) {
-                return classBytes;
+                return null;
             }
         }
         requireInstanceField(model, CLS_BUFFER_BUILDER, "building", "Z");
@@ -1418,6 +1462,11 @@ public final class Mc264RenderAccelHooks {
                     cb.l2i();
                     cb.invokevirtual(cdByteBuf, "reserve", mtdReserve);
                     cb.lstore(6);
+                    // if (ptr == 0L) return 0L;
+                    cb.lload(6);
+                    cb.lconst_0();
+                    cb.lcmp();
+                    cb.ifeq(retZero);
                     // this.vertices += vertexCount;
                     cb.aload(0);
                     cb.aload(0);
@@ -1466,18 +1515,8 @@ public final class Mc264RenderAccelHooks {
 
         String buildLayerDesc =
             "(Lnet/minecraft/client/particle/SingleQuadParticle$Layer;Lcom/mojang/blaze3d/vertex/VertexConsumer;)V";
-        for (MethodModel mm : model.methods()) {
-            if ("buildLayer".equals(mm.methodName().stringValue())
-                && buildLayerDesc.equals(mm.methodType().stringValue())
-                && mm.code().isPresent()) {
-                for (CodeElement ce : mm.code().get()) {
-                    if (ce instanceof InvokeInstruction inv
-                        && FRAME_ACCEL.equals(inv.owner().asInternalName())
-                        && "buildQuadParticleLayer".equals(inv.name().stringValue())) {
-                        return classBytes;
-                    }
-                }
-            }
+        if (hasStaticCall(model, "buildLayer", buildLayerDesc, FRAME_ACCEL, "buildQuadParticleLayer")) {
+            return null;
         }
 
         ClassDesc cdSelf = ClassDesc.ofInternalName(CLS_QUAD_PARTICLE_STATE);

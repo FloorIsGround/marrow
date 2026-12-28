@@ -1500,36 +1500,36 @@ public final class RenderpearlFrameAccel {
             float d1z = b1z * scale;
 
             // Vertex 0: (+1, -1) -> (u1, v1)
-            MemoryUtil.memPutFloat(ptr, d0x + px);
-            MemoryUtil.memPutFloat(ptr + 4L, d0y + py);
-            MemoryUtil.memPutFloat(ptr + 8L, d0z + pz);
-            MemoryUtil.memPutFloat(ptr + 12L, u1);
-            MemoryUtil.memPutFloat(ptr + 16L, v1);
-            MemoryUtil.memPutLong(ptr + 20L, colLight);
+            MemoryUtil.memPutFloatUnaligned(ptr, d0x + px);
+            MemoryUtil.memPutFloatUnaligned(ptr + 4L, d0y + py);
+            MemoryUtil.memPutFloatUnaligned(ptr + 8L, d0z + pz);
+            MemoryUtil.memPutFloatUnaligned(ptr + 12L, u1);
+            MemoryUtil.memPutFloatUnaligned(ptr + 16L, v1);
+            MemoryUtil.memPutLongUnaligned(ptr + 20L, colLight);
 
             // Vertex 1: (+1, +1) -> (u1, v0)
-            MemoryUtil.memPutFloat(ptr + 28L, d1x + px);
-            MemoryUtil.memPutFloat(ptr + 32L, d1y + py);
-            MemoryUtil.memPutFloat(ptr + 36L, d1z + pz);
-            MemoryUtil.memPutFloat(ptr + 40L, u1);
-            MemoryUtil.memPutFloat(ptr + 44L, v0);
-            MemoryUtil.memPutLong(ptr + 48L, colLight);
+            MemoryUtil.memPutFloatUnaligned(ptr + 28L, d1x + px);
+            MemoryUtil.memPutFloatUnaligned(ptr + 32L, d1y + py);
+            MemoryUtil.memPutFloatUnaligned(ptr + 36L, d1z + pz);
+            MemoryUtil.memPutFloatUnaligned(ptr + 40L, u1);
+            MemoryUtil.memPutFloatUnaligned(ptr + 44L, v0);
+            MemoryUtil.memPutLongUnaligned(ptr + 48L, colLight);
 
             // Vertex 2: (-1, +1) -> (u0, v0)
-            MemoryUtil.memPutFloat(ptr + 56L, (-d0x) + px);
-            MemoryUtil.memPutFloat(ptr + 60L, (-d0y) + py);
-            MemoryUtil.memPutFloat(ptr + 64L, (-d0z) + pz);
-            MemoryUtil.memPutFloat(ptr + 68L, u0);
-            MemoryUtil.memPutFloat(ptr + 72L, v0);
-            MemoryUtil.memPutLong(ptr + 76L, colLight);
+            MemoryUtil.memPutFloatUnaligned(ptr + 56L, (-d0x) + px);
+            MemoryUtil.memPutFloatUnaligned(ptr + 60L, (-d0y) + py);
+            MemoryUtil.memPutFloatUnaligned(ptr + 64L, (-d0z) + pz);
+            MemoryUtil.memPutFloatUnaligned(ptr + 68L, u0);
+            MemoryUtil.memPutFloatUnaligned(ptr + 72L, v0);
+            MemoryUtil.memPutLongUnaligned(ptr + 76L, colLight);
 
             // Vertex 3: (-1, -1) -> (u0, v1)
-            MemoryUtil.memPutFloat(ptr + 84L, (-d1x) + px);
-            MemoryUtil.memPutFloat(ptr + 88L, (-d1y) + py);
-            MemoryUtil.memPutFloat(ptr + 92L, (-d1z) + pz);
-            MemoryUtil.memPutFloat(ptr + 96L, u0);
-            MemoryUtil.memPutFloat(ptr + 100L, v1);
-            MemoryUtil.memPutLong(ptr + 104L, colLight);
+            MemoryUtil.memPutFloatUnaligned(ptr + 84L, (-d1x) + px);
+            MemoryUtil.memPutFloatUnaligned(ptr + 88L, (-d1y) + py);
+            MemoryUtil.memPutFloatUnaligned(ptr + 92L, (-d1z) + pz);
+            MemoryUtil.memPutFloatUnaligned(ptr + 96L, u0);
+            MemoryUtil.memPutFloatUnaligned(ptr + 100L, v1);
+            MemoryUtil.memPutLongUnaligned(ptr + 104L, colLight);
 
             ptr += PARTICLE_QUAD_BYTES;
         }
@@ -1659,33 +1659,33 @@ public final class RenderpearlFrameAccel {
                 int abgr = (color & 0xFF00FF00) | ((color & 0x00FF0000) >>> 16) | ((color & 0xFF) << 16);
                 long colLight = (abgr & 0xFFFFFFFFL) | ((long) light << 32);
 
-                MemoryUtil.memPutFloat(ptr, d0x + px);
-                MemoryUtil.memPutFloat(ptr + 4L, d0y + py);
-                MemoryUtil.memPutFloat(ptr + 8L, d0z + pz);
-                MemoryUtil.memPutFloat(ptr + 12L, u1);
-                MemoryUtil.memPutFloat(ptr + 16L, v1);
-                MemoryUtil.memPutLong(ptr + 20L, colLight);
+                MemoryUtil.memPutFloatUnaligned(ptr, d0x + px);
+                MemoryUtil.memPutFloatUnaligned(ptr + 4L, d0y + py);
+                MemoryUtil.memPutFloatUnaligned(ptr + 8L, d0z + pz);
+                MemoryUtil.memPutFloatUnaligned(ptr + 12L, u1);
+                MemoryUtil.memPutFloatUnaligned(ptr + 16L, v1);
+                MemoryUtil.memPutLongUnaligned(ptr + 20L, colLight);
 
-                MemoryUtil.memPutFloat(ptr + 28L, d1x + px);
-                MemoryUtil.memPutFloat(ptr + 32L, d1y + py);
-                MemoryUtil.memPutFloat(ptr + 36L, d1z + pz);
-                MemoryUtil.memPutFloat(ptr + 40L, u1);
-                MemoryUtil.memPutFloat(ptr + 44L, v0);
-                MemoryUtil.memPutLong(ptr + 48L, colLight);
+                MemoryUtil.memPutFloatUnaligned(ptr + 28L, d1x + px);
+                MemoryUtil.memPutFloatUnaligned(ptr + 32L, d1y + py);
+                MemoryUtil.memPutFloatUnaligned(ptr + 36L, d1z + pz);
+                MemoryUtil.memPutFloatUnaligned(ptr + 40L, u1);
+                MemoryUtil.memPutFloatUnaligned(ptr + 44L, v0);
+                MemoryUtil.memPutLongUnaligned(ptr + 48L, colLight);
 
-                MemoryUtil.memPutFloat(ptr + 56L, (-d0x) + px);
-                MemoryUtil.memPutFloat(ptr + 60L, (-d0y) + py);
-                MemoryUtil.memPutFloat(ptr + 64L, (-d0z) + pz);
-                MemoryUtil.memPutFloat(ptr + 68L, u0);
-                MemoryUtil.memPutFloat(ptr + 72L, v0);
-                MemoryUtil.memPutLong(ptr + 76L, colLight);
+                MemoryUtil.memPutFloatUnaligned(ptr + 56L, (-d0x) + px);
+                MemoryUtil.memPutFloatUnaligned(ptr + 60L, (-d0y) + py);
+                MemoryUtil.memPutFloatUnaligned(ptr + 64L, (-d0z) + pz);
+                MemoryUtil.memPutFloatUnaligned(ptr + 68L, u0);
+                MemoryUtil.memPutFloatUnaligned(ptr + 72L, v0);
+                MemoryUtil.memPutLongUnaligned(ptr + 76L, colLight);
 
-                MemoryUtil.memPutFloat(ptr + 84L, (-d1x) + px);
-                MemoryUtil.memPutFloat(ptr + 88L, (-d1y) + py);
-                MemoryUtil.memPutFloat(ptr + 92L, (-d1z) + pz);
-                MemoryUtil.memPutFloat(ptr + 96L, u0);
-                MemoryUtil.memPutFloat(ptr + 100L, v1);
-                MemoryUtil.memPutLong(ptr + 104L, colLight);
+                MemoryUtil.memPutFloatUnaligned(ptr + 84L, (-d1x) + px);
+                MemoryUtil.memPutFloatUnaligned(ptr + 88L, (-d1y) + py);
+                MemoryUtil.memPutFloatUnaligned(ptr + 92L, (-d1z) + pz);
+                MemoryUtil.memPutFloatUnaligned(ptr + 96L, u0);
+                MemoryUtil.memPutFloatUnaligned(ptr + 100L, v1);
+                MemoryUtil.memPutLongUnaligned(ptr + 104L, colLight);
 
                 RenderAccelState.particleQuadsFast++;
                 RenderAccelState.particleQuadsBulk++;
@@ -1797,8 +1797,9 @@ public final class RenderpearlFrameAccel {
     private static volatile CompactCloudCells cachedCloudCells;
     private static final ThreadLocal<CloudScratch> CLOUD_SCRATCH = ThreadLocal.withInitial(CloudScratch::new);
 
-    /** {@code HEAD} on {@code CloudRenderer.close()}. Releases cached texture mirrors and thread scratch. */
+    /** {@code HEAD} on {@code CloudRenderer.close()}. Releases cached ring table, texture mirrors, and thread scratch. */
     public static void onCloudRendererClose() {
+        cachedCloudRingTable = null;
         cachedCloudCells = null;
         CLOUD_SCRATCH.remove();
     }
@@ -1933,11 +1934,7 @@ public final class RenderpearlFrameAccel {
         if (relPos == null || buf == null || buf.isReadOnly()) {
             return false;
         }
-        if (radius < 0) {
-            RenderAccelState.cloudMeshesFast++;
-            return true;
-        }
-        if (radius > CLOUD_MAX_CACHED_RADIUS) {
+        if (radius < 0 || radius > CLOUD_MAX_CACHED_RADIUS) {
             return false;
         }
         if ((long) originX - radius < Integer.MIN_VALUE
@@ -2097,12 +2094,12 @@ public final class RenderpearlFrameAccel {
     // ---- Direct MemoryUtil cloud emitters (zero bounds checks; live Minecraft path) ----
 
     private static long emitCloudNearInsideDirect(int base, long out) {
-        MemoryUtil.memPutInt(out, base | CLOUD_INSIDE_0);
-        MemoryUtil.memPutInt(out + 3L, base | CLOUD_INSIDE_1);
-        MemoryUtil.memPutInt(out + 6L, base | CLOUD_INSIDE_2);
-        MemoryUtil.memPutInt(out + 9L, base | CLOUD_INSIDE_3);
-        MemoryUtil.memPutInt(out + 12L, base | CLOUD_INSIDE_4);
-        MemoryUtil.memPutInt(out + 15L, base | CLOUD_INSIDE_5);
+        MemoryUtil.memPutIntUnaligned(out, base | CLOUD_INSIDE_0);
+        MemoryUtil.memPutIntUnaligned(out + 3L, base | CLOUD_INSIDE_1);
+        MemoryUtil.memPutIntUnaligned(out + 6L, base | CLOUD_INSIDE_2);
+        MemoryUtil.memPutIntUnaligned(out + 9L, base | CLOUD_INSIDE_3);
+        MemoryUtil.memPutIntUnaligned(out + 12L, base | CLOUD_INSIDE_4);
+        MemoryUtil.memPutIntUnaligned(out + 15L, base | CLOUD_INSIDE_5);
         return out + 18L;
     }
 
@@ -2112,7 +2109,7 @@ public final class RenderpearlFrameAccel {
         for (int i = 0; i < n; i++) {
             long e = entries[i];
             int c = compact[((ox + (short) (e >>> 32)) & wMask) | (((oz + (int) (e >> 48)) & hMask) << wShift)];
-            MemoryUtil.memPutInt(out, ((int) e) | CLOUD_FACE_FLAT);
+            MemoryUtil.memPutIntUnaligned(out, ((int) e) | CLOUD_FACE_FLAT);
             out += (c != 0) ? 3L : 0L;
         }
         return out;
@@ -2130,9 +2127,9 @@ public final class RenderpearlFrameAccel {
                 continue;
             }
             int base = (int) e;
-            MemoryUtil.memPutInt(out, base | mainFace);
+            MemoryUtil.memPutIntUnaligned(out, base | mainFace);
             if (bothCaps) {
-                MemoryUtil.memPutInt(out + 3L, base | CLOUD_FACE_DOWN);
+                MemoryUtil.memPutIntUnaligned(out + 3L, base | CLOUD_FACE_DOWN);
                 out += 6L;
             } else {
                 out += 3L;
@@ -2140,10 +2137,10 @@ public final class RenderpearlFrameAccel {
             int sm = c & (base >>> 24);
             if (sm != 0) {
                 int ns = sm & 3;
-                MemoryUtil.memPutInt(out, base | ((ns + 1) << 16));
+                MemoryUtil.memPutIntUnaligned(out, base | ((ns + 1) << 16));
                 out += (ns != 0) ? 3L : 0L;
                 int we = sm >>> 2;
-                MemoryUtil.memPutInt(out, base | ((we + 3) << 16));
+                MemoryUtil.memPutIntUnaligned(out, base | ((we + 3) << 16));
                 out += (we != 0) ? 3L : 0L;
             }
             if ((nearMask & (1 << i)) != 0) {
@@ -2158,16 +2155,16 @@ public final class RenderpearlFrameAccel {
                     continue;
                 }
                 int base = (int) e;
-                MemoryUtil.memPutInt(out, base | CLOUD_FACE_UP);
-                MemoryUtil.memPutInt(out + 3L, base | CLOUD_FACE_DOWN);
+                MemoryUtil.memPutIntUnaligned(out, base | CLOUD_FACE_UP);
+                MemoryUtil.memPutIntUnaligned(out + 3L, base | CLOUD_FACE_DOWN);
                 out += 6L;
                 int sm = c & (base >>> 24);
                 if (sm != 0) {
                     int ns = sm & 3;
-                    MemoryUtil.memPutInt(out, base | ((ns + 1) << 16));
+                    MemoryUtil.memPutIntUnaligned(out, base | ((ns + 1) << 16));
                     out += (ns != 0) ? 3L : 0L;
                     int we = sm >>> 2;
-                    MemoryUtil.memPutInt(out, base | ((we + 3) << 16));
+                    MemoryUtil.memPutIntUnaligned(out, base | ((we + 3) << 16));
                     out += (we != 0) ? 3L : 0L;
                 }
             }
@@ -2179,15 +2176,15 @@ public final class RenderpearlFrameAccel {
                     continue;
                 }
                 int base = (int) e;
-                MemoryUtil.memPutInt(out, base | mainFace);
+                MemoryUtil.memPutIntUnaligned(out, base | mainFace);
                 out += 3L;
                 int sm = c & (base >>> 24);
                 if (sm != 0) {
                     int ns = sm & 3;
-                    MemoryUtil.memPutInt(out, base | ((ns + 1) << 16));
+                    MemoryUtil.memPutIntUnaligned(out, base | ((ns + 1) << 16));
                     out += (ns != 0) ? 3L : 0L;
                     int we = sm >>> 2;
-                    MemoryUtil.memPutInt(out, base | ((we + 3) << 16));
+                    MemoryUtil.memPutIntUnaligned(out, base | ((we + 3) << 16));
                     out += (we != 0) ? 3L : 0L;
                 }
             }
@@ -2201,7 +2198,7 @@ public final class RenderpearlFrameAccel {
         for (int i = 0; i < n; i++) {
             long e = entries[i];
             int c = compact[uLut[(short) (e >>> 32) + radius] + vRowLut[(int) (e >> 48) + radius]];
-            MemoryUtil.memPutInt(out, ((int) e) | CLOUD_FACE_FLAT);
+            MemoryUtil.memPutIntUnaligned(out, ((int) e) | CLOUD_FACE_FLAT);
             out += (c != 0) ? 3L : 0L;
         }
         return out;
@@ -2218,9 +2215,9 @@ public final class RenderpearlFrameAccel {
                 continue;
             }
             int base = (int) e;
-            MemoryUtil.memPutInt(out, base | mainFace);
+            MemoryUtil.memPutIntUnaligned(out, base | mainFace);
             if (bothCaps) {
-                MemoryUtil.memPutInt(out + 3L, base | CLOUD_FACE_DOWN);
+                MemoryUtil.memPutIntUnaligned(out + 3L, base | CLOUD_FACE_DOWN);
                 out += 6L;
             } else {
                 out += 3L;
@@ -2228,10 +2225,10 @@ public final class RenderpearlFrameAccel {
             int sm = c & (base >>> 24);
             if (sm != 0) {
                 int ns = sm & 3;
-                MemoryUtil.memPutInt(out, base | ((ns + 1) << 16));
+                MemoryUtil.memPutIntUnaligned(out, base | ((ns + 1) << 16));
                 out += (ns != 0) ? 3L : 0L;
                 int we = sm >>> 2;
-                MemoryUtil.memPutInt(out, base | ((we + 3) << 16));
+                MemoryUtil.memPutIntUnaligned(out, base | ((we + 3) << 16));
                 out += (we != 0) ? 3L : 0L;
             }
             if ((nearMask & (1 << i)) != 0) {
@@ -2245,9 +2242,9 @@ public final class RenderpearlFrameAccel {
                 continue;
             }
             int base = (int) e;
-            MemoryUtil.memPutInt(out, base | mainFace);
+            MemoryUtil.memPutIntUnaligned(out, base | mainFace);
             if (bothCaps) {
-                MemoryUtil.memPutInt(out + 3L, base | CLOUD_FACE_DOWN);
+                MemoryUtil.memPutIntUnaligned(out + 3L, base | CLOUD_FACE_DOWN);
                 out += 6L;
             } else {
                 out += 3L;
@@ -2255,10 +2252,10 @@ public final class RenderpearlFrameAccel {
             int sm = c & (base >>> 24);
             if (sm != 0) {
                 int ns = sm & 3;
-                MemoryUtil.memPutInt(out, base | ((ns + 1) << 16));
+                MemoryUtil.memPutIntUnaligned(out, base | ((ns + 1) << 16));
                 out += (ns != 0) ? 3L : 0L;
                 int we = sm >>> 2;
-                MemoryUtil.memPutInt(out, base | ((we + 3) << 16));
+                MemoryUtil.memPutIntUnaligned(out, base | ((we + 3) << 16));
                 out += (we != 0) ? 3L : 0L;
             }
         }

@@ -228,8 +228,11 @@ public final class ParticleCloudAccelTest {
         try {
             Class.forName("com.mojang.logging.LogUtils", false, ParticleCloudAccelTest.class.getClassLoader());
             Class.forName("org.apache.commons.lang3.StringUtils", false, ParticleCloudAccelTest.class.getClassLoader());
+            if (MemoryUtil.memAddress(ByteBuffer.allocateDirect(8)) == 0L) {
+                return false;
+            }
             return true;
-        } catch (ClassNotFoundException e) {
+        } catch (Throwable t) {
             return false;
         }
     }
@@ -621,8 +624,13 @@ public final class ParticleCloudAccelTest {
                 texFull, FakeRelativeCameraPos.INSIDE_CLOUDS, tiny, 0, 0, true, 4),
                 "undersized buffer returns false");
 
-            // Negative radius writes 0 bytes; integer coordinate boundary overflow falls back cleanly.
-            verifyCloudCase(tex256, FakeRelativeCameraPos.BELOW_CLOUDS, 0, 0, true, -1, true, 0);
+            // Negative radius and integer coordinate boundary overflow fall back cleanly to vanilla.
+            check(!RenderpearlFrameAccel.tryBuildCloudMesh(
+                tex256, FakeRelativeCameraPos.BELOW_CLOUDS, probe, 0, 0, true, -1),
+                "negative radius returns false");
+            check(!RenderpearlFrameAccel.tryBuildCloudMesh(
+                tex256, FakeRelativeCameraPos.BELOW_CLOUDS, probe, 0, 0, true, Integer.MIN_VALUE),
+                "Integer.MIN_VALUE radius returns false");
             check(!RenderpearlFrameAccel.tryBuildCloudMesh(
                 texOdd, FakeRelativeCameraPos.BELOW_CLOUDS, probe, Integer.MAX_VALUE - 2, 0, true, 16),
                 "originX + radius overflow returns false");
