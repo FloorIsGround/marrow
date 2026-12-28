@@ -5,9 +5,11 @@ import com.marrow.hostcore.HostCallCodec;
 import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.Mc264LightAccelHooks.CowStateHolder;
 import com.marrow.hostcore.Mc264LightAccelHooks.LightEngineBridge;
+import com.marrow.hostcore.Mc264LightAccelHooks.LightStorageBridge;
 import com.marrow.hostcore.Mc264LightAccelHooks.LightStateHolder;
 import com.marrow.hostcore.NativeBackend;
 import com.marrow.hostcore.PerfAccelConfig;
+import it.unimi.dsi.fastutil.longs.LongArrayFIFOQueue;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -51,6 +53,7 @@ import net.minecraft.world.level.lighting.BlockLightEngine;
 import net.minecraft.world.level.lighting.DataLayerStorageMap;
 import net.minecraft.world.level.lighting.LayerLightSectionStorage;
 import net.minecraft.world.level.lighting.LightEngine;
+import net.minecraft.world.level.lighting.SkyLightEngine;
 import net.minecraft.world.phys.shapes.Shapes;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.level.ChunkMap;
@@ -410,6 +413,7 @@ public final class LightAccelParityTest {
                 if (CowStateHolder.class.isAssignableFrom(DataLayerStorageMap.class)
                     && LightEngineBridge.class.isAssignableFrom(LightEngine.class)) {
                     agentAttached = true;
+                    testSkySourceParity(factory);
                     testFullEngineSuiteParity(factory);
                     testImitateLightParity();
                 }
@@ -573,6 +577,70 @@ public final class LightAccelParityTest {
             } finally {
                 pool.shutdownNow();
                 pool.awaitTermination(5, TimeUnit.SECONDS);
+            }
+        }
+
+        private static void testSkySourceParity(PalettedContainerFactory factory) {
+            ProtoChunk[] chunks = new ProtoChunk[9];
+            for (int i = 0; i < chunks.length; i++) {
+                ProtoChunk chunk = new ProtoChunk(new ChunkPos(i % 3 - 1, i / 3 - 1),
+                    UpgradeData.EMPTY, OVERWORLD_HEIGHT, factory, null);
+                chunks[i] = chunk;
+                for (int z = 0; z < 16; z++) {
+                    for (int x = 0; x < 16; x++) {
+                        // The center reaches the section boundary. Higher neighbors seed side entries.
+                        int y = i == 4 ? 64 + ((x + 3 * z) & 15) : 81 + i;
+                        setBlock(chunk, chunk.getSections(), x, y, z, Blocks.STONE.defaultBlockState());
+                    }
+                }
+                chunk.initializeLightSources();
+            }
+            ChunkPos cp = chunks[4].getPos();
+            SkyLightEngine[] engines = new SkyLightEngine[2];
+            LongArrayFIFOQueue[] queues = new LongArrayFIFOQueue[2];
+            for (int i = 0; i < 2; i++) {
+                LightAccelState.lightAccel = i == 1;
+                SkyLightEngine engine = new SkyLightEngine(makeChunkGetter(chunks, null));
+                engines[i] = engine;
+                engine.updateSectionStatus(SectionPos.of(cp, 4), false);
+                engine.propagateLightSources(cp);
+                LightEngineBridge bridge = (LightEngineBridge) (Object) engine;
+                queues[i] = (LongArrayFIFOQueue) bridge.marrow$increaseQueue();
+                if (i == 1) {
+                    LightStorageBridge storage = (LightStorageBridge) bridge.marrow$storage();
+                    DataLayerStorageMap<?> map = (DataLayerStorageMap<?>) storage.marrow$updatingSectionData();
+                    check(map.getLayer(SectionPos.asLong(0, 5, 0)).isDefinitelyFilledWith(15),
+                        "full sky section stays compact");
+                    DataLayer surface = map.getLayer(SectionPos.asLong(0, 4, 0));
+                    check(surface.get(0, 0, 0) == 0 && surface.get(0, 15, 0) == 15,
+                        "partial sky section spans the surface");
+                    LightAccelRuntime.EngineScratch sc = (LightAccelRuntime.EngineScratch) bridge.marrow$getEngineScratch();
+                    check(sc.skyPropHeights != null && sc.incQ.length == 0 && sc.decQ.length == 0 && sc.updatedSkyCols == null,
+                        "source propagation leaves BFS buffers unallocated");
+                }
+            }
+            int size = queues[0].size();
+            check(size > 0 && queues[1].size() == size, "sky increase queue size");
+            for (int i = 0; i < size; i++) {
+                long expected = queues[0].dequeueLong();
+                long actual = queues[1].dequeueLong();
+                check(expected == actual, "sky increase queue word " + i);
+                queues[0].enqueue(expected);
+                queues[1].enqueue(actual);
+            }
+            LightAccelState.lightAccel = false;
+            engines[0].runLightUpdates();
+            LightAccelState.lightAccel = true;
+            engines[1].runLightUpdates();
+            BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+            for (int y = MIN_Y; y < MIN_Y + HEIGHT; y++) {
+                for (int z = 0; z < 16; z++) {
+                    for (int x = 0; x < 16; x++) {
+                        pos.set(x, y, z);
+                        check(engines[0].getLightValue(pos) == engines[1].getLightValue(pos),
+                            "sky source parity at " + pos);
+                    }
+                }
             }
         }
 

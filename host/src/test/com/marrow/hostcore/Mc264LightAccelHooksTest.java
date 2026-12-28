@@ -126,9 +126,10 @@ public final class Mc264LightAccelHooksTest {
         Set<String> clientTargets = Mc264LightAccelHooks.targetClasses(false);
         Set<String> serverTargets = Mc264LightAccelHooks.targetClasses(true);
         check(clientTargets.equals(serverTargets), "client and dedicated server share the same light targets");
-        check(clientTargets.size() == 8, "exactly 8 light accel targets");
+        check(clientTargets.size() == 9, "exactly 9 light accel targets");
         check(clientTargets.contains(Mc264LightAccelHooks.CLS_DATA_LAYER_STORAGE_MAP), "targets DataLayerStorageMap");
         check(clientTargets.contains(Mc264LightAccelHooks.CLS_BLOCK_STORAGE_MAP), "targets BlockDataLayerStorageMap");
+        check(clientTargets.contains(Mc264LightAccelHooks.CLS_SKY_LIGHT_ENGINE), "targets SkyLightEngine");
         check(clientTargets.contains(Mc264LightAccelHooks.CLS_SKY_STORAGE_MAP), "targets SkyDataLayerStorageMap");
         check(clientTargets.contains(Mc264LightAccelHooks.CLS_SKY_SECTION_STORAGE), "targets SkyLightSectionStorage");
         check(clientTargets.contains(Mc264LightAccelHooks.CLS_LAYER_SECTION_STORAGE), "targets LayerLightSectionStorage");
@@ -172,6 +173,7 @@ public final class Mc264LightAccelHooksTest {
             }
         }
         for (String sig : List.of(
+            "propagateSkyLightSources(Lnet/minecraft/world/level/lighting/SkyLightEngine;Lnet/minecraft/world/level/ChunkPos;Lnet/minecraft/world/level/lighting/ChunkSkyLightSources;)Z",
             "findLowestSourceBelow(ILnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)I",
             "onDataLayerMapInit(Lnet/minecraft/world/level/lighting/DataLayerStorageMap;Lit/unimi/dsi/fastutil/longs/Long2ObjectOpenHashMap;)V",
             "markSkyTopSectionsDirty(Lnet/minecraft/world/level/lighting/SkyLightSectionStorage;)V",

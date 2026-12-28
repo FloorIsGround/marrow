@@ -49,6 +49,8 @@ public final class Mc264LightAccelHooks {
         "net/minecraft/world/level/lighting/DataLayerStorageMap";
     public static final String CLS_BLOCK_STORAGE_MAP =
         "net/minecraft/world/level/lighting/BlockLightSectionStorage$BlockDataLayerStorageMap";
+    public static final String CLS_SKY_LIGHT_ENGINE =
+        "net/minecraft/world/level/lighting/SkyLightEngine";
     public static final String CLS_SKY_STORAGE_MAP =
         "net/minecraft/world/level/lighting/SkyLightSectionStorage$SkyDataLayerStorageMap";
     public static final String CLS_SKY_SECTION_STORAGE =
@@ -247,6 +249,7 @@ public final class Mc264LightAccelHooks {
         CLS_THREADED_LIGHT_ENGINE,
         CLS_DATA_LAYER_STORAGE_MAP,
         CLS_BLOCK_STORAGE_MAP,
+        CLS_SKY_LIGHT_ENGINE,
         CLS_SKY_STORAGE_MAP,
         CLS_SKY_SECTION_STORAGE,
         CLS_LAYER_SECTION_STORAGE,
@@ -295,6 +298,7 @@ public final class Mc264LightAccelHooks {
             case CLS_THREADED_LIGHT_ENGINE -> patchThreadedLightEngine(classBytes, eff);
             case CLS_DATA_LAYER_STORAGE_MAP -> patchDataLayerStorageMap(classBytes, eff);
             case CLS_BLOCK_STORAGE_MAP -> patchBlockStorageMap(classBytes, eff);
+            case CLS_SKY_LIGHT_ENGINE -> patchSkyLightEngine(classBytes, eff);
             case CLS_SKY_STORAGE_MAP -> patchSkyStorageMap(classBytes, eff);
             case CLS_SKY_SECTION_STORAGE -> patchSkySectionStorage(classBytes, eff);
             case CLS_LAYER_SECTION_STORAGE -> patchLayerSectionStorage(classBytes, eff);
@@ -425,6 +429,45 @@ public final class Mc264LightAccelHooks {
                 code.return_();
             }
         );
+    }
+
+    private static byte[] patchSkyLightEngine(byte[] classBytes, ClassHierarchyResolver resolver) {
+        ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolver));
+        ClassModel model = cf.parse(classBytes);
+        String name = "propagateLightSources";
+        String desc = "(" + D_CHUNK_POS + ")V";
+        String hook = "propagateSkyLightSources";
+        if (methodInvokes(model, name, desc, RUNTIME, hook)) {
+            return null;
+        }
+        ClassDesc self = ClassDesc.ofInternalName(CLS_SKY_LIGHT_ENGINE);
+        ClassDesc sources = ClassDesc.ofInternalName(CLS_CHUNK_SKY_LIGHT_SOURCES);
+        require(model.fields().stream().anyMatch(f -> f.fieldName().equalsString("emptyChunkSources")
+            && f.fieldTypeSymbol().equals(sources) && (f.flags().flagsMask() & ClassFile.ACC_STATIC) == 0),
+            CLS_SKY_LIGHT_ENGINE, "emptyChunkSources");
+        MethodTypeDesc hookDesc = MethodTypeDesc.of(ConstantDescs.CD_boolean, self,
+            ClassDesc.ofDescriptor(D_CHUNK_POS), sources);
+        boolean[] matched = { false };
+        byte[] out = cf.transformClass(model, ClassTransform.transformingMethods(
+            mm -> mm.methodName().equalsString(name) && mm.methodType().equalsString(desc),
+            MethodTransform.transformingCode(new CodeTransform() {
+                @Override
+                public void atStart(CodeBuilder code) {
+                    matched[0] = true;
+                    Label vanilla = code.newLabel();
+                    code.aload(0).aload(1).aload(0).getfield(self, "emptyChunkSources", sources);
+                    code.invokestatic(CD_RUNTIME, hook, hookDesc);
+                    code.ifeq(vanilla).return_().labelBinding(vanilla);
+                }
+
+                @Override
+                public void accept(CodeBuilder code, CodeElement el) {
+                    code.with(el);
+                }
+            })
+        ));
+        require(matched[0], CLS_SKY_LIGHT_ENGINE, name + desc);
+        return out;
     }
 
     private static byte[] patchChunkSkyLightSources(byte[] classBytes, ClassHierarchyResolver resolver) {
