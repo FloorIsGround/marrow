@@ -1115,6 +1115,7 @@ priv fn assert_ports_match(arena: PortMirrorArena, tags: [u32], counts: [u64]) {
 test "port arena keeps every slot of every port through span reuse, growth, compaction, and clears" {
     let seed: u64 = 0x706F_7274_7321u64
     let arena: PortMirrorArena = PortMirrorArena.with_capacity(4u64, 32u64)
+    assert port_count(arena) == 0u64
     let tags: [u32; 48] = [0u32; 48]
     let counts: [u64; 48] = [0u64; 48]
     for step in 0..1024u64 {
@@ -7126,4 +7127,351 @@ test "issue_2165_reflected_rays_do_not_self_hit_on_exit_faces" {
     // i32::MIN guard on ray_start_voxel and out-of-range origin rejection.
     assert ray_start_voxel(std.i32.MIN.to_f64(), -1.0f64) == std.i32.MIN
     assert raycast(wm, DIM_OVERWORLD, std.i32.MIN.to_f64(), 4.5f64, 4.5f64, -1.0f64, 0.0f64, 0.0f64, 4.0f64, false) is .None
+}
+
+priv fn colliding_entity_ids(mut ids: [u64], mask: u64) {
+    let candidate: u64 = 1u64
+    for i in 0..ids.len() {
+        while (wm_hash_u64(candidate) & mask) != mask {
+            candidate += 1u64
+        }
+        ids[i] = candidate
+        candidate += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_entity_id_probe(em: EntityMirror, entity_id: u64) -> EntityIdProbe {
+    entity_id_probe(em, entity_id)
+}
+
+// Blood 0.0.25 counts the entire upsert. For 127 collisions plus the empty
+// slot, this allows one walk and traps on the old second walk.
+@budget(max_steps: 7200, max_heap_allocs: 0)
+priv fn warm_cluster_insert(mut em: EntityMirror, row: MirroredEntity) -> bool {
+    upsert_entity(mut em, row)
+}
+
+test "warm entity insertion probes one wrapping collision cluster once" {
+    let em: EntityMirror = EntityMirror.with_capacity(128u64)
+    let ids: [u64; 128] = [0u64; 128]
+    colliding_entity_ids(mut ids, em.id_mask)
+    let row: MirroredEntity = mirrored_entity_box(1u64, 1u64, 0i32, 8.0f64, 8.0f64, 8.0f64, 0.5f64, 1.0f64, 5.0f32)
+    for i in 0..ids.len() {
+        row.entity_id = ids[i]
+        assert upsert_entity(mut em, row)
+    }
+    clear_entities_snapshot(mut em)
+    for i in 0..ids.len() {
+        row.entity_id = ids[i]
+        let slot: u64 = (em.id_mask + i) & em.id_mask
+        assert warm_entity_id_probe(em, ids[i]) == .Vacant(slot)
+        assert warm_cluster_insert(mut em, row)
+        assert warm_entity_id_probe(em, ids[i]) == .Found(slot)
+        assert em.id_table[slot].entity_id == ids[i]
+        assert em.id_table[slot].dense_idx == i.to_u32()
+    }
+    assert em.nodes.len() == ids.len() && em.free_node_len == 0u64
+}
+
+// A dense list of accepted, normalized rows. Callers supply the expected row
+// separately when sending inverted bounds or invalid records to the mirror.
+priv struct EntityListModel {
+    priv rows: Vec<MirroredEntity>
+    priv generation: u32
+}
+
+priv fn model_entity_index(model: EntityListModel, id: u64) -> u64 {
+    for i in 0..model.rows.len() {
+        if model.rows[i].entity_id == id {
+            return i
+        }
+    }
+    model.rows.len()
+}
+
+priv fn model_entity_put(mut model: EntityListModel, row: MirroredEntity) {
+    let i: u64 = model_entity_index(model, row.entity_id)
+    model.generation = if model.generation == 0xFFFF_FFFFu32 { 1u32 } else { model.generation + 1u32 }
+    let accepted: MirroredEntity = MirroredEntity { generation: model.generation, ..row }
+    if i == model.rows.len() {
+        model.rows.push(accepted)
+    } else {
+        model.rows[i] = accepted
+    }
+}
+
+priv fn assert_entity_row(got: MirroredEntity, want: MirroredEntity) {
+    assert got.entity_id == want.entity_id && got.generation == want.generation
+    assert got.type_hash == want.type_hash && got.dim == want.dim && got.flags == want.flags
+    assert got.x == want.x && got.y == want.y && got.z == want.z
+    assert got.vx == want.vx && got.vy == want.vy && got.vz == want.vz
+    assert got.yaw == want.yaw && got.pitch == want.pitch && got.health == want.health
+    assert got.bb_min_x == want.bb_min_x && got.bb_max_x == want.bb_max_x
+    assert got.bb_min_y == want.bb_min_y && got.bb_max_y == want.bb_max_y
+    assert got.bb_min_z == want.bb_min_z && got.bb_max_z == want.bb_max_z
+}
+
+priv fn assert_entity_list(em: EntityMirror, model: EntityListModel) {
+    assert em.count == model.rows.len() && em.next_gen == model.generation
+    for i in 0..em.count {
+        let row: MirroredEntity = model.rows[i]
+        assert_entity_row(em.entities[i], row)
+        let .Some(found) = get_entity(em, row.entity_id) else { assert false; return }
+        assert_entity_row(found, row)
+    }
+    i2108_assert_spatial_invariants(em)
+}
+
+priv fn assert_entity_list_query(em: EntityMirror, model: EntityListModel, dim: i32, x: f64, radius: f64) {
+    let got: [u64; 64] = [0u64; 64]
+    let want: [u64; 64] = [0u64; 64]
+    let n: u64 = entity_query_box(em, dim, x - radius, 1.0f64, 1.0f64, x + radius, 15.0f64, 15.0f64, mut got).to_u64()
+    let hits: u64 = 0u64
+    for i in 0..model.rows.len() {
+        let e: MirroredEntity = model.rows[i]
+        if e.dim == dim && e.bb_min_x <= x + radius && e.bb_max_x >= x - radius
+            && e.bb_min_y <= 15.0f64 && e.bb_max_y >= 1.0f64
+            && e.bb_min_z <= 15.0f64 && e.bb_max_z >= 1.0f64
+        {
+            want[hits] = e.entity_id
+            hits += 1u64
+        }
+    }
+    assert n == hits
+    sort_u64_asc(mut got, n)
+    sort_u64_asc(mut want, n)
+    for i in 0..n {
+        assert got[i] == want[i]
+    }
+}
+
+test "entity ID probe matches a dense list across rehash, wrapping shifts and randomized churn" {
+    let em: EntityMirror = EntityMirror.with_capacity(4u64)
+    let model: EntityListModel = EntityListModel { rows: Vec.new<MirroredEntity>(), generation: 0xFFFF_FFFEu32 }
+    em.next_gen = model.generation
+    let ids: [u64; 48] = [0u64; 48]
+    colliding_entity_ids(mut ids, 127u64)
+    let seed: u64 = 0x51A6_1E42u64
+    for step in 0..1024u64 {
+        let r: u64 = rng_next(mut seed)
+        // Fill through every growth threshold, then delete the head and middle.
+        let id: u64 = if step < ids.len() {
+            ids[step]
+        } else if step == 48u64 {
+            em.id_table[em.id_mask].entity_id
+        } else if step == 49u64 {
+            em.id_table[22u64].entity_id
+        } else {
+            ids[r % ids.len()]
+        }
+        let i: u64 = model_entity_index(model, id)
+        let present: bool = i < model.rows.len()
+        let op: u64 = if step < 48u64 { 0u64 } else if step < 50u64 { 1u64 } else { (r >> 8u64) % 16u64 }
+        let x: f64 = ((r >> 16u64) % 128u64).to_f64() - 64.0f64
+        let dim: i32 = ((r >> 24u64) & 1u64).to_i32()
+        let half: f64 = if op == 5u64 { 100.0f64 } else { 1.5f64 }
+        let row: MirroredEntity = mirrored_entity_box(id, step, dim, x, 8.0f64, 8.0f64, half, 2.0f64, 4.0f32)
+        if op >= 1u64 && op <= 3u64 {
+            assert remove_entity(mut em, id) == present
+            if present {
+                let _removed: MirroredEntity = model.rows.swap_remove(i)?
+            }
+            assert get_entity(em, id).is_none()
+        } else if op == 6u64 {
+            assert !upsert_entity(mut em, MirroredEntity { entity_id: 0u64, ..row })
+            assert !upsert_entity(mut em, MirroredEntity { bb_max_y: 0.0f64 / 0.0f64, ..row })
+            assert !upsert_entity(mut em, MirroredEntity { health: 1.0f32 / 0.0f32, ..row })
+            assert !upsert_entity(mut em, MirroredEntity { vx: -1.0f64 / 0.0f64, ..row })
+            assert get_entity(em, 0u64).is_none() && !remove_entity(mut em, 0u64)
+            assert get_entity(em, id).is_some() == present
+        } else {
+            if op == 4u64 && present {
+                row = MirroredEntity { flags: step.to_u32(), ..model.rows[i] }
+            }
+            let raw: MirroredEntity = if op == 7u64 {
+                MirroredEntity {
+                    bb_min_x: row.bb_max_x, bb_min_y: row.bb_max_y, bb_min_z: row.bb_max_z,
+                    bb_max_x: row.bb_min_x, bb_max_y: row.bb_min_y, bb_max_z: row.bb_min_z, ..row
+                }
+            } else { row }
+            assert upsert_entity(mut em, raw)
+            model_entity_put(mut model, row)
+        }
+        if step == 4u64 {
+            assert em.id_table.len() == 16u64 && em.buckets.len() == 16u64
+        }
+        if step == 8u64 {
+            assert em.id_table.len() == 32u64 && em.buckets.len() == 32u64
+        }
+        assert_entity_list(em, model)
+        assert_entity_list_query(em, model, dim, x, 4.0f64)
+        if step % 16u64 == 0u64 {
+            assert_entity_list_query(em, model, dim, x, 4096.0f64)
+        }
+    }
+}
+
+test "entity ID probe keeps its vacancy across spatial-only growth and recovers from a full table" {
+    let ids: [u64; 9] = [0u64; 9]
+    colliding_entity_ids(mut ids, 63u64)
+    let em: EntityMirror = EntityMirror.with_capacity(8u64)
+    let model: EntityListModel = EntityListModel { rows: Vec.new<MirroredEntity>(), generation: 0u32 }
+    for i in 0..8u64 {
+        let row: MirroredEntity = mirrored_entity_box(ids[i], i, 0i32, 8.0f64, 8.0f64, 8.0f64, 0.5f64, 1.0f64, 5.0f32)
+        assert upsert_entity(mut em, row)
+        model_entity_put(mut model, row)
+    }
+
+    // Updating the tail in place must leave its bucket links untouched.
+    let tail: u64 = em.ent_heads[0u64].to_u64()
+    let before: SpatialNode = em.nodes[tail]
+    let changed: MirroredEntity = MirroredEntity { flags: ENTITY_FLAG_SPRINTING, ..model.rows[0u64] }
+    assert upsert_entity(mut em, changed)
+    model_entity_put(mut model, changed)
+    assert em.nodes[tail] == before
+
+    // Reserve ID slots only. The ninth row grows dense storage and buckets.
+    entity_id_rehash(mut em, 64u64)
+    let ninth: MirroredEntity = MirroredEntity { entity_id: ids[8u64], ..model.rows[0u64] }
+    let .Vacant(slot) = entity_id_probe(em, ninth.entity_id) else { assert false; return }
+    assert em.buckets.len() == 16u64 && slot == 7u64
+    assert upsert_entity(mut em, ninth)
+    model_entity_put(mut model, ninth)
+    assert em.buckets.len() == 32u64 && em.id_table.len() == 64u64
+    assert em.id_table[slot].entity_id == ninth.entity_id && em.id_table[slot].dense_idx == 8u32
+    assert_entity_list(em, model)
+    assert_entity_list_query(em, model, 0i32, 8.0f64, 1.0f64)
+
+    // A deliberately tight table exercises exhaustion, unreachable at normal load.
+    assert remove_entity(mut em, ninth.entity_id)
+    let _removed: MirroredEntity = model.rows.pop()?
+    entity_id_rehash(mut em, 8u64)
+    assert entity_id_probe(em, ninth.entity_id) == .Full
+    assert get_entity(em, ninth.entity_id).is_none()
+    assert upsert_entity(mut em, ninth)
+    model_entity_put(mut model, ninth)
+    assert em.id_table.len() == 16u64 && em.buckets.len() == 32u64
+    assert_entity_list(em, model)
+
+    // An ID-only rehash must discard the old vacancy when the home slot moves.
+    let id: u64 = 1u64
+    while (wm_hash_u64(id) & 31u64) != 25u64 {
+        id += 1u64
+    }
+    assert entity_id_probe(em, id) == .Vacant(9u64)
+    let tenth: MirroredEntity = MirroredEntity { entity_id: id, ..ninth }
+    assert upsert_entity(mut em, tenth)
+    model_entity_put(mut model, tenth)
+    assert em.id_table.len() == 32u64 && em.buckets.len() == 32u64
+    assert entity_id_probe(em, id) == .Found(25u64)
+    assert_entity_list(em, model)
+}
+
+test "entity ID probe still updates at capacity and rejected inserts consume a generation" {
+    let em: EntityMirror = EntityMirror.with_capacity(MAX_ENTITIES)
+    let row: MirroredEntity = mirrored_entity_box(1u64, 1u64, 0i32, 8.0f64, 8.0f64, 8.0f64, 0.5f64, 1.0f64, 5.0f32)
+    for i in 0..MAX_ENTITIES {
+        row.entity_id = i + 1u64
+        assert upsert_entity(mut em, row)
+    }
+    assert em.next_gen == MAX_ENTITIES.to_u32()
+    let rejected: u64 = MAX_ENTITIES + 1u64
+    assert !upsert_entity(mut em, MirroredEntity { entity_id: rejected, ..row })
+    assert em.next_gen == rejected.to_u32() && get_entity(em, rejected).is_none()
+    let moved: MirroredEntity = mirrored_entity_box(1u64, 2u64, 0i32, 24.0f64, 8.0f64, 8.0f64, 0.5f64, 1.0f64, 7.0f32)
+    assert upsert_entity(mut em, moved)
+    assert em.count == MAX_ENTITIES && em.next_gen == rejected.to_u32() + 1u32
+    assert_entity_row(get_entity(em, 1u64).get()?, MirroredEntity { generation: em.next_gen, ..moved })
+    for i in 0..MAX_ENTITIES {
+        assert em.entities[i].entity_id == i + 1u64
+        if i != 0u64 {
+            assert em.entities[i].generation == i.to_u32() + 1u32
+        }
+    }
+    let out: [u64; 2] = [0u64; 2]
+    assert entity_query_box(em, 0i32, 23.0f64, 7.0f64, 7.0f64, 25.0f64, 10.0f64, 9.0f64, mut out) == 1u32
+    assert out[0u64] == 1u64
+}
+
+priv fn apply_entity_rows(mut em: EntityMirror, mut pm: PlayerMirror, tick: u32, flags: u16, rows: [MirroredEntity]) {
+    let buf: [u8; 1024] = [0u8; 1024]
+    assert encode_entity_mirror_header(mut buf, 0u64, flags, 0u16, rows.len().to_u32(), tick)
+    let off: u64 = MEM1_HEADER_BYTES
+    for i in 0..rows.len() {
+        assert encode_entity_mirror_entity(mut buf, off, rows[i])
+        off += MEM1_ENTITY_BYTES
+    }
+    assert decode_entity_mirror_batch(mut em, mut pm, buf[0u64..off]).is_some()
+}
+
+test "entity ID probe preserves dense order and side data through duplicate and split MEM1 snapshots" {
+    let em: EntityMirror = EntityMirror.with_capacity(4u64)
+    let pm: PlayerMirror = PlayerMirror.new()
+    let model: EntityListModel = EntityListModel { rows: Vec.new<MirroredEntity>(), generation: 0u32 }
+    let a: MirroredEntity = mirrored_entity_box(1u64, 1u64, 0i32, 8.0f64, 8.0f64, 8.0f64, 0.5f64, 1.0f64, 9.0f32)
+    let b: MirroredEntity = MirroredEntity { entity_id: 2u64, ..a }
+    let c: MirroredEntity = MirroredEntity { entity_id: 3u64, ..a }
+    let d: MirroredEntity = MirroredEntity { entity_id: 4u64, ..a }
+    let moved: MirroredEntity = mirrored_entity_box(a.entity_id, 2u64, 0i32, 72.0f64, 8.0f64, 8.0f64, 0.5f64, 1.0f64, 6.0f32)
+    let invalid: MirroredEntity = MirroredEntity { pitch: 0.0f32 / 0.0f32, ..b }
+    let handle: u64 = (TRANSIENT_ENTITY_GEN.to_u64() << 32u64) | 7u64
+    let helm: MirrorStack = MirrorStack { item_hash: 11u64, count: 1i32, max_stack: 1i32, meta_id: 7u32 }
+    let riders: [u64; 3] = [0u64; 3]
+    assert upsert_entity(mut em, a)
+    model_entity_put(mut model, a)
+    assert set_entity_alias(mut em, handle, a.entity_id)
+    assert set_entity_item(mut em, a.entity_id, ENTITY_ARMOR_HEAD, helm)
+    assert set_passenger_link(mut em, a.entity_id, d.entity_id)
+
+    let direct: [MirroredEntity; 6] = [b, moved, mirrored_entity_empty(), c, a, invalid]
+    apply_entity_rows(mut em, mut pm, 1u32, MEM1_FLAG_BEGIN_TICK_CLEAR, direct)
+    model.rows.clear()
+    model_entity_put(mut model, b)
+    model_entity_put(mut model, moved)
+    model_entity_put(mut model, c)
+    model_entity_put(mut model, a)
+    assert_entity_list(em, model)
+    assert_entity_list_query(em, model, 0i32, 8.0f64, 1.0f64)
+    assert entity_passengers(em, a.entity_id, mut riders) == 0u32
+    assert resolve_entity_id(em, handle) == a.entity_id && get_entity_item(em, a.entity_id, ENTITY_ARMOR_HEAD) == helm
+    assert set_passenger_link(mut em, a.entity_id, c.entity_id)
+    assert set_passenger_link(mut em, a.entity_id, b.entity_id)
+
+    let first: [MirroredEntity; 3] = [d, a, invalid]
+    let middle: [MirroredEntity; 2] = [mirrored_entity_empty(), b]
+    let last: [MirroredEntity; 2] = [moved, MirroredEntity { x: 1.0f64 / 0.0f64, ..d }]
+    let begin: u16 = MEM1_FLAG_BEGIN_TICK_CLEAR | MEM1_FLAG_MORE_ENTITIES
+    for tick in 2u32..4u32 {
+        apply_entity_rows(mut em, mut pm, tick, begin, first)
+        assert entity_stage_len(em) == 2u64
+        assert_entity_list(em, model)
+        apply_entity_rows(mut em, mut pm, tick, MEM1_FLAG_MORE_ENTITIES, middle)
+        assert entity_stage_len(em) == 3u64 && get_entity(em, d.entity_id).is_none()
+        assert_entity_list(em, model)
+        assert entity_passengers(em, a.entity_id, mut riders) == 2u32
+        assert riders[0u64] == c.entity_id && riders[1u64] == b.entity_id
+
+        // Tick 3 first aborts tick 2, then commits its own three frames.
+        apply_entity_rows(mut em, mut pm, 3u32, MEM1_FLAG_COMMIT_ENTITIES, last)
+        assert entity_stage_len(em) == 0u64
+        if tick == 2u32 {
+            assert entity_passengers(em, a.entity_id, mut riders) == 2u32
+            assert riders[0u64] == c.entity_id && riders[1u64] == b.entity_id
+            assert get_entity(em, d.entity_id).is_none()
+        } else {
+            model.rows.clear()
+            model_entity_put(mut model, d)
+            model_entity_put(mut model, a)
+            model_entity_put(mut model, b)
+            model_entity_put(mut model, moved)
+            assert entity_passengers(em, a.entity_id, mut riders) == 0u32
+            assert get_entity(em, c.entity_id).is_none()
+        }
+        assert_entity_list(em, model)
+        assert_entity_list_query(em, model, 0i32, 8.0f64, 1.0f64)
+        assert_entity_list_query(em, model, 0i32, 72.0f64, 1.0f64)
+        assert resolve_entity_id(em, handle) == a.entity_id
+        assert get_entity_item(em, a.entity_id, ENTITY_ARMOR_HEAD) == helm
+    }
 }

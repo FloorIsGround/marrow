@@ -418,3 +418,213 @@ test "live storage_transfer clamps VCAT max_stack, resolves folded id28 meta_id,
         assert bytes_to_str(buf[40u64..40u64 + id_len]) == sword_id
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn sw_warm_pending(mut core: RuntimeCore, n: u64) {
+    for i in 0u64..n {
+        core.pending_server_events.push(wire.EventRecord {
+            kind: wire.EV_INVENTORY_DELTA, mods: 0u16, a: 0i32, b: 0i32, c: i.to_u32(),
+        })
+    }
+    core.pending_server_events.clear()
+}
+
+test "runtime tick queue retains capacity across bursts, overflow, corruption and inventory refresh" {
+    provide { sys.SysC, RtC, std.sys.Host } {
+        let se: u64 = lt_alloc_ring(131072u64)
+        let dg: u64 = lt_alloc_ring(4096u64)
+        let inv: u64 = RtC.mrt_alloc_zero(RT_INV_MIRROR_BYTES)
+        let frame: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(se)
+        defer RtC.mrt_free(dg)
+        defer RtC.mrt_free(inv)
+        defer RtC.mrt_free(frame)
+        test_init_offheap_frame(frame, 0u64, 0u64, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS | wire.HOST_FLAG_SERVER)
+        raw_write_u64(frame + wire.HF_SERVER_EVENT_RING_ADDR, se)
+        raw_write_u64(frame + wire.HF_PLAYER_INV_ADDR, inv)
+        raw_write_u64(frame + wire.HF_LOCAL_PLAYER_ENTITY, 42u64)
+        raw_write_u32(frame + wire.HF_PLAYER_INV_GEN, 7u32)
+        rt_shutdown()
+        assert test_set_cfg(0u64, "game_dir", "") == 0i32
+        assert rt_init(frame, 0u64) == 0i32
+        defer rt_shutdown()
+        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+        let _empty = rt_dispatch(frame, wire.HOOK_SERVER_TICK)
+        let core = rt_slot_take<RuntimeCore>(ch)
+        assert core.pending_server_events.len() == 0u64
+        wire.put_u64_le(mut core.frame.bytes, wire.HF_DIAG_RING_ADDR, dg)
+        for i in 0u64..(MAX_PENDING_SERVER_EVENTS + 3u64) {
+            assert pjt_push_event(se, wire.EV_INVENTORY_DELTA, i.to_i32())
+        }
+        rt_drain_server_event_ring(mut core)
+        assert core.pending_server_events.len() == MAX_PENDING_SERVER_EVENTS
+        assert dual_ring_peek_len(se) == wire.EVENT_RECORD_BYTES.to_i64()
+        rt_drain_server_event_ring(mut core)
+        assert core.pending_server_events.len() == MAX_PENDING_SERVER_EVENTS
+        assert core.pending_server_events[MAX_PENDING_SERVER_EVENTS - 1u64].a == 4095i32
+        assert dual_ring_peek_len(se) == DUAL_RING_EMPTY
+        let (sev, code, _msg) = test_pop_diag_code_msg(dg).get()?
+        assert sev == DIAG_SEV_WARN && code == "SERVER_EVENT_QUEUE_FULL"
+        assert dual_ring_peek_len(dg) == DUAL_RING_EMPTY
+        let capacity = core.pending_server_events.cap()
+        let corruptions = core.agent.ring_corruption
+        rt_slot_put<RuntimeCore>(ch, move core)
+
+        // Leave the generation unchanged. Only EV_INVENTORY_DELTA forces this reread.
+        raw_write_u64(inv, 0xC0FFEEu64)
+        raw_write_u32(inv + 8u64, 17u32)
+        raw_write_u32(inv + 12u64, 64u32)
+        let _full = rt_dispatch(frame, wire.HOOK_SERVER_TICK)
+        let after = rt_slot_take<RuntimeCore>(ch)
+        assert after.inv.last_gen == 7u32 && after.inv.slots[0u64].amount == 17i32
+        assert after.pending_server_events.len() == 0u64 && after.pending_server_events.cap() == capacity
+        sw_warm_pending(mut after, MAX_PENDING_SERVER_EVENTS)
+        rt_slot_put<RuntimeCore>(ch, move after)
+
+        raw_write_u64(frame + wire.HF_DIAG_RING_ADDR, dg)
+        sys.SysC.msys_atomic_store_u64_rel(se + wire.RING_OFF_HEAD, dual_ring_tail(se) + 1u64)
+        let _corrupt = rt_dispatch(frame, wire.HOOK_SERVER_TICK)
+        assert dual_ring_peek_len(se) == DUAL_RING_EMPTY
+        let (err, why, _detail) = test_pop_diag_code_msg(dg).get()?
+        assert err == DIAG_SEV_ERROR && why == "SERVER_EVENT_RING_CORRUPT"
+        for n in [0u64, 32u64, 32u64, 4096u64, 0u64] {
+            if n > 0u64 {
+                assert dual_ring_push(se, [0u8; 7])
+            }
+            for i in 0u64..n {
+                assert pjt_push_event(se, wire.EV_INVENTORY_DELTA, i.to_i32())
+            }
+            let _tick = rt_dispatch(frame, wire.HOOK_SERVER_TICK)
+            let c = rt_slot_take<RuntimeCore>(ch)
+            assert c.agent.ring_corruption == corruptions + 1u64
+            assert c.pending_server_events.len() == 0u64 && c.pending_server_events.cap() == capacity
+            assert dual_ring_peek_len(se) == DUAL_RING_EMPTY
+            sw_warm_pending(mut c, n)
+            rt_slot_put<RuntimeCore>(ch, move c)
+        }
+    }
+}
+
+priv fn sw_block(kind: u16, state_id: u32) -> wire.EventRecord {
+    wire.EventRecord { kind: kind, mods: 0u16, a: 64i32, b: 0i32, c: state_id }
+}
+
+priv layer SwQueueDyn(sh: u64, se: u64): LoaderDyn needs { sys.SysC, RtC } {
+    fn load_slot(_slot: u32, _path: [u8], _shadow: [u8]) -> i32 { -1i32 }
+    fn retire_slot(_slot: u32) -> str { "" }
+    fn call(_slot: u32, op: u64, frame: u64, hook: u64, mut trap_out: [u8]) -> i64 {
+        mock_write_trap(mut trap_out, "")
+        if op != wire.BMOD_OP_DISPATCH {
+            return 0i64
+        }
+        let bh = bridge_handle()
+        let b = rt_slot_take<HostBridge>(bh)
+        let ev = b.current_event
+        let seen = std.hot.box_take<Vec<W8EventRecord>>(sh)
+        seen.push(W8EventRecord { hook_bit: hook, ev: ev, is_server: b.is_server_hook })
+        std.hot.box_put<Vec<W8EventRecord>>(sh, move seen)
+        rt_slot_put<HostBridge>(bh, move b)
+        if hook == wire.HOOK_BLOCK_PLACE && ev.block_state_id == 111u32 {
+            // A concurrent input drain can append while the server callback runs unlocked.
+            assert dual_ring_event_push(se, sw_block(wire.EV_BLOCK_BREAK, 333u32))
+            RtC.mrt_state_lock()
+            let ch = RtC.mrt_slot_get(SLOT_CORE)
+            let core = rt_slot_take<RuntimeCore>(ch)
+            assert core.pending_server_events.len() == 0u64 && core.pending_server_events.cap() >= 4u64
+            rt_drain_server_event_ring(mut core)
+            assert core.pending_server_events.len() == 1u64
+            raw_write_u64(frame + wire.HF_COMBAT_LOOT_ACTOR, 88u64)
+            wire.put_u64_le(mut core.frame.bytes, wire.HF_COMBAT_LOOT_ACTOR, 88u64)
+            rt_slot_put<RuntimeCore>(ch, move core)
+            RtC.mrt_state_unlock()
+            assert dual_ring_event_push(se, sw_block(wire.EV_BLOCK_PLACE, 444u32))
+        }
+        if ev.block_state_id == 999u32 {
+            mock_write_trap(mut trap_out, "server event test trap")
+            return -1i64
+        }
+        0i64
+    }
+}
+
+test "runtime tick queue isolates callback pushes, direct matches, player events and traps" {
+    provide { sys.SysC, RtC, std.sys.Host } {
+        let se = lt_alloc_ring(4096u64)
+        let frame = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(se)
+        defer RtC.mrt_free(frame)
+        test_init_offheap_frame(frame, 0u64, 0u64, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS | wire.HOST_FLAG_SERVER)
+        raw_write_u64(frame + wire.HF_SERVER_EVENT_RING_ADDR, se)
+        rt_shutdown()
+        assert test_set_cfg(0u64, "game_dir", "") == 0i32
+        assert rt_init(frame, 0u64) == 0i32
+        defer rt_shutdown()
+        let slot = BUILTIN_MOD_COUNT
+        let ch = RtC.mrt_slot_get(SLOT_CORE)
+        let bh = bridge_handle()
+        let core = rt_slot_take<RuntimeCore>(ch)
+        let b = rt_slot_take<HostBridge>(bh)
+        ensure_mod_meta_len(mut core, mut b, (slot + 1u32).to_u64())
+        core.mod_count = slot + 1u32
+        test_mount_module(mut core, slot, wire.HOOK_BLOCK_BREAK | wire.HOOK_BLOCK_PLACE | wire.HOOK_PLAYER_JOIN | wire.HOOK_PLAYER_LEAVE)
+        core.agent.mod_enabled[slot.to_u64()] = true
+        b.mods[slot.to_u64()].id = "server_queue_test"
+        sync_mod_tables(mut core, mut b)
+        rt_slot_put<HostBridge>(bh, move b)
+        rt_slot_put<RuntimeCore>(ch, move core)
+
+        let sh = std.hot.box_new<Vec<W8EventRecord>>(Vec.new<W8EventRecord>())
+        defer std.hot.box_drop<Vec<W8EventRecord>>(sh)
+        provide { SwQueueDyn(sh, se) } {
+            raw_write_u64(frame + wire.HF_COMBAT_LOOT_ACTOR, 21u64)
+            assert pjt_push_event(se, wire.EV_PLAYER_JOIN, 51i32)
+            assert dual_ring_event_push(se, sw_block(wire.EV_BLOCK_PLACE, 111u32))
+            assert dual_ring_event_push(se, sw_block(wire.EV_BLOCK_BREAK, 123u32))
+            assert dual_ring_event_push(se, sw_block(wire.EV_BLOCK_PLACE, 222u32))
+            assert pjt_push_event(se, wire.EV_PLAYER_LEAVE, 51i32)
+            let _direct = rt_dispatch_inner(frame, wire.HOOK_BLOCK_BREAK)
+            let before = rt_slot_take<RuntimeCore>(ch)
+            assert before.pending_server_events.len() == 4u64
+            let capacity = before.pending_server_events.cap()
+            rt_slot_put<RuntimeCore>(ch, move before)
+            raw_write_u64(frame + wire.HF_COMBAT_LOOT_ACTOR, 42u64)
+            let _first = rt_dispatch_inner(frame, wire.HOOK_SERVER_TICK)
+            let first = std.hot.box_take<Vec<W8EventRecord>>(sh)
+            assert first.len() == 5u64
+            assert first[0u64].hook_bit == wire.HOOK_BLOCK_BREAK && first[0u64].ev.block_state_id == 123u32
+            assert first[0u64].ev.player_id == 21u32
+            assert first[1u64].hook_bit == wire.HOOK_PLAYER_JOIN && first[1u64].ev.player_id == 51u32
+            assert first[2u64].ev.block_state_id == 111u32 && first[2u64].ev.player_id == 42u32
+            assert first[3u64].ev.block_state_id == 222u32 && first[3u64].ev.player_id == 42u32
+            assert first[4u64].hook_bit == wire.HOOK_PLAYER_LEAVE && first[4u64].ev.player_id == 51u32
+            std.hot.box_put<Vec<W8EventRecord>>(sh, move first)
+            let pending = rt_slot_take<RuntimeCore>(ch)
+            assert pending.pending_server_events.cap() == capacity && pending.pending_server_events.len() == 1u64
+            assert pending.pending_server_events[0u64].c == 333u32
+            assert world_mirror.get_player(pending.world_mirror.players, 51u64) is .None
+            rt_slot_put<RuntimeCore>(ch, move pending)
+            assert dual_ring_peek_len(se) == wire.EVENT_RECORD_BYTES.to_i64()
+
+            let _second = rt_dispatch_inner(frame, wire.HOOK_SERVER_TICK)
+            let _empty = rt_dispatch_inner(frame, wire.HOOK_SERVER_TICK)
+            let second = std.hot.box_take<Vec<W8EventRecord>>(sh)
+            assert second.len() == 7u64
+            assert second[5u64].ev.block_state_id == 333u32 && second[5u64].ev.player_id == 88u32
+            assert second[6u64].ev.block_state_id == 444u32 && second[6u64].ev.player_id == 88u32
+            std.hot.box_put<Vec<W8EventRecord>>(sh, move second)
+
+            for _i in 0u64..4u64 {
+                assert dual_ring_event_push(se, sw_block(wire.EV_BLOCK_BREAK, 999u32))
+            }
+            let _traps = rt_dispatch_inner(frame, wire.HOOK_SERVER_TICK)
+            let after = rt_slot_take<RuntimeCore>(ch)
+            assert after.loader.slots[slot.to_u64()].quarantined
+            assert after.loader.slots[slot.to_u64()].trap_count == 3u32
+            assert after.pending_server_events.len() == 0u64 && after.pending_server_events.cap() == capacity
+            rt_slot_put<RuntimeCore>(ch, move after)
+            let done = rt_slot_take<HostBridge>(bh)
+            assert done.current_event == marrow.event_context_empty()
+            rt_slot_put<HostBridge>(bh, move done)
+        }
+    }
+}

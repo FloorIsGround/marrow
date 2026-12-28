@@ -1119,6 +1119,7 @@ pub struct HostBridge {
     pub inv: RtInvState
     /// Live `world_mirror.WorldMirror` swapped in from `RuntimeCore` in O(1) during live dispatch.
     pub world_mirror: world_mirror.WorldMirror
+    priv entity_mirror_rx_buf: Vec<u8>
     /// Live 256-slot per-mod world blob store swapped in from `RuntimeCore` during live dispatch.
     pub save_blobs: WorldSaveBlobs
     /// Live 256-slot dirty-save tracker swapped in from `RuntimeCore` during live dispatch.
@@ -1382,6 +1383,8 @@ pub struct HostBridge {
     pub port_mirror_ring_len: u64
     /// Cached raw `CFG_PORT_MIRROR_RING` descriptor matching `(port_mirror_ring_addr, port_mirror_ring_len)`.
     pub port_mirror_ring_cfg: str
+    priv port_mirror_rx_buf: Vec<u8>
+    priv port_mirror_slot_scratch: Vec<world_mirror.PortSlotDesc>
     /// Cached off-heap `DualSpscRing` address parsed from `CFG_ENTITY_MIRROR_RING` (`0` when unset).
     pub entity_mirror_ring_addr: u64
     /// Cached off-heap `DualSpscRing` total byte length parsed from `CFG_ENTITY_MIRROR_RING`.
@@ -2035,6 +2038,8 @@ pub struct RuntimeCore {
     pub frame_begin_ns: u64
     /// Live dimension-aware chunk, entity, player, and port mirror (zero `SimState`).
     pub world_mirror: world_mirror.WorldMirror
+    /// Bounded reusable receive buffer for live entity mirror ring drains owned by `RuntimeCore`.
+    pub entity_mirror_rx_buf: Vec<u8>
     /// Canonical interned item-component metadata table referenced by mirrored stacks.
     pub components: component.ComponentInternTable
     /// 256-slot dirty-mod bitmask driving atomic `.msav` world save commits.
@@ -2330,6 +2335,7 @@ pub fn HostBridge.new() -> HostBridge {
         active_hook_id: NO_ACTIVE_HOOK_ID,
         next_pending_entity_id: 1u32,
         inv: RtInvState.new(),
+        entity_mirror_rx_buf: Vec.new<u8>(),
         world_mirror: world_mirror.WorldMirror.with_section_capacity(1u64),
         save_blobs: WorldSaveBlobs.new(),
         dirty_saves: save.DirtySaveTracker.new(),
@@ -2459,6 +2465,8 @@ pub fn HostBridge.new() -> HostBridge {
         port_mirror_ring_addr: 0u64,
         port_mirror_ring_len: 0u64,
         port_mirror_ring_cfg: "",
+        port_mirror_rx_buf: Vec.new<u8>(),
+        port_mirror_slot_scratch: Vec.new<world_mirror.PortSlotDesc>(),
         entity_mirror_ring_addr: 0u64,
         entity_mirror_ring_len: 0u64,
         entity_mirror_ring_cfg: "",
@@ -3787,6 +3795,7 @@ pub fn RuntimeCore.new() -> RuntimeCore {
         prev_target_block_id: 0u32,
         bot_dig_watch: BotDigWatch.empty(),
         frame_begin_ns: 0u64,
+        entity_mirror_rx_buf: Vec.new<u8>(),
         world_mirror: world_mirror.WorldMirror.new(),
         components: component.ComponentInternTable.new(),
         dirty_saves: save.DirtySaveTracker.new(),

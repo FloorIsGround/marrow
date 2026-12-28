@@ -1170,3 +1170,402 @@ test "issue_2046_client_world_read_never_sees_partial_2049_entity_snapshot" {
         assert wire.get_u32_le(hdr, 0u64) == 2048u32
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn emdr_warm_bridge(mut b: HostBridge) -> u32 needs { sys.SysC } {
+    rt_sync_entity_mirror_from_bridge(mut b)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn emdr_warm_core(mut core: RuntimeCore) needs { sys.SysC, RtC } {
+    rt_sync_entity_mirror_for_core(mut core)
+}
+
+test "runtime tick scratch reuses warm entity buffers on both owners" {
+    provide { sys.SysC, RtC } {
+        let addr: u64 = lt_alloc_ring(131072u64)
+        defer RtC.mrt_free(addr)
+        let len: u64 = dual_ring_total_bytes(131072u64)
+        let batch: Vec<u8> = emdr_make_one_batch(400u64, world_mirror.MEM1_FLAG_BEGIN_TICK_CLEAR)
+        let b: HostBridge = HostBridge.new()
+        let core: RuntimeCore = RuntimeCore.new()
+        assert b.entity_mirror_rx_buf.cap() == 0u64 && core.entity_mirror_rx_buf.cap() == 0u64
+        b.world_borrowed = true
+        b.config.insert(CFG_ENTITY_MIRROR_RING.clone(), "${addr}:${len}")
+        assert rt_sync_entity_mirror_from_bridge(mut b) == 0u32
+        assert b.entity_mirror_rx_buf.cap() == 0u64
+        assert dual_ring_push(addr, batch.view_of())
+        assert rt_sync_entity_mirror_from_bridge(mut b) == 1u32
+        assert b.entity_mirror_rx_buf.len() == world_mirror.MEM1_MAX_BATCH_BYTES
+        for _i in 0u64..4u64 {
+            assert dual_ring_push(addr, batch.view_of())
+            assert emdr_warm_bridge(mut b) == 1u32
+        }
+
+        let previous: u64 = bridge_handle()
+        let bh: u64 = rt_slot_new<HostBridge>(move b)
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        defer {
+            RtC.mrt_slot_set(SLOT_BRIDGE, previous)
+            let _drop: bool = rt_slot_try_drop<HostBridge>(bh)
+        }
+        core.world_borrowed_to_bridge = true
+        for _i in 0u64..4u64 {
+            assert dual_ring_push(addr, batch.view_of())
+            emdr_warm_core(mut core)
+            assert dual_ring_peek_len(addr) == DUAL_RING_EMPTY
+        }
+        assert core.entity_mirror_rx_buf.cap() == 0u64
+        let bridge: HostBridge = rt_slot_take<HostBridge>(bh)
+        bridge.world_borrowed = false
+        rt_slot_put<HostBridge>(bh, move bridge)
+        core.world_borrowed_to_bridge = false
+        assert dual_ring_push(addr, batch.view_of())
+        rt_sync_entity_mirror_for_core(mut core)
+        assert core.entity_mirror_rx_buf.len() == world_mirror.MEM1_MAX_BATCH_BYTES
+        for _i in 0u64..4u64 {
+            assert dual_ring_push(addr, batch.view_of())
+            emdr_warm_core(mut core)
+            assert dual_ring_peek_len(addr) == DUAL_RING_EMPTY
+            assert world_mirror.entity_count(core.world_mirror.entities) == 400u64
+        }
+    }
+}
+
+priv fn emdr_chest(count: u64) -> Vec<u8> {
+    let slots: [world_mirror.PortSlotDesc; 54] = [world_mirror.port_slot_empty(); 54]
+    for i in 0u64..count {
+        let item_hash: u64 = 100u64 + count * 1000u64 + i
+        slots[i] = world_mirror.port_slot_item(i.to_u16(), world_mirror.PORT_DIR_BOTH, item_hash, (i + 1u64).to_i64(), 64i64, 0u32)
+    }
+    let n: u64 = world_mirror.PORT_MIRROR_SYNC_HEADER_BYTES + count * world_mirror.PORT_SLOT_LE_BYTES
+    let buf: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    assert world_mirror.encode_port_mirror_sync(
+        0i32, world_mirror.FACE_NONE, world_mirror.PORT_KIND_ITEM, 0u64, 1u64, slots[0u64..count], mut buf.view_of_mut(),
+    ) == n
+    buf
+}
+
+@budget(max_heap_allocs: 0)
+priv fn emdr_warm_ports(mut core: RuntimeCore, mut b: HostBridge, addr: u64, batch: [u8]) needs { sys.SysC } {
+    for _i in 0u64..4u64 {
+        b.world_borrowed = true
+        assert dual_ring_push(addr, batch)
+        assert rt_sync_port_mirror_from_bridge(mut b) == 1u32
+        assert dual_ring_push(addr, batch)
+        assert rt_sync_port_mirror_for_core(mut core, mut b) == 1u32
+        b.world_borrowed = false
+        assert dual_ring_push(addr, batch)
+        assert rt_sync_port_mirror_for_core(mut core, mut b) == 1u32
+    }
+}
+
+test "runtime tick scratch reuses warm port buffers across bridge and core" {
+    provide { sys.SysC, RtC } {
+        let addr: u64 = lt_alloc_ring(8192u64)
+        defer RtC.mrt_free(addr)
+        let len: u64 = dual_ring_total_bytes(8192u64)
+        let b: HostBridge = HostBridge.new()
+        let core: RuntimeCore = RuntimeCore.new()
+        b.is_headless_sim = false
+        b.config.insert(CFG_PORT_MIRROR_RING.clone(), "${addr}:${len}")
+        assert rt_sync_port_mirror_for_core(mut core, mut b) == 0u32
+        assert b.port_mirror_rx_buf.cap() == 0u64 && b.port_mirror_slot_scratch.cap() == 0u64
+        let chest: Vec<u8> = emdr_chest(54u64)
+        assert dual_ring_push(addr, chest.view_of())
+        assert rt_sync_port_mirror_for_core(mut core, mut b) == 1u32
+        b.world_borrowed = true
+        assert dual_ring_push(addr, chest.view_of())
+        assert rt_sync_port_mirror_from_bridge(mut b) == 1u32
+        assert b.port_mirror_rx_buf.len() == chest.len() && b.port_mirror_slot_scratch.len() == 54u64
+        emdr_warm_ports(mut core, mut b, addr, chest.view_of())
+    }
+}
+
+@derive(Copy)
+priv enum EmdrRoute {
+    Bridge,
+    Borrowed,
+    Core,
+}
+
+priv fn emdr_check_mirror(actual: world_mirror.WorldMirror, expected: world_mirror.WorldMirror) fails { std.NotFound } {
+    let id: u64 = 0x1_0000_0001u64
+    assert world_mirror.entity_count(actual.entities) == world_mirror.entity_count(expected.entities)
+    assert world_mirror.entity_stage_len(actual.entities) == world_mirror.entity_stage_len(expected.entities)
+    assert world_mirror.player_count(actual.players) == world_mirror.player_count(expected.players)
+    assert world_mirror.get_entity_target(actual.entities, id) == world_mirror.get_entity_target(expected.entities, id)
+    if world_mirror.get_entity(expected.entities, id) is .Some(e) {
+        assert world_mirror.get_entity(actual.entities, id).get()?.x == e.x
+    }
+    if world_mirror.sense_around(expected.senses, id) is .Some(s) {
+        assert world_mirror.sense_around(actual.senses, id).get()?.guard == s.guard
+    }
+}
+
+// Replay the same off-heap records without a producer between reads.
+priv fn emdr_replay(
+    mut expected: world_mirror.WorldMirror, mut core: RuntimeCore, route: EmdrRoute,
+    addr: u64, len: u64, want: u32,
+) needs { sys.SysC, RtC } fails { std.NotFound } {
+    let start: u64 = dual_ring_tail(addr)
+    assert rt_drain_entity_mirror_ring(mut expected, addr, len, RT_ENTITY_MIRROR_DRAIN_MAX) == want
+    let end: u64 = dual_ring_tail(addr)
+    sys.SysC.msys_atomic_store_u64_rel(addr + wire.RING_OFF_TAIL, start)
+    let bh: u64 = bridge_handle()
+    if route is .Bridge {
+        let b: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert rt_sync_entity_mirror_from_bridge(mut b) == want
+        rt_slot_put<HostBridge>(bh, move b)
+    } else {
+        rt_sync_entity_mirror_for_core(mut core)
+    }
+    assert dual_ring_tail(addr) == end
+    if route is .Core {
+        emdr_check_mirror(core.world_mirror, expected)?
+    } else {
+        let b: HostBridge = rt_slot_take<HostBridge>(bh)
+        emdr_check_mirror(b.world_mirror, expected)?
+        rt_slot_put<HostBridge>(bh, move b)
+    }
+}
+
+priv fn emdr_run_route(route: EmdrRoute) needs { sys.SysC, RtC } fails { std.NotFound } {
+    let cap: u64 = 262144u64
+    let len: u64 = dual_ring_total_bytes(cap)
+    let addr: u64 = lt_alloc_ring(cap)
+    let other: u64 = lt_alloc_ring(cap)
+    defer RtC.mrt_free(addr)
+    defer RtC.mrt_free(other)
+    let expected: world_mirror.WorldMirror = world_mirror.WorldMirror.with_section_capacity(1u64)
+    let core: RuntimeCore = RuntimeCore.new()
+    let b: HostBridge = HostBridge.new()
+    core.world_borrowed_to_bridge = !(route is .Core)
+    b.world_borrowed = core.world_borrowed_to_bridge
+    b.config.insert(CFG_ENTITY_MIRROR_RING.clone(), "${addr}:${len}")
+    let previous: u64 = bridge_handle()
+    let bh: u64 = rt_slot_new<HostBridge>(move b)
+    RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+    defer {
+        RtC.mrt_slot_set(SLOT_BRIDGE, previous)
+        let _drop: bool = rt_slot_try_drop<HostBridge>(bh)
+    }
+    emdr_replay(mut expected, mut core, route, addr, len, 0u32)?
+    sys.SysC.msys_atomic_store_u64_rel(addr + wire.RING_OFF_HEAD, 1u64)
+    emdr_replay(mut expected, mut core, route, addr, len, 0u32)?
+    assert dual_ring_peek_len(addr) == DUAL_RING_CORRUPT
+    assert dual_ring_init(addr, cap)
+    let bytes: Vec<u8> = Vec.filled<u8>(world_mirror.MEM1_MAX_BATCH_BYTES + 1u64, 0u8)
+    assert dual_ring_push(addr, bytes.view_of()[0u64..15u64])
+    assert dual_ring_push(addr, bytes.view_of())
+    emdr_replay(mut expected, mut core, route, addr, len, 0u32)?
+    let cold: HostBridge = rt_slot_take<HostBridge>(bh)
+    assert cold.entity_mirror_rx_buf.cap() == 0u64 && core.entity_mirror_rx_buf.cap() == 0u64
+    rt_slot_put<HostBridge>(bh, move cold)
+
+    // Wrap the payload of an exactly 65536-byte frame (16 + 8 * 64 + 478 * 136).
+    let start: u64 = cap - 1024u64
+    sys.SysC.msys_atomic_store_u64_rel(addr + wire.RING_OFF_TAIL, start)
+    sys.SysC.msys_atomic_store_u64_rel(addr + wire.RING_OFF_HEAD, start)
+    let id: u64 = 0x1_0000_0001u64
+    let ent = world_mirror.mirrored_entity_box(id, 1u64, 0i32, 1.5f64, 64.0f64, 0.0f64, 0.3f64, 1.8f64, 20.0f32)
+    assert world_mirror.encode_entity_mirror_header(mut bytes.view_of_mut(), 0u64, world_mirror.MEM1_FLAG_BEGIN_TICK_CLEAR, 8u16, 478u32, 1u32)
+    assert world_mirror.encode_entity_mirror_entity(mut bytes.view_of_mut(), 528u64, ent)
+    assert dual_ring_push(addr, bytes.view_of()[0u64..world_mirror.MEM1_MAX_BATCH_BYTES])
+    // The truncated header would be valid if it could read the previous frame's tail.
+    assert dual_ring_push(addr, bytes.view_of()[0u64..16u64])
+    let sns: [u8; 80] = [0u8; 80]
+    wire.put_u32_le(mut sns, 0u64, world_mirror.SNS1_MAGIC)
+    wire.put_u32_le(mut sns, 4u64, 1u32)
+    at_news(mut sns, 16u64, id, 0u32, 0u32, world_mirror.SNS1_KIND_AROUND, 0u32, 1.0f32, 0.25f64, 4.0f32)
+    assert dual_ring_push(addr, sns)
+    let eex: [u8; 128] = [0u8; 128]
+    assert world_mirror.encode_eex1_header(mut eex, 0u64, 0u8, 1u32, 1u32)
+    let n = world_mirror.encode_eex1_set_with_target(mut eex, 16u64, id, .None, false, [], .None, .None, id + 1u64)
+    assert n > 0u64 && dual_ring_push(addr, eex[0u64..16u64 + n])
+    let tiny: Vec<u8> = emdr_make_one_batch(0u64, 0u16)
+    assert dual_ring_push(addr, tiny.view_of())
+    emdr_replay(mut expected, mut core, route, addr, len, 4u32)?
+    assert world_mirror.get_entity_target(expected.entities, id) == id + 1u64
+    assert world_mirror.sense_around(expected.senses, id).get()?.guard == 4.0f32
+    assert world_mirror.get_entity(expected.entities, id).get()?.x == 1.5f64
+
+    // Invalid records also consume the per-tick limit. Leave the commit for the next tick.
+    assert dual_ring_push(addr, [1u8])
+    assert dual_ring_push(addr, bytes.view_of())
+    for _i in 0u32..(RT_ENTITY_MIRROR_DRAIN_MAX - 3u32) {
+        assert dual_ring_push(addr, tiny.view_of())
+    }
+    let begin = world_mirror.MEM1_FLAG_BEGIN_TICK_CLEAR | world_mirror.MEM1_FLAG_MORE_ENTITIES
+    i2046_rt_push_batch(addr, begin, 2u32, 0u64, 2u64, 3.5f64, 2u64)
+    i2046_rt_push_batch(addr, world_mirror.MEM1_FLAG_COMMIT_ENTITIES, 2u32, 2u64, 1u64, 3.5f64, 2u64)
+    emdr_replay(mut expected, mut core, route, addr, len, RT_ENTITY_MIRROR_DRAIN_MAX - 2u32)?
+    assert dual_ring_peek_len(addr) > 0i64
+    assert world_mirror.entity_stage_len(expected.entities) == 2u64
+    assert world_mirror.get_entity(expected.entities, id).get()?.x == 1.5f64
+    emdr_replay(mut expected, mut core, route, addr, len, 1u32)?
+    assert world_mirror.entity_count(expected.entities) == 3u64
+    assert world_mirror.get_entity(expected.entities, id).get()?.x == 3.5f64
+
+    let reset: HostBridge = rt_slot_take<HostBridge>(bh)
+    reset.config.insert(CFG_ENTITY_MIRROR_RING.clone(), "")
+    if reset.world_borrowed {
+        assert rt_sync_entity_mirror_from_bridge(mut reset) == 0u32
+        assert reset.entity_mirror_rx_buf.len() == world_mirror.MEM1_MAX_BATCH_BYTES
+    } else {
+        assert core.entity_mirror_rx_buf.len() == world_mirror.MEM1_MAX_BATCH_BYTES
+    }
+    reset.config.insert(CFG_ENTITY_MIRROR_RING.clone(), "${other}:${len}")
+    rt_slot_put<HostBridge>(bh, move reset)
+    assert dual_ring_push(addr, tiny.view_of())
+    i2046_rt_push_batch(other, world_mirror.MEM1_FLAG_BEGIN_TICK_CLEAR, 3u32, 0u64, 1u64, 7.5f64, 2u64)
+    emdr_replay(mut expected, mut core, route, other, len, 1u32)?
+    assert world_mirror.get_entity(expected.entities, id).get()?.x == 7.5f64
+    assert dual_ring_peek_len(addr) == 16i64
+}
+
+test "runtime tick scratch matches standalone entity drains across framing, commit and rebind" {
+    provide { sys.SysC, RtC } {
+        emdr_run_route(.Bridge)?
+        emdr_run_route(.Borrowed)?
+        emdr_run_route(.Core)?
+    }
+}
+
+@budget(max_heap_allocs: 2)
+priv fn emdr_cold_chest(mut ports: world_mirror.PortMirrorArena, addr: u64, len: u64) -> u32 needs { sys.SysC } {
+    rt_drain_port_mirror_ring(mut ports, addr, len, RT_PORT_MIRROR_DRAIN_MAX)
+}
+
+test "runtime tick scratch matches standalone port snapshots and applies live filters" {
+    provide { sys.SysC, RtC } {
+        let addr: u64 = lt_alloc_ring(65536u64)
+        defer RtC.mrt_free(addr)
+        let len: u64 = dual_ring_total_bytes(65536u64)
+        let b: HostBridge = HostBridge.new()
+        b.world_borrowed = true
+        b.config.insert(CFG_PORT_MIRROR_RING.clone(), "${addr}:${len}")
+        let ports = world_mirror.PortMirrorArena.new()
+        sys.SysC.msys_atomic_store_u64_rel(addr + wire.RING_OFF_HEAD, 1u64)
+        assert rt_drain_port_mirror_ring(mut ports, addr, len, RT_PORT_MIRROR_DRAIN_MAX) == 0u32
+        assert rt_sync_port_mirror_from_bridge(mut b) == 0u32
+        assert dual_ring_peek_len(addr) == DUAL_RING_CORRUPT
+        assert dual_ring_init(addr, 65536u64)
+        let oversize = Vec.filled<u8>(world_mirror.PORT_MIRROR_SYNC_HEADER_BYTES
+            + (world_mirror.MAX_SLOTS_PER_PORT + 1u64) * world_mirror.PORT_SLOT_LE_BYTES, 0u8)
+        assert dual_ring_push(addr, [1u8])
+        assert dual_ring_push(addr, [0u8; 25])
+        assert dual_ring_push(addr, oversize.view_of())
+        assert dual_ring_push(addr, [0u8; 32])
+        assert rt_sync_port_mirror_from_bridge(mut b) == 0u32
+        assert b.port_mirror_rx_buf.cap() == 0u64 && b.port_mirror_slot_scratch.cap() == 0u64
+        for count in [1u64, 54u64, 27u64, 0u64] {
+            let start = dual_ring_tail(addr)
+            assert dual_ring_push(addr, [0u8; 23])
+            assert pft_push_mpf1(addr, world_mirror.PortFilterRecord {
+                op: world_mirror.PORT_FILTER_OP_SET, face: world_mirror.FACE_NORTH, filter_key: 1u16, slot: 0u16,
+                verdict_flags: world_mirror.PORT_FILTER_ALLOW_INSERT, max_stack: 64u16, item_hash: 11u64,
+                meta_id: 0u32, epoch: 1u32,
+            })
+            let chest = emdr_chest(count)
+            assert dual_ring_push(addr, chest.view_of())
+            // The public API consumes MPF1 without a filter cache. Only live drains count it.
+            assert emdr_cold_chest(mut ports, addr, len) == 1u32
+            sys.SysC.msys_atomic_store_u64_rel(addr + wire.RING_OFF_TAIL, start)
+            assert rt_sync_port_mirror_from_bridge(mut b) == 2u32
+            assert dual_ring_peek_len(addr) == DUAL_RING_EMPTY
+            assert pft_lookup_zero_alloc(mut b, 1u16, world_mirror.FACE_NORTH, 0u16, 11u64, 0u32, 20u64)
+                == .Resolved { verdict_flags: world_mirror.PORT_FILTER_ALLOW_INSERT, max_stack: 64u16 }
+            assert world_mirror.port_count(b.world_mirror.ports) == world_mirror.port_count(ports)
+            assert world_mirror.port_slot_count(b.world_mirror.ports, 0i32, 0i32, 0i32, 0i32, world_mirror.FACE_NONE) == count.to_u32()
+            for i in 0u64..count {
+                let want = world_mirror.get_port_slot(ports, 0i32, 0i32, 0i32, 0i32, world_mirror.FACE_NONE, i.to_u16()).get()?
+                let got = world_mirror.get_port_slot(b.world_mirror.ports, 0i32, 0i32, 0i32, 0i32, world_mirror.FACE_NONE, i.to_u16()).get()?
+                assert got.amount == want.amount && got.resource_hash == want.resource_hash
+            }
+        }
+        assert world_mirror.port_count(b.world_mirror.ports) == 0u64
+        assert b.port_mirror_slot_scratch.len() == 54u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn emdr_check_rejected(mut b: HostBridge, addr: u64, len: u64, limit: u32) needs { sys.SysC } {
+    assert rt_drain_entity_mirror_ring_with_scratch(
+        mut b.world_mirror, mut b.entity_mirror_rx_buf, addr, len, limit, true,
+    ) == 0u32
+    assert rt_drain_entity_mirror_ring(mut b.world_mirror, addr, len, limit) == 0u32
+    assert rt_drain_port_mirror_ring_inner(
+        mut b.world_mirror.ports, mut b.port_filter, mut b.port_mirror_rx_buf, mut b.port_mirror_slot_scratch,
+        true, addr, len, limit,
+    ) == 0u32
+    assert rt_drain_port_mirror_ring(mut b.world_mirror.ports, addr, len, limit) == 0u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn emdr_public_invalid_only_zero_alloc(mut wm: world_mirror.WorldMirror, addr: u64, len: u64) needs { sys.SysC } {
+    assert rt_drain_entity_mirror_ring(mut wm, addr, len, 16u32) == 0u32
+}
+
+test "runtime tick scratch rejects bad rings, survives pack teardown and releases on shutdown" {
+    provide { sys.SysC, RtC, std.sys.Host, LiveLoaderDyn } {
+        rt_shutdown()
+        ensure_slots()
+        let ch = RtC.mrt_slot_get(SLOT_CORE)
+        let bh = bridge_handle()
+        let addr = lt_alloc_ring(4096u64)
+        defer RtC.mrt_free(addr)
+        let len = dual_ring_total_bytes(4096u64)
+        let b = rt_slot_take<HostBridge>(bh)
+        emdr_check_rejected(mut b, 0u64, len, 1u32)
+        emdr_check_rejected(mut b, addr, len, 1u32)
+        emdr_check_rejected(mut b, addr, len - 1u64, 1u32)
+        emdr_check_rejected(mut b, addr + 1u64, len, 1u32)
+        emdr_check_rejected(mut b, addr, std.u64.MAX, 1u32)
+        sys.SysC.msys_atomic_store_u64_rel(addr + wire.RING_OFF_HEAD, 1u64)
+        emdr_check_rejected(mut b, addr, len, 1u32)
+        assert dual_ring_init(addr, 4096u64)
+        let batch = emdr_make_one_batch(1u64, world_mirror.MEM1_FLAG_BEGIN_TICK_CLEAR)
+        assert dual_ring_push(addr, batch.view_of())
+        emdr_check_rejected(mut b, addr, len, 0u32)
+        assert b.entity_mirror_rx_buf.cap() == 0u64 && b.port_mirror_rx_buf.cap() == 0u64
+        assert rt_drain_entity_mirror_ring_with_scratch(mut b.world_mirror, mut b.entity_mirror_rx_buf, addr, len, 1u32, true) == 1u32
+        let chest = emdr_chest(54u64)
+        assert dual_ring_push(addr, chest.view_of())
+        assert rt_sync_port_mirror_into(
+            mut b.world_mirror.ports, mut b.port_filter, mut b.port_mirror_rx_buf, mut b.port_mirror_slot_scratch,
+            addr, len, 0u64,
+        ) == 1u32
+        rt_slot_put<HostBridge>(bh, move b)
+        let core = rt_slot_take<RuntimeCore>(ch)
+        assert dual_ring_push(addr, batch.view_of())
+        assert rt_drain_entity_mirror_ring_with_scratch(mut core.world_mirror, mut core.entity_mirror_rx_buf, addr, len, 1u32, true) == 1u32
+        ps_teardown_for_full_swap(mut core)
+        assert core.entity_mirror_rx_buf.len() == world_mirror.MEM1_MAX_BATCH_BYTES
+        rt_slot_put<RuntimeCore>(ch, move core)
+        let warm = rt_slot_take<HostBridge>(bh)
+        assert warm.entity_mirror_rx_buf.len() == world_mirror.MEM1_MAX_BATCH_BYTES
+        assert warm.port_mirror_rx_buf.len() == chest.len() && warm.port_mirror_slot_scratch.len() == 54u64
+        rt_slot_put<HostBridge>(bh, move warm)
+        rt_shutdown()
+        let closed = rt_slot_take<HostBridge>(bh)
+        assert closed.entity_mirror_rx_buf.cap() == 0u64
+        assert closed.port_mirror_rx_buf.cap() == 0u64 && closed.port_mirror_slot_scratch.cap() == 0u64
+        rt_slot_put<HostBridge>(bh, move closed)
+        let end = rt_slot_take<RuntimeCore>(ch)
+        assert end.entity_mirror_rx_buf.cap() == 0u64
+        rt_slot_put<RuntimeCore>(ch, move end)
+
+        // Public wrapper allocates nothing when discarding short (<16 B) or oversized (>64 KiB) records.
+        let big_ring = lt_alloc_ring(131072u64)
+        defer RtC.mrt_free(big_ring)
+        let big_len = dual_ring_total_bytes(131072u64)
+        let wm_inv = world_mirror.WorldMirror.new()
+        let short_rec: [u8; 15] = [0u8; 15]
+        let over_rec = Vec.filled<u8>(world_mirror.MEM1_MAX_BATCH_BYTES + 1u64, 0u8)
+        assert dual_ring_push(big_ring, short_rec)
+        assert dual_ring_push(big_ring, over_rec.view_of())
+        emdr_public_invalid_only_zero_alloc(mut wm_inv, big_ring, big_len)
+        assert dual_ring_peek_len(big_ring) == DUAL_RING_EMPTY
+    }
+}
