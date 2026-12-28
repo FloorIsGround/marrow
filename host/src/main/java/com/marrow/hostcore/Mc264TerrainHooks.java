@@ -1302,17 +1302,54 @@ public final class Mc264TerrainHooks {
         return out;
     }
 
+    private static boolean hasMethodInvoke(
+        ClassModel model,
+        String methodName,
+        String methodDesc,
+        String ownerInternal,
+        String targetName
+    ) {
+        for (MethodModel mm : model.methods()) {
+            if (mm.code().isEmpty()
+                || !methodName.equals(mm.methodName().stringValue())
+                || !methodDesc.equals(mm.methodType().stringValue())) {
+                continue;
+            }
+            for (CodeElement el : mm.code().orElseThrow()) {
+                if (el instanceof InvokeInstruction inv
+                    && ownerInternal.equals(inv.owner().asInternalName())
+                    && targetName.equals(inv.name().stringValue())) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private static byte[] patchSectionCompiler(ClassFile cf, ClassModel model) {
-        ClassDesc cdSelf = ClassDesc.ofInternalName(CLS_SECTION_COMPILER);
-        ClassDesc cdBlockModelSet = ClassDesc.ofInternalName("net/minecraft/client/renderer/block/BlockStateModelSet");
-        ClassDesc cdFluidSet = ClassDesc.ofInternalName("net/minecraft/client/renderer/block/FluidStateModelSet");
-        ClassDesc cdBlockColors = ClassDesc.ofInternalName("net/minecraft/client/color/block/BlockColors");
-        String resultsInternal = "net/minecraft/client/renderer/chunk/SectionCompiler$Results";
         String compileDesc = "(Lnet/minecraft/core/SectionPos;"
             + "Lnet/minecraft/client/renderer/chunk/RenderSectionRegion;"
             + "Lcom/mojang/blaze3d/vertex/VertexSorting;"
             + "Lnet/minecraft/client/renderer/SectionBufferBuilderPack;)"
             + "Lnet/minecraft/client/renderer/chunk/SectionCompiler$Results;";
+        if (hasMethodInvoke(model, "compile", compileDesc, ACCEL, "tryCompileSectionFast")) {
+            return null;
+        }
+        require(hasInstanceField(model, "ambientOcclusion", "Z"),
+            CLS_SECTION_COMPILER, "field ambientOcclusion");
+        require(hasInstanceField(model, "cutoutLeaves", "Z"),
+            CLS_SECTION_COMPILER, "field cutoutLeaves");
+        require(hasInstanceField(model, "blockModelSet", "Lnet/minecraft/client/renderer/block/BlockStateModelSet;"),
+            CLS_SECTION_COMPILER, "field blockModelSet");
+        require(hasInstanceField(model, "fluidModelSet", "Lnet/minecraft/client/renderer/block/FluidStateModelSet;"),
+            CLS_SECTION_COMPILER, "field fluidModelSet");
+        require(hasInstanceField(model, "blockColors", "Lnet/minecraft/client/color/block/BlockColors;"),
+            CLS_SECTION_COMPILER, "field blockColors");
+        ClassDesc cdSelf = ClassDesc.ofInternalName(CLS_SECTION_COMPILER);
+        ClassDesc cdBlockModelSet = ClassDesc.ofInternalName("net/minecraft/client/renderer/block/BlockStateModelSet");
+        ClassDesc cdFluidSet = ClassDesc.ofInternalName("net/minecraft/client/renderer/block/FluidStateModelSet");
+        ClassDesc cdBlockColors = ClassDesc.ofInternalName("net/minecraft/client/color/block/BlockColors");
+        String resultsInternal = "net/minecraft/client/renderer/chunk/SectionCompiler$Results";
         String fluidTessDesc = "(Lnet/minecraft/client/renderer/block/BlockAndTintGetter;"
             + "Lnet/minecraft/core/BlockPos;"
             + "Lnet/minecraft/client/renderer/block/FluidRenderer$Output;"
@@ -1436,6 +1473,17 @@ public final class Mc264TerrainHooks {
     }
 
     private static byte[] patchRenderSectionRegion(ClassFile cf, ClassModel model) {
+        if (hasInterface(model, "com/marrow/hostcore/Mc264TerrainHooks$RegionAccess")) {
+            return null;
+        }
+        require(hasInstanceField(model, "minSectionX", "I"),
+            CLS_RENDER_SECTION_REGION, "field minSectionX");
+        require(hasInstanceField(model, "minSectionY", "I"),
+            CLS_RENDER_SECTION_REGION, "field minSectionY");
+        require(hasInstanceField(model, "minSectionZ", "I"),
+            CLS_RENDER_SECTION_REGION, "field minSectionZ");
+        require(hasInstanceField(model, "sections", "[Lnet/minecraft/client/renderer/chunk/SectionCopy;"),
+            CLS_RENDER_SECTION_REGION, "field sections");
         ClassDesc cdSelf = ClassDesc.ofInternalName(CLS_RENDER_SECTION_REGION);
         ClassDesc cdSections = ClassDesc.ofDescriptor("[Lnet/minecraft/client/renderer/chunk/SectionCopy;");
         String getStateDesc = "(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/state/BlockState;";
@@ -1446,7 +1494,6 @@ public final class Mc264TerrainHooks {
         MethodTypeDesc tryGetFluidDesc = MethodTypeDesc.ofDescriptor(
             "(Ljava/lang/Object;Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/material/FluidState;"
         );
-        boolean already = hasInterface(model, "com/marrow/hostcore/Mc264TerrainHooks$RegionAccess");
         boolean[] sawIfaces = { false };
         boolean[] matched = new boolean[2];
         byte[] out = cf.transformClass(model, new ClassTransform() {
@@ -1525,45 +1572,43 @@ public final class Mc264TerrainHooks {
                 if (!sawIfaces[0]) {
                     cb.withInterfaceSymbols(CD_REGION_ACCESS);
                 }
-                if (!already) {
-                    cb.withField(FIELD_REGION_CACHE, ConstantDescs.CD_Object, ClassFile.ACC_PUBLIC);
-                    cb.withMethodBody("marrow$minSectionX", MethodTypeDesc.of(ConstantDescs.CD_int), ClassFile.ACC_PUBLIC, code -> {
+                cb.withField(FIELD_REGION_CACHE, ConstantDescs.CD_Object, ClassFile.ACC_PUBLIC);
+                cb.withMethodBody("marrow$minSectionX", MethodTypeDesc.of(ConstantDescs.CD_int), ClassFile.ACC_PUBLIC, code -> {
+                    code.aload(0);
+                    code.getfield(cdSelf, "minSectionX", ConstantDescs.CD_int);
+                    code.ireturn();
+                });
+                cb.withMethodBody("marrow$minSectionY", MethodTypeDesc.of(ConstantDescs.CD_int), ClassFile.ACC_PUBLIC, code -> {
+                    code.aload(0);
+                    code.getfield(cdSelf, "minSectionY", ConstantDescs.CD_int);
+                    code.ireturn();
+                });
+                cb.withMethodBody("marrow$minSectionZ", MethodTypeDesc.of(ConstantDescs.CD_int), ClassFile.ACC_PUBLIC, code -> {
+                    code.aload(0);
+                    code.getfield(cdSelf, "minSectionZ", ConstantDescs.CD_int);
+                    code.ireturn();
+                });
+                cb.withMethodBody("marrow$sections", MethodTypeDesc.ofDescriptor("()[Ljava/lang/Object;"), ClassFile.ACC_PUBLIC, code -> {
+                    code.aload(0);
+                    code.getfield(cdSelf, "sections", cdSections);
+                    code.areturn();
+                });
+                cb.withMethodBody("marrow$getRegionCache", MethodTypeDesc.of(ConstantDescs.CD_Object), ClassFile.ACC_PUBLIC, code -> {
+                    code.aload(0);
+                    code.getfield(cdSelf, FIELD_REGION_CACHE, ConstantDescs.CD_Object);
+                    code.areturn();
+                });
+                cb.withMethodBody(
+                    "marrow$setRegionCache",
+                    MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_Object),
+                    ClassFile.ACC_PUBLIC,
+                    code -> {
                         code.aload(0);
-                        code.getfield(cdSelf, "minSectionX", ConstantDescs.CD_int);
-                        code.ireturn();
-                    });
-                    cb.withMethodBody("marrow$minSectionY", MethodTypeDesc.of(ConstantDescs.CD_int), ClassFile.ACC_PUBLIC, code -> {
-                        code.aload(0);
-                        code.getfield(cdSelf, "minSectionY", ConstantDescs.CD_int);
-                        code.ireturn();
-                    });
-                    cb.withMethodBody("marrow$minSectionZ", MethodTypeDesc.of(ConstantDescs.CD_int), ClassFile.ACC_PUBLIC, code -> {
-                        code.aload(0);
-                        code.getfield(cdSelf, "minSectionZ", ConstantDescs.CD_int);
-                        code.ireturn();
-                    });
-                    cb.withMethodBody("marrow$sections", MethodTypeDesc.ofDescriptor("()[Ljava/lang/Object;"), ClassFile.ACC_PUBLIC, code -> {
-                        code.aload(0);
-                        code.getfield(cdSelf, "sections", cdSections);
-                        code.areturn();
-                    });
-                    cb.withMethodBody("marrow$getRegionCache", MethodTypeDesc.of(ConstantDescs.CD_Object), ClassFile.ACC_PUBLIC, code -> {
-                        code.aload(0);
-                        code.getfield(cdSelf, FIELD_REGION_CACHE, ConstantDescs.CD_Object);
-                        code.areturn();
-                    });
-                    cb.withMethodBody(
-                        "marrow$setRegionCache",
-                        MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_Object),
-                        ClassFile.ACC_PUBLIC,
-                        code -> {
-                            code.aload(0);
-                            code.aload(1);
-                            code.putfield(cdSelf, FIELD_REGION_CACHE, ConstantDescs.CD_Object);
-                            code.return_();
-                        }
-                    );
-                }
+                        code.aload(1);
+                        code.putfield(cdSelf, FIELD_REGION_CACHE, ConstantDescs.CD_Object);
+                        code.return_();
+                    }
+                );
             }
         });
         require(matched[0], CLS_RENDER_SECTION_REGION, "getBlockState");
@@ -1572,11 +1617,17 @@ public final class Mc264TerrainHooks {
     }
 
     private static byte[] patchSectionCopy(ClassFile cf, ClassModel model) {
+        if (hasInterface(model, "com/marrow/hostcore/Mc264TerrainHooks$SectionCopyAccess")) {
+            return null;
+        }
+        require(hasInstanceField(model, "section", "Lnet/minecraft/world/level/chunk/PalettedContainer;"),
+            CLS_SECTION_COPY, "field section");
+        require(hasInstanceField(model, "blockEntities", "Ljava/util/Map;"),
+            CLS_SECTION_COPY, "field blockEntities");
         ClassDesc cdSelf = ClassDesc.ofInternalName(CLS_SECTION_COPY);
         ClassDesc cdPalette = ClassDesc.ofInternalName("net/minecraft/world/level/chunk/PalettedContainer");
         ClassDesc cdMap = ClassDesc.ofInternalName("java/util/Map");
         String copyDesc = "(Ljava/util/Map;)Lcom/google/common/collect/ImmutableMap;";
-        boolean already = hasInterface(model, "com/marrow/hostcore/Mc264TerrainHooks$SectionCopyAccess");
         boolean[] sawIfaces = { false };
         boolean[] matched = { false };
         byte[] out = cf.transformClass(model, new ClassTransform() {
@@ -1608,18 +1659,16 @@ public final class Mc264TerrainHooks {
                 if (!sawIfaces[0]) {
                     cb.withInterfaceSymbols(CD_SECTION_COPY_ACCESS);
                 }
-                if (!already) {
-                    cb.withMethodBody("marrow$section", MethodTypeDesc.of(ConstantDescs.CD_Object), ClassFile.ACC_PUBLIC, code -> {
-                        code.aload(0);
-                        code.getfield(cdSelf, "section", cdPalette);
-                        code.areturn();
-                    });
-                    cb.withMethodBody("marrow$blockEntities", MethodTypeDesc.of(ConstantDescs.CD_Object), ClassFile.ACC_PUBLIC, code -> {
-                        code.aload(0);
-                        code.getfield(cdSelf, "blockEntities", cdMap);
-                        code.areturn();
-                    });
-                }
+                cb.withMethodBody("marrow$section", MethodTypeDesc.of(ConstantDescs.CD_Object), ClassFile.ACC_PUBLIC, code -> {
+                    code.aload(0);
+                    code.getfield(cdSelf, "section", cdPalette);
+                    code.areturn();
+                });
+                cb.withMethodBody("marrow$blockEntities", MethodTypeDesc.of(ConstantDescs.CD_Object), ClassFile.ACC_PUBLIC, code -> {
+                    code.aload(0);
+                    code.getfield(cdSelf, "blockEntities", cdMap);
+                    code.areturn();
+                });
             }
         });
         require(matched[0], CLS_SECTION_COPY, "ImmutableMap.copyOf");
@@ -1627,13 +1676,18 @@ public final class Mc264TerrainHooks {
     }
 
     private static byte[] patchBlockModelLighter(ClassFile cf, ClassModel model) {
-        ClassDesc cdSelf = ClassDesc.ofInternalName(CLS_BLOCK_MODEL_LIGHTER);
-        ClassDesc cdCache = ClassDesc.ofInternalName(CLS_LIGHT_CACHE);
         String prepAoDesc = "(Lnet/minecraft/client/renderer/block/BlockAndTintGetter;"
             + "Lnet/minecraft/world/level/block/state/BlockState;"
             + "Lnet/minecraft/core/BlockPos;"
             + "Lnet/minecraft/client/resources/model/geometry/BakedQuad;"
             + "Lcom/mojang/blaze3d/vertex/QuadInstance;)V";
+        if (hasMethodInvoke(model, "prepareQuadAmbientOcclusion", prepAoDesc, ACCEL, "tryPrepareQuadAoFast")) {
+            return null;
+        }
+        require(hasInstanceField(model, "cache", "Lnet/minecraft/client/renderer/block/BlockModelLighter$Cache;"),
+            CLS_BLOCK_MODEL_LIGHTER, "field cache");
+        ClassDesc cdSelf = ClassDesc.ofInternalName(CLS_BLOCK_MODEL_LIGHTER);
+        ClassDesc cdCache = ClassDesc.ofInternalName(CLS_LIGHT_CACHE);
         MethodTypeDesc tryAoDesc = MethodTypeDesc.ofDescriptor(
             "(Ljava/lang/Object;"
                 + "Lnet/minecraft/client/renderer/block/BlockAndTintGetter;"
@@ -1679,9 +1733,13 @@ public final class Mc264TerrainHooks {
     }
 
     private static byte[] patchWeightedVariants(ClassFile cf, ClassModel model) {
+        if (hasInterface(model, "com/marrow/hostcore/Mc264TerrainHooks$WeightedVariantsAccess")) {
+            return null;
+        }
+        require(hasInstanceField(model, "list", "Lnet/minecraft/util/random/WeightedList;"),
+            CLS_WEIGHTED_VARIANTS, "field list");
         ClassDesc cdSelf = ClassDesc.ofInternalName(CLS_WEIGHTED_VARIANTS);
         ClassDesc cdWeightedList = ClassDesc.ofInternalName("net/minecraft/util/random/WeightedList");
-        boolean already = hasInterface(model, "com/marrow/hostcore/Mc264TerrainHooks$WeightedVariantsAccess");
         boolean[] sawIfaces = { false };
         byte[] out = cf.transformClass(model, new ClassTransform() {
             @Override
@@ -1699,13 +1757,11 @@ public final class Mc264TerrainHooks {
                 if (!sawIfaces[0]) {
                     cb.withInterfaceSymbols(CD_WEIGHTED_VARIANTS_ACCESS);
                 }
-                if (!already) {
-                    cb.withMethodBody("marrow$weightedList", MethodTypeDesc.of(ConstantDescs.CD_Object), ClassFile.ACC_PUBLIC, code -> {
-                        code.aload(0);
-                        code.getfield(cdSelf, "list", cdWeightedList);
-                        code.areturn();
-                    });
-                }
+                cb.withMethodBody("marrow$weightedList", MethodTypeDesc.of(ConstantDescs.CD_Object), ClassFile.ACC_PUBLIC, code -> {
+                    code.aload(0);
+                    code.getfield(cdSelf, "list", cdWeightedList);
+                    code.areturn();
+                });
             }
         });
         return out;

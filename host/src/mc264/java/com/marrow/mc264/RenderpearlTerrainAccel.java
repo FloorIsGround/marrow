@@ -37,6 +37,8 @@ import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
+import java.lang.ref.SoftReference;
+import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -545,8 +547,11 @@ public final class RenderpearlTerrainAccel {
         bumpMeshUploadEpoch();
     }
 
+    private static volatile int compileCacheEpoch;
+
     /** Invalidates cached draw lists and dirty-scan state on level/geometry reset. */
     public static void onLevelReset() {
+        compileCacheEpoch++;
         bumpVisibleSectionsEpoch();
         bumpMeshUploadEpoch();
         bumpDirtyMutationEpoch();
@@ -2966,6 +2971,8 @@ public final class RenderpearlTerrainAccel {
         SectionBufferBuilderPack pack
     ) {
         if (!terrainRebuildEnabled || DISABLE_SECTION_LOOP
+            || sectionPos == null || pack == null
+            || region == null || region.getClass() != RenderSectionRegion.class
             || !(region instanceof RegionAccess ra)) {
             return null;
         }
@@ -2984,9 +2991,11 @@ public final class RenderpearlTerrainAccel {
             return null;
         }
         Object rawCenter = rawSections[centerIdx];
-        if (!(rawCenter instanceof SectionCopy centerCopy) || !(rawCenter instanceof SectionCopyAccess sca)) {
+        if (rawCenter == null || rawCenter.getClass() != SectionCopy.class
+            || !(rawCenter instanceof SectionCopyAccess sca)) {
             return null;
         }
+        SectionCopy centerCopy = (SectionCopy) rawCenter;
 
         CompileContext outerCtx = TL_COMPILE.get();
         CompileContext ctx = outerCtx;
@@ -2995,6 +3004,11 @@ public final class RenderpearlTerrainAccel {
             ctx = new CompileContext();
             TL_COMPILE.set(ctx);
             pushedNestedCtx = true;
+        }
+        int cacheEpoch = compileCacheEpoch;
+        if (ctx.localCacheEpoch != cacheEpoch) {
+            ctx.clearModelCaches();
+            ctx.localCacheEpoch = cacheEpoch;
         }
 
         RegionBlockCache rbc = null;
@@ -3149,10 +3163,12 @@ public final class RenderpearlTerrainAccel {
             if (pooledModelRenderer) {
                 if (!compiledCleanly) {
                     // Discard cached renderer after an unexpected error to guarantee clean state.
-                    ctx.cachedModelRenderer = null;
+                    ctx.cachedModelRendererRef = null;
                 }
                 ctx.modelRendererInUse = false;
             }
+            ctx.paletteSnap[0] = null;
+            ctx.paletteSnap[1] = null;
             if (!compiledCleanly) {
                 ctx.active = false;
                 ctx.lastFluid = null;
@@ -3710,12 +3726,13 @@ public final class RenderpearlTerrainAccel {
     }
 
     private static int getFluidLightFast(
-        RenderSectionRegion region, FastLightCache flc, BlockPos.MutableBlockPos scratchPos,
+        BlockAndTintGetter region, RegionBlockCache rbc, FastLightCache flc, BlockPos.MutableBlockPos scratchPos,
         int x, int y, int z, int idx, BlockState state, BlockState aboveState
     ) {
         int lightSelf;
         int lightAbove;
-        if (flc != null && flc.enabled) {
+        if (flc != null && flc.enabled && flc.anchored && flc.lastGetter == region
+            && flc.baseX == rbc.baseX && flc.baseY == rbc.baseY && flc.baseZ == rbc.baseZ) {
             lightSelf = flc.getLightCoordsAt(region, state, idx, x, y, z, scratchPos);
             lightAbove = flc.getLightCoordsAt(region, aboveState, idx + 400, x, y + 1, z, scratchPos);
         } else {
@@ -3726,7 +3743,7 @@ public final class RenderpearlTerrainAccel {
     }
 
     private static void emitFluidQuad(
-        ChunkSectionLayer layer, CompileOutputs out,
+        ChunkSectionLayer layer, FluidRenderer.Output out,
         float ox, float oy, float oz,
         Vector3fc p0, float u0, float v0,
         Vector3fc p1, float u1, float v1,
@@ -3747,9 +3764,9 @@ public final class RenderpearlTerrainAccel {
         }
     }
 
-    private static void tesselateFluidFast(
+    static void tesselateFluidFast(
         FluidStateModelSet fluidModelSet,
-        RenderSectionRegion region,
+        BlockAndTintGetter region,
         RegionBlockCache rbc,
         FastLightCache flc,
         BlockPos pos,
@@ -3757,7 +3774,7 @@ public final class RenderpearlTerrainAccel {
         int wx, int wy, int wz,
         int lx, int ly, int lz,
         int idx,
-        CompileOutputs out,
+        FluidRenderer.Output out,
         BlockState blockState,
         FluidState fluidState
     ) {
@@ -3823,7 +3840,7 @@ public final class RenderpearlTerrainAccel {
             hSW -= 0.001f;
             hSE -= 0.001f;
             hNE -= 0.001f;
-            selfLight = getFluidLightFast(region, flc, scratchPos, wx, wy, wz, idx, blockState, upState);
+            selfLight = getFluidLightFast(region, rbc, flc, scratchPos, wx, wy, wz, idx, blockState, upState);
             emitFluidUpFace(
                 layer, out, model, region, pos, scratchPos, wx, wy, wz,
                 ox, oy, oz, hNW, hSW, hSE, hNE, tint, cl, selfLight, fluidState
@@ -3832,7 +3849,7 @@ public final class RenderpearlTerrainAccel {
 
         if (renderDown) {
             emitFluidDownFace(
-                layer, out, model, region, flc, scratchPos, wx, wy, wz, idx,
+                layer, out, model, region, rbc, flc, scratchPos, wx, wy, wz, idx,
                 ox, oy, oz, yMin, tint, cl, downState, blockState
             );
         }
@@ -3842,7 +3859,7 @@ public final class RenderpearlTerrainAccel {
         }
         int sideLight = selfLight != -1
             ? selfLight
-            : getFluidLightFast(region, flc, scratchPos, wx, wy, wz, idx, blockState, upState);
+            : getFluidLightFast(region, rbc, flc, scratchPos, wx, wy, wz, idx, blockState, upState);
         emitFluidSideFaces(
             layer, out, model, ox, oy, oz, yMin, hNW, hNE, hSE, hSW, tint, cl, sideLight,
             renderNorth, renderEast, renderSouth, renderWest, northState, eastState, southState, westState
@@ -3850,8 +3867,8 @@ public final class RenderpearlTerrainAccel {
     }
 
     private static void emitFluidUpFace(
-        ChunkSectionLayer layer, CompileOutputs out, FluidModel model,
-        RenderSectionRegion region, BlockPos pos, BlockPos.MutableBlockPos scratchPos,
+        ChunkSectionLayer layer, FluidRenderer.Output out, FluidModel model,
+        BlockAndTintGetter region, BlockPos pos, BlockPos.MutableBlockPos scratchPos,
         int wx, int wy, int wz,
         float ox, float oy, float oz,
         float hNW, float hSW, float hSE, float hNE,
@@ -3896,8 +3913,8 @@ public final class RenderpearlTerrainAccel {
     }
 
     private static void emitFluidDownFace(
-        ChunkSectionLayer layer, CompileOutputs out, FluidModel model,
-        RenderSectionRegion region, FastLightCache flc, BlockPos.MutableBlockPos scratchPos,
+        ChunkSectionLayer layer, FluidRenderer.Output out, FluidModel model,
+        BlockAndTintGetter region, RegionBlockCache rbc, FastLightCache flc, BlockPos.MutableBlockPos scratchPos,
         int wx, int wy, int wz, int idx,
         float ox, float oy, float oz, float yMin,
         int tint, CardinalLighting cl, BlockState downState, BlockState blockState
@@ -3908,7 +3925,7 @@ public final class RenderpearlTerrainAccel {
         float v0 = sprite.getV0();
         float v1 = sprite.getV1();
         int downShade = Math.round(cl.down() * 255.0f) & 0xFF;
-        int downLight = getFluidLightFast(region, flc, scratchPos, wx, wy - 1, wz, idx - 400, downState, blockState);
+        int downLight = getFluidLightFast(region, rbc, flc, scratchPos, wx, wy - 1, wz, idx - 400, downState, blockState);
         emitFluidQuad(
             layer, out, ox, oy, oz,
             new Vector3f(0.0f, yMin, 0.0f), u0, v0,
@@ -3920,7 +3937,7 @@ public final class RenderpearlTerrainAccel {
     }
 
     private static void emitFluidSideFaces(
-        ChunkSectionLayer layer, CompileOutputs out, FluidModel model,
+        ChunkSectionLayer layer, FluidRenderer.Output out, FluidModel model,
         float ox, float oy, float oz, float yMin,
         float hNW, float hNE, float hSE, float hSW,
         int tint, CardinalLighting cl, int sideLight,
@@ -3947,7 +3964,7 @@ public final class RenderpearlTerrainAccel {
     }
 
     private static void emitOneFluidSide(
-        ChunkSectionLayer layer, CompileOutputs out, FluidModel model,
+        ChunkSectionLayer layer, FluidRenderer.Output out, FluidModel model,
         float ox, float oy, float oz,
         float rx1, float rx2, float rz1, float rz2,
         float h1, float h2, float yMin,
@@ -4033,7 +4050,8 @@ public final class RenderpearlTerrainAccel {
             return false;
         }
         FastLightCache flc = (FastLightCache) mh.marrow$getMeta();
-        if (flc == null || !flc.enabled || flc.lastGetter != getter) {
+        if (flc == null || !flc.enabled || !flc.anchored || flc.lastGetter != getter
+            || flc.baseX != rbc.baseX || flc.baseY != rbc.baseY || flc.baseZ != rbc.baseZ) {
             return false;
         }
         int wx = pos.getX();
@@ -4185,7 +4203,8 @@ public final class RenderpearlTerrainAccel {
             } else {
                 centerLight = flc.getLightCoordsAt(getter, state, posIdx, wx, wy, wz, scratch);
             }
-            centerShade = flc.getShadeAt(getter, state, posIdx, wx, wy, wz, scratch);
+            BlockState centerState = rbc.getAt(posIdx, wx, wy, wz);
+            centerShade = flc.getShadeAt(getter, centerState, posIdx, wx, wy, wz, scratch);
         }
 
         float ao0 = (sh3 + sh0 + dSh1 + centerShade) * 0.25f;
@@ -4215,7 +4234,7 @@ public final class RenderpearlTerrainAccel {
     private static final int QUAD_FLAG_CUBIC_ALWAYS = 2;
     private static final int QUAD_FLAG_CUBIC_NEEDS_COLLISION = 4;
 
-    private static int classifyQuadShape(BakedQuad quad) {
+    static int classifyQuadShape(BakedQuad quad) {
         float minX = 32.0f, minY = 32.0f, minZ = 32.0f;
         float maxX = -32.0f, maxY = -32.0f, maxZ = -32.0f;
         for (int i = 0; i < 4; i++) {
@@ -5111,7 +5130,7 @@ public final class RenderpearlTerrainAccel {
         }
     }
 
-    private static final class CompileContext {
+    static final class CompileContext {
         boolean active;
         int originX, originY, originZ;
         long sectionKey;
@@ -5145,18 +5164,19 @@ public final class RenderpearlTerrainAccel {
         final CompileOutputs outputs = new CompileOutputs();
         boolean outputsInUse;
 
-        ModelBlockRenderer cachedModelRenderer;
+        SoftReference<ModelBlockRenderer> cachedModelRendererRef;
         boolean cachedModelAo;
-        BlockColors cachedBlockColors;
+        WeakReference<BlockColors> cachedBlockColorsRef;
         boolean modelRendererInUse;
 
-        FluidRenderer cachedFluidRenderer;
-        FluidStateModelSet cachedFluidModelSet;
+        SoftReference<FluidRenderer> cachedFluidRendererRef;
+        WeakReference<FluidStateModelSet> cachedFluidModelSetRef;
 
         FastLightCache activeLightCache;
 
-        BlockStateModelSet cachedModelSet;
+        WeakReference<BlockStateModelSet> cachedModelSetRef;
         boolean cachedCutoutLeaves;
+        int localCacheEpoch;
         final Reference2ObjectOpenHashMap<BlockState, ModelEntry> modelCache = new Reference2ObjectOpenHashMap<>(128);
         final ArrayList<BlockStateModelPart> scratchParts = new ArrayList<>(4);
         final RandomSource scratchRandom = RandomSource.createThreadLocalInstance(0L);
@@ -5166,22 +5186,38 @@ public final class RenderpearlTerrainAccel {
             quadShapeCache.defaultReturnValue(-1);
         }
 
+        void clearModelCaches() {
+            cachedModelSetRef = null;
+            cachedFluidModelSetRef = null;
+            cachedBlockColorsRef = null;
+            cachedModelRendererRef = null;
+            cachedFluidRendererRef = null;
+            modelCache.clear();
+            quadShapeCache.clear();
+        }
+
         ModelBlockRenderer acquireModelRenderer(boolean ao, BlockColors colors) {
-            if (cachedModelRenderer == null || cachedModelAo != ao || cachedBlockColors != colors) {
-                cachedModelRenderer = new ModelBlockRenderer(ao, true, colors);
+            ModelBlockRenderer cached = cachedModelRendererRef != null ? cachedModelRendererRef.get() : null;
+            BlockColors prevColors = cachedBlockColorsRef != null ? cachedBlockColorsRef.get() : null;
+            if (cached == null || cachedModelAo != ao || prevColors != colors) {
+                cached = new ModelBlockRenderer(ao, true, colors);
+                cachedModelRendererRef = new SoftReference<>(cached);
                 cachedModelAo = ao;
-                cachedBlockColors = colors;
+                cachedBlockColorsRef = new WeakReference<>(colors);
             }
             modelRendererInUse = true;
-            return cachedModelRenderer;
+            return cached;
         }
 
         FluidRenderer getFluidRenderer(FluidStateModelSet fluidModelSet) {
-            if (cachedFluidRenderer == null || cachedFluidModelSet != fluidModelSet) {
-                cachedFluidRenderer = new FluidRenderer(fluidModelSet);
-                cachedFluidModelSet = fluidModelSet;
+            FluidRenderer cached = cachedFluidRendererRef != null ? cachedFluidRendererRef.get() : null;
+            FluidStateModelSet prevSet = cachedFluidModelSetRef != null ? cachedFluidModelSetRef.get() : null;
+            if (cached == null || prevSet != fluidModelSet) {
+                cached = new FluidRenderer(fluidModelSet);
+                cachedFluidRendererRef = new SoftReference<>(cached);
+                cachedFluidModelSetRef = new WeakReference<>(fluidModelSet);
             }
-            return cachedFluidRenderer;
+            return cached;
         }
 
         CompileOutputs acquireOutputs(SectionBufferBuilderPack pack) {
@@ -5191,8 +5227,12 @@ public final class RenderpearlTerrainAccel {
         }
 
         ModelEntry getModelEntry(BlockStateModelSet modelSet, boolean cutoutLeaves, BlockState state) {
-            if (cachedModelSet != modelSet || cachedCutoutLeaves != cutoutLeaves) {
-                cachedModelSet = modelSet;
+            BlockStateModelSet prevSet = cachedModelSetRef != null ? cachedModelSetRef.get() : null;
+            if (prevSet != modelSet || cachedCutoutLeaves != cutoutLeaves) {
+                if (prevSet != modelSet) {
+                    quadShapeCache.clear();
+                }
+                cachedModelSetRef = new WeakReference<>(modelSet);
                 cachedCutoutLeaves = cutoutLeaves;
                 modelCache.clear();
             }
@@ -5203,7 +5243,7 @@ public final class RenderpearlTerrainAccel {
             BlockStateModel model = modelSet.get(state);
             boolean forceOpaque = ModelBlockRenderer.forceOpaque(cutoutLeaves, state);
             boolean isMarrow = state.getBlock() instanceof MarrowBlockBases.MarrowBlockRef;
-            boolean isSingleVariant = model instanceof SingleVariant;
+            boolean isSingleVariant = model != null && model.getClass() == SingleVariant.class;
             boolean noUnculled = !isMarrow && hasNoUnculledQuads(model);
             entry = new ModelEntry(model, forceOpaque, noUnculled, isMarrow, isSingleVariant);
             if (modelCache.size() < 4096) {
@@ -5217,7 +5257,7 @@ public final class RenderpearlTerrainAccel {
             if (model == null) {
                 return false;
             }
-            if (model instanceof SingleVariant) {
+            if (model.getClass() == SingleVariant.class) {
                 scratchParts.clear();
                 try {
                     model.collectParts(scratchRandom, scratchParts);
@@ -5234,7 +5274,7 @@ public final class RenderpearlTerrainAccel {
                     scratchParts.clear();
                 }
             }
-            if (model instanceof WeightedVariants && model instanceof WeightedVariantsAccess wva) {
+            if (model.getClass() == WeightedVariants.class && model instanceof WeightedVariantsAccess wva) {
                 Object rawList = wva.marrow$weightedList();
                 if (!(rawList instanceof WeightedList<?> wl)) {
                     return false;
@@ -5411,13 +5451,13 @@ public final class RenderpearlTerrainAccel {
         }
     }
 
-    private static final class FastLightCache {
+    static final class FastLightCache {
         private static final int DIM = 20;
         private static final int SIZE = DIM * DIM * DIM;
         private static final int FB_MASK = 255;
 
-        private final int[] colorVal = new int[SIZE];
-        private final short[] colorStamp = new short[SIZE];
+        final int[] colorVal = new int[SIZE];
+        final short[] colorStamp = new short[SIZE];
         private final float[] shadeVal = new float[SIZE];
         private final short[] shadeStamp = new short[SIZE];
 
@@ -5429,10 +5469,10 @@ public final class RenderpearlTerrainAccel {
         private final float[] fbShadeVal = new float[FB_MASK + 1];
         private final short[] fbShadeStamp = new short[FB_MASK + 1];
 
-        private short stamp = 1;
-        private boolean anchored;
+        short stamp = 1;
+        boolean anchored;
         boolean enabled;
-        private int baseX, baseY, baseZ;
+        int baseX, baseY, baseZ;
         Object lastGetter;
 
         void reset() {
@@ -5450,7 +5490,7 @@ public final class RenderpearlTerrainAccel {
         }
 
         void anchorForSection(Object getter, int bx, int by, int bz) {
-            if (getter != lastGetter) {
+            if (getter != lastGetter || (anchored && (baseX != bx || baseY != by || baseZ != bz))) {
                 reset();
                 lastGetter = getter;
             }
@@ -5641,16 +5681,12 @@ public final class RenderpearlTerrainAccel {
 
         void bind(SectionBufferBuilderPack p) {
             pack = p;
-            builders[0] = null;
-            builders[1] = null;
-            builders[2] = null;
+            Arrays.fill(builders, null);
         }
 
         void release() {
             pack = null;
-            builders[0] = null;
-            builders[1] = null;
-            builders[2] = null;
+            Arrays.fill(builders, null);
         }
 
         SectionBufferBuilder getOrBegin(ChunkSectionLayer layer) {
@@ -5683,7 +5719,7 @@ public final class RenderpearlTerrainAccel {
      * zero generation-stamp checks on center reads); border positions in {@code [-2..17]} outside
      * {@code [0..15]} populate lazily on first miss.
      */
-    private static final class RegionBlockCache {
+    static final class RegionBlockCache {
         private static final int DIM = 20;
         private static final int SIZE = DIM * DIM * DIM;
         static final int MODE_UNIFORM = 0;
@@ -5789,7 +5825,7 @@ public final class RenderpearlTerrainAccel {
         }
 
         /** Returns 1 if unpacked with non-air, 0 if all-air, -1 to fall back. */
-        private int unpackSimplePalette(Palette<BlockState> pal, SimpleBitStorage sbs) {
+        int unpackSimplePalette(Palette<BlockState> pal, SimpleBitStorage sbs) {
             int bits = sbs.getBits();
             int pSize = pal.getSize();
             if (bits < 1 || bits > 8 || pSize <= 0 || pSize > (1 << bits) || sbs.getSize() != 4096) {
@@ -5837,17 +5873,30 @@ public final class RenderpearlTerrainAccel {
                 Arrays.fill(pfl, 0, pSize, null);
                 return 0;
             }
-            this.palSize = pSize;
-            this.centerMode = MODE_PALETTE;
+            if (pSize < pf.length) {
+                Arrays.fill(pf, pSize, pf.length, (byte) 0);
+            }
             if (bits == 4) {
                 unpackBits4(raw, this.centerIds);
             } else {
                 unpackBitsGeneral(raw, bits, valuesPerLong, this.centerIds);
             }
+            if (pSize < (1 << bits)) {
+                byte[] ids = this.centerIds;
+                for (int i = 0; i < 4096; i++) {
+                    if ((ids[i] & 0xFF) >= pSize) {
+                        Arrays.fill(pt, 0, pSize, null);
+                        Arrays.fill(pfl, 0, pSize, null);
+                        return -1;
+                    }
+                }
+            }
+            this.palSize = pSize;
+            this.centerMode = MODE_PALETTE;
             return 1;
         }
 
-        private static void unpackBits4(long[] raw, byte[] dst) {
+        static void unpackBits4(long[] raw, byte[] dst) {
             for (int w = 0, base = 0; w < 256; w++, base += 16) {
                 long word = raw[w];
                 dst[base]      = (byte) (word & 15L);
@@ -5869,7 +5918,7 @@ public final class RenderpearlTerrainAccel {
             }
         }
 
-        private static void unpackBitsGeneral(long[] raw, int bits, int valuesPerLong, byte[] dst) {
+        static void unpackBitsGeneral(long[] raw, int bits, int valuesPerLong, byte[] dst) {
             int mask = (1 << bits) - 1;
             int wordIdx = 0;
             int rem = 0;
