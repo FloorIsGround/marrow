@@ -6,6 +6,13 @@ import com.marrow.hostcore.Mc264LightAccelHooks.LightEngineBridge;
 import com.marrow.hostcore.Mc264LightAccelHooks.LightStateHolder;
 import com.marrow.hostcore.Mc264LightAccelHooks.LightStorageBridge;
 import com.marrow.hostcore.Mc264LightAccelHooks.SkyStorageMapBridge;
+import com.marrow.hostcore.Mc264WorldgenAccelHooks.PackBridge;
+import net.minecraft.util.BitStorage;
+import net.minecraft.util.SimpleBitStorage;
+import net.minecraft.util.ZeroBitStorage;
+import net.minecraft.world.level.chunk.HashMapPalette;
+import net.minecraft.world.level.chunk.LinearPalette;
+import net.minecraft.world.level.chunk.Palette;
 import com.mojang.datafixers.util.Pair;
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
@@ -114,6 +121,343 @@ public final class LightAccelRuntime {
 
     private static boolean isEmptyShape(BlockState state) {
         return !state.canOcclude() || !state.useShapeForLightOcclusion();
+    }
+
+    private static final ThreadLocal<SkyFillScratch> SKY_FILL = ThreadLocal.withInitial(SkyFillScratch::new);
+
+    public static boolean fillSkyLightSources(int minY, BitStorage heightmap, ChunkAccess chunk) {
+        return fillSkyLightSources(minY, heightmap, chunk, null);
+    }
+
+    // Tests can supply pack bridges independently of the worldgen transformer.
+    static boolean fillSkyLightSources(int minY, BitStorage heightmap, ChunkAccess chunk, PackBridge[] bridges) {
+        if (!LightAccelState.isSkyHeightEnabled() || heightmap == null || chunk == null
+            || heightmap.getSize() != 256) return false;
+        int highest = chunk.getHighestFilledSectionIndex();
+        if (highest == -1) {
+            for (int i = 0; i < 256; i++) heightmap.set(i, 0);
+            return true;
+        }
+        SkyFillScratch sc = SKY_FILL.get();
+        try {
+            Arrays.fill(sc.rowActive, (short) -1);
+            sc.activeCols = 256;
+            for (int idx = highest; idx >= 0 && sc.activeCols > 0; idx--) {
+                LevelChunkSection sec = chunk.getSection(idx);
+                if (sec == null || sec.hasOnlyAir()) {
+                    // Vanilla forgets the upper face without testing the edge against air.
+                    sc.clearComplex();
+                    continue;
+                }
+                int base = chunk.getSectionYFromSectionIndex(idx) << 4;
+                PackBridge bridge = bridges != null ? bridges[idx]
+                    : sec.getStates() instanceof PackBridge pb ? pb : null;
+                if (bridge == null || !sc.packed(bridge, base, minY, heightmap)) {
+                    sc.fallback(sec, base, minY, heightmap);
+                }
+            }
+            if (sc.activeCols > 0) sc.finish(heightmap, 0);
+            return true;
+        } finally {
+            sc.clear();
+        }
+    }
+
+    private static final class SkyFillScratch {
+        private static final byte EMPTY = 1, STOP = 2, COMPLEX = 3;
+        final short[] rowActive = new short[16];
+        final short[] rowComplex = new short[16];
+        final BlockState[] prevComplex = new BlockState[256];
+        final byte[] palClass = new byte[256];
+        final Object[] packPair = new Object[2];
+        final VoxelShape[] down = new VoxelShape[64];
+        final VoxelShape[] up = new VoxelShape[64];
+        final boolean[] result = new boolean[64];
+        long touched;
+        int activeCols;
+        int complexCount;
+
+        void clearComplex() {
+            if (complexCount == 0) return;
+            for (int z = 0; z < 16; z++) {
+                for (int r = rowComplex[z] & 65535; r != 0; r &= r - 1) {
+                    prevComplex[z * 16 + Integer.numberOfTrailingZeros(r)] = null;
+                }
+                rowComplex[z] = 0;
+            }
+            complexCount = 0;
+        }
+
+        void clear() {
+            packPair[0] = packPair[1] = null;
+            clearComplex();
+            while (touched != 0) {
+                int slot = Long.numberOfTrailingZeros(touched);
+                down[slot] = up[slot] = null;
+                touched &= touched - 1;
+            }
+        }
+
+        static byte classify(BlockState state) {
+            return state.getLightDampening() != 0 ? STOP : isEmptyShape(state) ? EMPTY : COMPLEX;
+        }
+
+        boolean occluded(BlockState upper, BlockState lower) {
+            VoxelShape a = upper == null ? Shapes.empty() : LightEngine.getOcclusionShape(upper, Direction.DOWN);
+            VoxelShape b = lower == null ? Shapes.empty() : LightEngine.getOcclusionShape(lower, Direction.UP);
+            VoxelShape blk = Shapes.block();
+            if (a == blk || b == blk) return true;
+            if (a.isEmpty() && b.isEmpty()) return false;
+            int sum = System.identityHashCode(a) + System.identityHashCode(b);
+            int slot = (sum ^ (sum >>> 7)) & 63;
+            VoxelShape ca = down[slot];
+            VoxelShape cb = up[slot];
+            if ((ca == a && cb == b) || (ca == b && cb == a)) {
+                return result[slot];
+            }
+            return occludedMiss(a, b, slot);
+        }
+
+        private boolean occludedMiss(VoxelShape a, VoxelShape b, int slot) {
+            boolean hit = Shapes.faceShapeOccludes(a, b);
+            touched |= 1L << slot;
+            down[slot] = a;
+            up[slot] = b;
+            result[slot] = hit;
+            return hit;
+        }
+
+        void visit(int z, int x, int height, BitStorage map, byte kind, BlockState lower) {
+            int col = (z << 4) | x;
+            BlockState upper = prevComplex[col];
+            if (kind == EMPTY && upper == null) return;
+            if (kind == STOP || occluded(upper, lower)) {
+                map.set(col, height);
+                rowActive[z] = (short) (rowActive[z] & ~(1 << x));
+                activeCols--;
+                lower = null;
+            }
+            if (upper == null && lower != null) {
+                rowComplex[z] = (short) (rowComplex[z] | (1 << x));
+                complexCount++;
+            } else if (upper != null && lower == null) {
+                rowComplex[z] = (short) (rowComplex[z] & ~(1 << x));
+                complexCount--;
+            }
+            prevComplex[col] = lower;
+        }
+
+        void finish(BitStorage map, int height) {
+            for (int z = 0; z < 16; z++) {
+                int zBase = z << 4;
+                for (int r = rowActive[z] & 65535; r != 0; r &= r - 1) {
+                    map.set(zBase | Integer.numberOfTrailingZeros(r), height);
+                }
+            }
+            activeCols = 0;
+        }
+
+        void uniform(BlockState state, byte kind, int base, int minY, BitStorage map) {
+            if (kind == STOP) {
+                finish(map, Math.max(base + 16, minY) - minY);
+                return;
+            }
+            if (kind == EMPTY && complexCount == 0) return;
+            // After the second layer every remaining edge repeats the same pair.
+            for (int y = 16; y >= (kind == EMPTY ? 16 : 15) && activeCols > 0; y--) {
+                int height = Math.max(base + y, minY) - minY;
+                for (int z = 0; z < 16; z++) {
+                    int mask = kind == EMPTY ? rowComplex[z] : rowActive[z];
+                    for (int r = mask & 65535; r != 0; r &= r - 1) {
+                        visit(z, Integer.numberOfTrailingZeros(r), height, map, kind, state);
+                    }
+                }
+            }
+        }
+
+        boolean packed(PackBridge bridge, int base, int minY, BitStorage map) {
+            bridge.marrow$readPackData(packPair);
+            if (!(packPair[0] instanceof Palette<?> pal)) return false;
+            if (packPair[1] instanceof ZeroBitStorage) {
+                BlockState state = (BlockState) pal.valueFor(0);
+                byte kind = classify(state);
+                uniform(kind == COMPLEX ? state : null, kind, base, minY, map);
+                return true;
+            }
+            if (!(packPair[1] instanceof SimpleBitStorage bits) || bits.getSize() != 4096
+                || !(pal instanceof LinearPalette<?> || pal instanceof HashMapPalette<?>)) return false;
+            int size = pal.getSize();
+            if (size < 1 || size > 256) return false;
+            if (size <= 16) {
+                boolean empty = true;
+                for (int i = 0; i < size; i++) {
+                    palClass[i] = classify((BlockState) pal.valueFor(i));
+                    empty &= palClass[i] == EMPTY;
+                }
+                if (empty) {
+                    uniform(null, EMPTY, base, minY, map);
+                    return true;
+                }
+                long[] raw = bits.getRaw();
+                if (bits.getBits() == 4 && raw != null && raw.length == 256) {
+                    scanFour(raw, pal, size, base, minY, map);
+                    return true;
+                }
+            } else {
+                Arrays.fill(palClass, 0, size, (byte) 0);
+            }
+            scanBits(bits, pal, size, base, minY, map);
+            return true;
+        }
+
+        private void finishRow(int z, int r, int height, BitStorage map) {
+            int zBase = z << 4;
+            int cx = rowComplex[z] & 65535;
+            if (cx != 0) {
+                for (int m = cx; m != 0; m &= m - 1) {
+                    prevComplex[zBase | Integer.numberOfTrailingZeros(m)] = null;
+                }
+                complexCount -= Integer.bitCount(cx);
+                rowComplex[z] = 0;
+            }
+            for (int m = r; m != 0; m &= m - 1) {
+                map.set(zBase | Integer.numberOfTrailingZeros(m), height);
+            }
+            rowActive[z] = 0;
+            activeCols -= Integer.bitCount(r);
+        }
+
+        void scanFour(long[] raw, Palette<?> pal, int size, int base, int minY, BitStorage map) {
+            byte p0 = palClass[0];
+            for (int y = 15; y >= 0 && activeCols > 0; y--) {
+                int height = Math.max(base + y + 1, minY) - minY;
+                int rowBase = y << 4;
+                for (int z = 0; z < 16; z++) {
+                    int r = rowActive[z] & 65535;
+                    if (r == 0) continue;
+                    long word = raw[rowBase | z];
+                    int rc = rowComplex[z] & 65535;
+                    if (word == 0L) {
+                        if (p0 == EMPTY && rc == 0) continue;
+                        if (p0 == STOP) {
+                            finishRow(z, r, height, map);
+                            continue;
+                        }
+                    }
+                    int zBase = z << 4;
+                    if (rc == 0) {
+                        int nextR = r;
+                        for (int m = r; m != 0; m &= m - 1) {
+                            int x = Integer.numberOfTrailingZeros(m);
+                            int id = (int) (word >>> (x << 2)) & 15;
+                            if (id >= size) continue;
+                            byte kind = palClass[id];
+                            if (kind == EMPTY) continue;
+                            if (kind == STOP) {
+                                map.set(zBase | x, height);
+                                nextR &= ~(1 << x);
+                                activeCols--;
+                            } else {
+                                rowActive[z] = (short) nextR;
+                                visit(z, x, height, map, COMPLEX, (BlockState) pal.valueFor(id));
+                                nextR = rowActive[z] & 65535;
+                            }
+                        }
+                        if (nextR != r) rowActive[z] = (short) nextR;
+                    } else {
+                        for (int m = r; m != 0; m &= m - 1) {
+                            int x = Integer.numberOfTrailingZeros(m);
+                            int id = (int) (word >>> (x << 2)) & 15;
+                            if (id >= size) continue;
+                            byte kind = palClass[id];
+                            visit(z, x, height, map, kind, kind == COMPLEX ? (BlockState) pal.valueFor(id) : null);
+                        }
+                    }
+                }
+            }
+        }
+
+        void scanBits(SimpleBitStorage bits, Palette<?> pal, int size, int base, int minY, BitStorage map) {
+            for (int y = 15; y >= 0 && activeCols > 0; y--) {
+                int height = Math.max(base + y + 1, minY) - minY;
+                int yBase = y << 8;
+                for (int z = 0; z < 16; z++) {
+                    int r = rowActive[z] & 65535;
+                    if (r == 0) continue;
+                    int zBase = z << 4;
+                    int yzBase = yBase | zBase;
+                    if (rowComplex[z] == 0) {
+                        int nextR = r;
+                        for (int m = r; m != 0; m &= m - 1) {
+                            int x = Integer.numberOfTrailingZeros(m);
+                            int id = bits.get(yzBase | x);
+                            if (id < 0 || id >= size) continue;
+                            byte kind = palClass[id];
+                            if (kind == 0) palClass[id] = kind = classify((BlockState) pal.valueFor(id));
+                            if (kind == EMPTY) continue;
+                            if (kind == STOP) {
+                                map.set(zBase | x, height);
+                                nextR &= ~(1 << x);
+                                activeCols--;
+                            } else {
+                                rowActive[z] = (short) nextR;
+                                visit(z, x, height, map, COMPLEX, (BlockState) pal.valueFor(id));
+                                nextR = rowActive[z] & 65535;
+                            }
+                        }
+                        if (nextR != r) rowActive[z] = (short) nextR;
+                    } else {
+                        for (int m = r; m != 0; m &= m - 1) {
+                            int x = Integer.numberOfTrailingZeros(m);
+                            int id = bits.get(yzBase | x);
+                            if (id < 0 || id >= size) continue;
+                            byte kind = palClass[id];
+                            if (kind == 0) palClass[id] = kind = classify((BlockState) pal.valueFor(id));
+                            visit(z, x, height, map, kind, kind == COMPLEX ? (BlockState) pal.valueFor(id) : null);
+                        }
+                    }
+                }
+            }
+        }
+
+        void fallback(LevelChunkSection sec, int base, int minY, BitStorage map) {
+            BlockState air = BlockHolder.AIR;
+            for (int y = 15; y >= 0 && activeCols > 0; y--) {
+                int height = Math.max(base + y + 1, minY) - minY;
+                for (int z = 0; z < 16; z++) {
+                    int r = rowActive[z] & 65535;
+                    if (r == 0) continue;
+                    int zBase = z << 4;
+                    if (rowComplex[z] == 0) {
+                        int nextR = r;
+                        for (int m = r; m != 0; m &= m - 1) {
+                            int x = Integer.numberOfTrailingZeros(m);
+                            BlockState state = sec.getBlockState(x, y, z);
+                            if (state == air) continue;
+                            byte kind = classify(state);
+                            if (kind == EMPTY) continue;
+                            if (kind == STOP) {
+                                map.set(zBase | x, height);
+                                nextR &= ~(1 << x);
+                                activeCols--;
+                            } else {
+                                rowActive[z] = (short) nextR;
+                                visit(z, x, height, map, COMPLEX, state);
+                                nextR = rowActive[z] & 65535;
+                            }
+                        }
+                        if (nextR != r) rowActive[z] = (short) nextR;
+                    } else {
+                        for (int m = r; m != 0; m &= m - 1) {
+                            int x = Integer.numberOfTrailingZeros(m);
+                            BlockState state = sec.getBlockState(x, y, z);
+                            byte kind = state == air ? EMPTY : classify(state);
+                            visit(z, x, height, map, kind, kind == COMPLEX ? state : null);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private static boolean isSkyEdgeOccluded(BlockState upper, BlockState lower) {
@@ -907,6 +1251,8 @@ public final class LightAccelRuntime {
         static final int SEC_CACHE_MASK = SEC_CACHE_SIZE - 1;
         static final int CHUNK_CACHE_SIZE = 64;
         static final int CHUNK_CACHE_MASK = CHUNK_CACHE_SIZE - 1;
+        private static final int OCC_CACHE_SIZE = 64;
+        private static final int OCC_CACHE_MASK = OCC_CACHE_SIZE - 1;
         private static final int INITIAL_QUEUE_CAP = 2048;
         private static final int MAX_RETAINED_QUEUE_CAP = 524_288;
         private static final long[] EMPTY_Q = new long[0];
@@ -920,8 +1266,12 @@ public final class LightAccelRuntime {
 
         final long[] chkKey = new long[CHUNK_CACHE_SIZE];
         final LightChunk[] chkVal = new LightChunk[CHUNK_CACHE_SIZE];
+        VoxelShape[] occA;
+        VoxelShape[] occB;
+        byte[] occVal;
         long secUsedMask;
         long chkUsedMask;
+        long occUsedMask;
 
         long[] decQ = EMPTY_Q;
         int decH;
@@ -969,6 +1319,17 @@ public final class LightAccelRuntime {
                     cm &= cm - 1L;
                     chkKey[s] = Long.MIN_VALUE;
                     chkVal[s] = null;
+                }
+            }
+            long om = occUsedMask;
+            if (om != 0L) {
+                occUsedMask = 0L;
+                while (om != 0L) {
+                    int s = Long.numberOfTrailingZeros(om);
+                    om &= om - 1L;
+                    occA[s] = null;
+                    occB[s] = null;
+                    occVal[s] = 0;
                 }
             }
             lastAffectedSec = Long.MIN_VALUE;
@@ -1123,6 +1484,45 @@ public final class LightAccelRuntime {
             secBlk[s] = bs;
             secBlkLoaded[s] = true;
             return bs;
+        }
+
+        boolean faceShapeOccludes(VoxelShape s1, VoxelShape s2) {
+            VoxelShape blk = Shapes.block();
+            if (s1 == blk || s2 == blk) {
+                return true;
+            }
+            if (s1.isEmpty() && s2.isEmpty()) {
+                return false;
+            }
+            return faceShapeOccludesCached(s1, s2);
+        }
+
+        private boolean faceShapeOccludesCached(VoxelShape s1, VoxelShape s2) {
+            int sum = System.identityHashCode(s1) + System.identityHashCode(s2);
+            int slot = (sum ^ (sum >>> 7)) & OCC_CACHE_MASK;
+            VoxelShape[] aArr = occA;
+            if (aArr != null) {
+                VoxelShape a = aArr[slot];
+                VoxelShape b = occB[slot];
+                if ((a == s1 && b == s2) || (a == s2 && b == s1)) {
+                    return occVal[slot] == 2;
+                }
+            }
+            return faceShapeOccludesMiss(s1, s2, slot);
+        }
+
+        private boolean faceShapeOccludesMiss(VoxelShape s1, VoxelShape s2, int slot) {
+            boolean res = Shapes.faceShapeOccludes(s1, s2);
+            if (occA == null) {
+                occA = new VoxelShape[OCC_CACHE_SIZE];
+                occB = new VoxelShape[OCC_CACHE_SIZE];
+                occVal = new byte[OCC_CACHE_SIZE];
+            }
+            occA[slot] = s1;
+            occB[slot] = s2;
+            occVal[slot] = res ? (byte) 2 : (byte) 1;
+            occUsedMask |= (1L << slot);
+            return res;
         }
 
         BlockState getBlockState(
@@ -1508,7 +1908,7 @@ public final class LightAccelRuntime {
                                 ? air
                                 : sc.getBlockState(chunkSrc, ps, psx, psy, psz, px, py, pz, air, bedrock);
                         }
-                        if (Shapes.faceShapeOccludes(
+                        if (sc.faceShapeOccludes(
                             LightEngine.getOcclusionShape(fromState, dirs[d]),
                             LightEngine.getOcclusionShape(nSt, oppDirs[d]))) {
                             continue;
@@ -2087,7 +2487,7 @@ public final class LightAccelRuntime {
                                 ? air
                                 : sc.getBlockState(chunkSrc, ps, psx, psy, psz, px, py, pz, air, bedrock);
                         }
-                        if (Shapes.faceShapeOccludes(
+                        if (sc.faceShapeOccludes(
                             LightEngine.getOcclusionShape(fromState, dirs[d]),
                             LightEngine.getOcclusionShape(nSt, oppDirs[d]))) {
                             continue;

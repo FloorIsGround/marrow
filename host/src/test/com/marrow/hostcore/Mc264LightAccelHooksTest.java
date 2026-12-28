@@ -174,6 +174,7 @@ public final class Mc264LightAccelHooksTest {
         }
         for (String sig : List.of(
             "propagateSkyLightSources(Lnet/minecraft/world/level/lighting/SkyLightEngine;Lnet/minecraft/world/level/ChunkPos;Lnet/minecraft/world/level/lighting/ChunkSkyLightSources;)Z",
+            "fillSkyLightSources(ILnet/minecraft/util/BitStorage;Lnet/minecraft/world/level/chunk/ChunkAccess;)Z",
             "findLowestSourceBelow(ILnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)I",
             "onDataLayerMapInit(Lnet/minecraft/world/level/lighting/DataLayerStorageMap;Lit/unimi/dsi/fastutil/longs/Long2ObjectOpenHashMap;)V",
             "markSkyTopSectionsDirty(Lnet/minecraft/world/level/lighting/SkyLightSectionStorage;)V",
@@ -261,6 +262,12 @@ public final class Mc264LightAccelHooksTest {
 
                     ClassModel pm = verifier.parse(patched);
                     switch (internal) {
+                        case Mc264LightAccelHooks.CLS_CHUNK_SKY_LIGHT_SOURCES ->
+                            check(pm.methods().stream().filter(m -> m.methodName().equalsString("fillFrom"))
+                                .flatMap(m -> m.code().orElseThrow().elementStream())
+                                .anyMatch(e -> e instanceof java.lang.classfile.instruction.InvokeInstruction i
+                                    && i.owner().asInternalName().equals(Mc264LightAccelHooks.RUNTIME)
+                                    && i.name().equalsString("fillSkyLightSources")), "fillFrom invokes sky fill hook");
                         case Mc264LightAccelHooks.CLS_THREADED_LIGHT_ENGINE -> {
                             check(hasInterface(pm, Mc264LightAccelHooks.STATE_HOLDER_INTERNAL), "TLLE implements LightStateHolder");
                             check(hasVolatileField(pm, "marrow$lightState"), "marrow$lightState is volatile");

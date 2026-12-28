@@ -473,42 +473,77 @@ public final class Mc264LightAccelHooks {
     private static byte[] patchChunkSkyLightSources(byte[] classBytes, ClassHierarchyResolver resolver) {
         ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolver));
         ClassModel model = cf.parse(classBytes);
-        if (methodInvokes(model, "findLowestSourceBelow", DESC_FIND_LOWEST_BELOW, RUNTIME, "findLowestSourceBelow")) {
-            return null;
-        }
+        String fillDesc = "(" + D_CHUNK_ACCESS + ")V";
+        boolean below = methodInvokes(model, "findLowestSourceBelow", DESC_FIND_LOWEST_BELOW,
+            RUNTIME, "findLowestSourceBelow");
+        boolean fill = methodInvokes(model, "fillFrom", fillDesc, RUNTIME, "fillSkyLightSources");
+        if (below && fill) return null;
+        ClassDesc storage = ClassDesc.of("net.minecraft.util.BitStorage");
+        require(model.fields().stream().anyMatch(f -> f.fieldName().equalsString("minY")
+            && f.fieldTypeSymbol().equals(ConstantDescs.CD_int) && (f.flags().flagsMask() & ClassFile.ACC_STATIC) == 0),
+            CLS_CHUNK_SKY_LIGHT_SOURCES, "minY");
+        require(model.fields().stream().anyMatch(f -> f.fieldName().equalsString("heightmap")
+            && f.fieldTypeSymbol().equals(storage) && (f.flags().flagsMask() & ClassFile.ACC_STATIC) == 0),
+            CLS_CHUNK_SKY_LIGHT_SOURCES, "heightmap");
         ClassDesc self = ClassDesc.ofInternalName(CLS_CHUNK_SKY_LIGHT_SOURCES);
         MethodTypeDesc hookDesc = MethodTypeDesc.ofDescriptor(
             "(I" + D_BLOCK_GETTER + D_BLOCK_POS + D_BLOCK_STATE + ")I"
         );
-        boolean[] matched = { false };
-        byte[] out = cf.transformClass(model, ClassTransform.transformingMethods(
-            mm -> "findLowestSourceBelow".equals(mm.methodName().stringValue())
-                && DESC_FIND_LOWEST_BELOW.equals(mm.methodType().stringValue()),
-            MethodTransform.transformingCode(new CodeTransform() {
-                @Override
-                public void atStart(CodeBuilder code) {
-                    matched[0] = true;
-                    code.aload(0);
-                    code.getfield(self, "minY", ConstantDescs.CD_int);
-                    code.aload(1);
-                    code.aload(2);
-                    code.aload(3);
-                    code.invokestatic(CD_RUNTIME, "findLowestSourceBelow", hookDesc);
-                    code.dup();
-                    code.loadConstant(Integer.MIN_VALUE);
-                    Label fallthrough = code.newLabel();
-                    code.if_icmpeq(fallthrough);
-                    code.ireturn();
-                    code.labelBinding(fallthrough);
-                    code.pop();
-                }
+        boolean[] matched = { below, fill };
+        MethodTransform belowTransform = MethodTransform.transformingCode(new CodeTransform() {
+            @Override
+            public void atStart(CodeBuilder code) {
+                matched[0] = true;
+                code.aload(0);
+                code.getfield(self, "minY", ConstantDescs.CD_int);
+                code.aload(1);
+                code.aload(2);
+                code.aload(3);
+                code.invokestatic(CD_RUNTIME, "findLowestSourceBelow", hookDesc);
+                code.dup();
+                code.loadConstant(Integer.MIN_VALUE);
+                Label fallthrough = code.newLabel();
+                code.if_icmpeq(fallthrough);
+                code.ireturn();
+                code.labelBinding(fallthrough);
+                code.pop();
+            }
 
-                @Override
-                public void accept(CodeBuilder code, CodeElement el) {
-                    code.with(el);
-                }
-            })
-        ));
+            @Override
+            public void accept(CodeBuilder code, CodeElement el) {
+                code.with(el);
+            }
+        });
+        MethodTransform fillTransform = MethodTransform.transformingCode(new CodeTransform() {
+            @Override
+            public void atStart(CodeBuilder code) {
+                matched[1] = true;
+                Label vanilla = code.newLabel();
+                code.aload(0).getfield(self, "minY", ConstantDescs.CD_int);
+                code.aload(0).getfield(self, "heightmap", storage);
+                code.aload(1).invokestatic(CD_RUNTIME, "fillSkyLightSources",
+                    MethodTypeDesc.of(ConstantDescs.CD_boolean, ConstantDescs.CD_int, storage,
+                        ClassDesc.ofDescriptor(D_CHUNK_ACCESS)));
+                code.ifeq(vanilla).return_().labelBinding(vanilla);
+            }
+
+            @Override
+            public void accept(CodeBuilder code, CodeElement el) {
+                code.with(el);
+            }
+        });
+        byte[] out = cf.transformClass(model, (cb, element) -> {
+            if (!below && element instanceof MethodModel mm && mm.methodName().equalsString("findLowestSourceBelow")
+                && DESC_FIND_LOWEST_BELOW.equals(mm.methodType().stringValue())) {
+                cb.transformMethod(mm, belowTransform);
+            } else if (!fill && element instanceof MethodModel mm && mm.methodName().equalsString("fillFrom")
+                && fillDesc.equals(mm.methodType().stringValue())) {
+                cb.transformMethod(mm, fillTransform);
+            } else {
+                cb.with(element);
+            }
+        });
+        require(matched[1], CLS_CHUNK_SKY_LIGHT_SOURCES, "fillFrom" + fillDesc);
         if (!matched[0]) {
             throw new IllegalStateException(
                 "Mc264LightAccelHooks: missing anchor in " + CLS_CHUNK_SKY_LIGHT_SOURCES
