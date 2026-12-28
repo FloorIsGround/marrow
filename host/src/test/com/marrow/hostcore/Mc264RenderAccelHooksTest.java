@@ -227,6 +227,21 @@ public final class Mc264RenderAccelHooksTest {
         check(exports.get(Mc264RenderAccelHooks.FRAME_ACCEL).contains(
             "extractAttachmentTextures(Ljava/util/List;)Ljava/util/List;"),
             "exports extractAttachmentTextures");
+        check(exports.get(Mc264RenderAccelHooks.FRAME_ACCEL).contains("isFastParticlesEnabled()Z"),
+            "exports isFastParticlesEnabled");
+        check(exports.get(Mc264RenderAccelHooks.FRAME_ACCEL).contains(
+            "buildQuadParticleLayer(Lnet/minecraft/client/renderer/state/level/QuadParticleRenderState;"
+                + "Lcom/mojang/blaze3d/vertex/VertexConsumer;[F[II)Z"),
+            "exports buildQuadParticleLayer");
+        check(exports.get(Mc264RenderAccelHooks.FRAME_ACCEL).contains(
+            "tryRenderRotatedQuad(Lcom/mojang/blaze3d/vertex/VertexConsumer;FFFFFFFFFFFFII)Z"),
+            "exports tryRenderRotatedQuad");
+        check(exports.get(Mc264RenderAccelHooks.FRAME_ACCEL).contains(
+            "tryBuildCloudMesh(Lnet/minecraft/client/renderer/CloudRenderer$TextureData;"
+                + "Ljava/lang/Enum;Ljava/nio/ByteBuffer;IIZI)Z"),
+            "exports tryBuildCloudMesh");
+        check(exports.get(Mc264RenderAccelHooks.FRAME_ACCEL).contains("onCloudRendererClose()V"),
+            "exports onCloudRendererClose");
 
         // Ensure RenderpearlFrameAccel has zero Vulkan backend or LWJGL Vulkan references.
         String frBytesAscii = new String(Files.readAllBytes(frCls), StandardCharsets.ISO_8859_1);
@@ -276,7 +291,8 @@ public final class Mc264RenderAccelHooksTest {
 
         Method summary = ras.getMethod("statsSummary");
         String s = (String) summary.invoke(null);
-        check(s != null && s.contains("barriers(") && s.contains("asyncPresent("),
+        check(s != null && s.contains("barriers(") && s.contains("asyncPresent(")
+            && s.contains("particles(") && s.contains("cloudMeshFast="),
             "statsSummary contains expected fields: " + s);
 
         // Vessel #17: PerfAccelConfig suppresses disabled Vessel perf hook bits (40..44) while
@@ -431,6 +447,71 @@ public final class Mc264RenderAccelHooksTest {
                         check(model.methods().stream().anyMatch(m -> m.methodName().equalsString("marrow$currentSubmitIndex")
                             && m.methodType().equalsString("()J") && m.flags().has(AccessFlag.PUBLIC)
                             && !m.flags().has(AccessFlag.STATIC)), "public marrow$currentSubmitIndex()J");
+                    }
+                    if (Mc264RenderAccelHooks.CLS_BUFFER_BUILDER.equals(internal)) {
+                        ClassModel bbModel = ClassFile.of().parse(patched);
+                        boolean hasIface = bbModel.interfaces().stream()
+                            .anyMatch(ce -> Mc264RenderAccelHooks.IFACE_BUFFER_BUILDER_ACCESS.equals(ce.asInternalName()));
+                        check(hasIface, "patched BufferBuilder implements MarrowBufferBuilderAccess");
+                        long reserveCount = bbModel.methods().stream()
+                            .filter(mm -> "marrow$reserveBulkVertices".equals(mm.methodName().stringValue())
+                                && "(Ljava/lang/Object;II)J".equals(mm.methodType().stringValue()))
+                            .count();
+                        check(reserveCount == 1, "patched BufferBuilder defines marrow$reserveBulkVertices once");
+                        byte[] repatched = Mc264RenderAccelHooks.patchClass(internal, patched, false, resolver);
+                        check(repatched == null, "repatching BufferBuilder returns null (idempotent)");
+                    }
+                    if (Mc264RenderAccelHooks.CLS_QUAD_PARTICLE_STATE.equals(internal)) {
+                        byte[] repatched = Mc264RenderAccelHooks.patchClass(internal, patched, false, resolver);
+                        check(repatched == null, "repatching QuadParticleRenderState returns null (idempotent)");
+                        ClassModel qModel = ClassFile.of().parse(patched);
+                        long buildLayerHooks = qModel.methods().stream()
+                            .filter(mm -> "buildLayer".equals(mm.methodName().stringValue()) && mm.code().isPresent())
+                            .flatMap(mm -> mm.code().get().elementList().stream())
+                            .filter(ce -> ce instanceof java.lang.classfile.instruction.InvokeInstruction inv
+                                && "buildQuadParticleLayer".equals(inv.name().stringValue()))
+                            .count();
+                        check(buildLayerHooks == 1, "patched QuadParticleRenderState.buildLayer injects fast path once");
+                        long renderQuadHooks = qModel.methods().stream()
+                            .filter(mm -> "renderRotatedQuad".equals(mm.methodName().stringValue()) && mm.code().isPresent())
+                            .flatMap(mm -> mm.code().get().elementList().stream())
+                            .filter(ce -> ce instanceof java.lang.classfile.instruction.InvokeInstruction inv
+                                && "tryRenderRotatedQuad".equals(inv.name().stringValue()))
+                            .count();
+                        check(renderQuadHooks == 1, "patched QuadParticleRenderState.renderRotatedQuad injects hook once");
+
+                        // Anchor-check QuadParticleRenderState$Storage nestmate fields accessed by buildLayer fast path.
+                        String storageInternal = Mc264RenderAccelHooks.CLS_QUAD_PARTICLE_STATE + "$Storage";
+                        JarEntry storageEntry = clientJar.getJarEntry(storageInternal + ".class");
+                        check(storageEntry != null, "26.4.1 JAR contains " + storageInternal);
+                        byte[] storageRaw;
+                        try (InputStream sin = clientJar.getInputStream(storageEntry)) {
+                            storageRaw = sin.readAllBytes();
+                        }
+                        ClassModel storageModel = ClassFile.of().parse(storageRaw);
+                        boolean nestHostOk = storageModel.findAttribute(java.lang.classfile.Attributes.nestHost())
+                            .map(nh -> Mc264RenderAccelHooks.CLS_QUAD_PARTICLE_STATE.equals(nh.nestHost().asInternalName()))
+                            .orElse(false);
+                        check(nestHostOk, "QuadParticleRenderState$Storage NestHost is QuadParticleRenderState");
+                        boolean hasFloats = storageModel.fields().stream().anyMatch(fm ->
+                            "floatValues".equals(fm.fieldName().stringValue())
+                                && "[F".equals(fm.fieldType().stringValue())
+                                && (fm.flags().flagsMask() & ClassFile.ACC_STATIC) == 0);
+                        boolean hasInts = storageModel.fields().stream().anyMatch(fm ->
+                            "intValues".equals(fm.fieldName().stringValue())
+                                && "[I".equals(fm.fieldType().stringValue())
+                                && (fm.flags().flagsMask() & ClassFile.ACC_STATIC) == 0);
+                        boolean hasIdx = storageModel.fields().stream().anyMatch(fm ->
+                            "currentParticleIndex".equals(fm.fieldName().stringValue())
+                                && "I".equals(fm.fieldType().stringValue())
+                                && (fm.flags().flagsMask() & ClassFile.ACC_STATIC) == 0);
+                        check(hasFloats, "QuadParticleRenderState$Storage has instance field floatValues:[F");
+                        check(hasInts, "QuadParticleRenderState$Storage has instance field intValues:[I");
+                        check(hasIdx, "QuadParticleRenderState$Storage has instance field currentParticleIndex:I");
+                    }
+                    if (Mc264RenderAccelHooks.CLS_CLOUD_RENDERER.equals(internal)) {
+                        byte[] repatched = Mc264RenderAccelHooks.patchClass(internal, patched, false, resolver);
+                        check(repatched == null, "repatching CloudRenderer returns null (idempotent)");
                     }
                     List<VerifyError> errs = ClassFileHooker.verify(patched, resolver);
                     if (hasFullCp) {
