@@ -7,11 +7,14 @@ import com.marrow.hostcore.Mc264LightAccelHooks.CowStateHolder;
 import com.marrow.hostcore.Mc264LightAccelHooks.LightEngineBridge;
 import com.marrow.hostcore.Mc264LightAccelHooks.LightStateHolder;
 import com.marrow.hostcore.NativeBackend;
+import com.marrow.hostcore.PerfAccelConfig;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.Map;
+import java.util.Properties;
 import java.util.TreeSet;
 import java.util.function.BiConsumer;
 import java.lang.invoke.MethodHandle;
@@ -127,6 +130,41 @@ public final class LightAccelParityTest {
         check(LightAccelState.statsSummary().contains("bfs("), "statsSummary includes bfs");
         check(LightAccelState.parseDisableSet("light_cow, light_block_bfs, light_sky_bfs").equals(
             Set.of("light_cow", "light_block_bfs", "light_sky_bfs")), "parseDisableSet parses cow/bfs tokens");
+
+        // Vessel master/parity bypass contract: lightAccel gates respect PerfAccelConfig.
+        boolean origLightAccel = LightAccelState.lightAccel;
+        try {
+            LightAccelState.lightAccel = true;
+            PerfAccelConfig.resetFromSystemProperties();
+            check(LightAccelState.isActive(), "isActive true when lightAccel=true and Vessel not bypassed");
+
+            Properties disabledMaster = new Properties();
+            disabledMaster.setProperty("marrow.vessel.enabled", "false");
+            PerfAccelConfig.resetFromSystemProperties();
+            PerfAccelConfig.applyProperties(disabledMaster);
+            check(!LightAccelState.isActive()
+                && !LightAccelState.isSkyHeightEnabled()
+                && !LightAccelState.isThreadedEnabled()
+                && !LightAccelState.isCowEnabled()
+                && !LightAccelState.isBlockBfsEnabled()
+                && !LightAccelState.isSkyBfsEnabled(),
+                "vessel.enabled=false bypasses all LightAccelState gates");
+
+            Properties parityProfile = new Properties();
+            parityProfile.setProperty("marrow.vessel.profile", "vanilla_parity");
+            PerfAccelConfig.resetFromSystemProperties();
+            PerfAccelConfig.applyProperties(parityProfile);
+            check(!LightAccelState.isActive(), "vessel.profile=vanilla_parity bypasses LightAccelState");
+
+            Properties offProfile = new Properties();
+            offProfile.setProperty("marrow.vessel.profile", "off");
+            PerfAccelConfig.resetFromSystemProperties();
+            PerfAccelConfig.applyProperties(offProfile);
+            check(!LightAccelState.isActive(), "vessel.profile=off bypasses LightAccelState");
+        } finally {
+            PerfAccelConfig.resetFromSystemProperties();
+            LightAccelState.lightAccel = origLightAccel;
+        }
 
         // Compile-only CowBuckets 64-bucket persistent COW isolation and clean-snapshot reuse.
         LightAccelRuntime.CowBuckets live = new LightAccelRuntime.CowBuckets();
@@ -978,6 +1016,36 @@ public final class LightAccelParityTest {
     public static void main(String[] args) throws Throwable {
         testCompileOnlyStateAndClassload();
         if (hasBootstrapRuntimeDeps()) {
+            // Verify EngineScratch inline markAffected / markAffectedStrip parity against SectionPos.aroundAndAtBlockPos
+            // and bitmask-tracked clearCaches() reset.
+            LightAccelRuntime.EngineScratch sc = new LightAccelRuntime.EngineScratch();
+            int[][] testCoords = {
+                { 8, 24, 8 },   // interior
+                { 0, 24, 8 },   // west face
+                { 15, 16, 15 }, // corner crossing X, Y, Z boundaries
+                { -1, -1, -1 }, // negative corner
+                { -16, 31, 0 }  // negative edge + top face
+            };
+            for (int[] c : testCoords) {
+                LongOpenHashSet expected = new LongOpenHashSet();
+                SectionPos.aroundAndAtBlockPos(c[0], c[1], c[2], expected::add);
+                LongOpenHashSet actual = new LongOpenHashSet();
+                sc.clearCaches();
+                sc.markAffected(actual, SectionPos.asLong(c[0] >> 4, c[1] >> 4, c[2] >> 4), c[0], c[1], c[2]);
+                // Second identical call exercises the 6-int last-boundary-box dedup path.
+                sc.markAffected(actual, SectionPos.asLong(c[0] >> 4, c[1] >> 4, c[2] >> 4), c[0], c[1], c[2]);
+                check(actual.equals(expected),
+                    "markAffected matches SectionPos.aroundAndAtBlockPos at (" + c[0] + "," + c[1] + "," + c[2] + ")");
+            }
+            LongOpenHashSet stripExpected = new LongOpenHashSet();
+            for (int y = 16; y <= 31; y++) {
+                SectionPos.aroundAndAtBlockPos(15, y, 0, stripExpected::add);
+            }
+            LongOpenHashSet stripActual = new LongOpenHashSet();
+            sc.clearCaches();
+            sc.markAffectedStrip(stripActual, SectionPos.asLong(0, 1, 0), 15, 0, 16, 31, true);
+            check(stripActual.equals(stripExpected), "markAffectedStrip edge column matches SectionPos");
+
             boolean threaded = BootstrapRunner.run();
             System.out.println("[LightAccelParityTest] PASS (" + checks
                 + " checks, bootstrap=true, agentThreaded=" + threaded + ")");
