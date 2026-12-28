@@ -274,6 +274,40 @@ public final class LightAccelParityTest {
         st.returnBucket(b);
         check(st.bucketPoolSize == 1, "recycled bucket into pool");
 
+        // Ring-buffer wraparound growth and MAX_RETAINED_QUEUE_CAP retention eviction.
+        LightAccelRuntime.EngineScratch ringSc = new LightAccelRuntime.EngineScratch();
+        for (int i = 0; i < 600; i++) {
+            ringSc.pushDec(i, i * 3L);
+            ringSc.pushInc(i + 10_000L, i * 5L);
+        }
+        // Advance head past halfway so subsequent pushes wrap around the 2048-long buffer before growing.
+        for (int i = 0; i < 600; i++) {
+            int dh = ringSc.decH & ringSc.decMask;
+            int ih = ringSc.incH & ringSc.incMask;
+            check(ringSc.decQ[dh] == i && ringSc.decQ[dh + 1] == i * 3L, "ring dec initial order " + i);
+            check(ringSc.incQ[ih] == i + 10_000L && ringSc.incQ[ih + 1] == i * 5L, "ring inc initial order " + i);
+            ringSc.decH += 2;
+            ringSc.incH += 2;
+        }
+        for (int i = 0; i < 1500; i++) {
+            ringSc.pushDec(20_000L + i, i * 7L);
+            ringSc.pushInc(30_000L + i, i * 11L);
+        }
+        check(ringSc.decQ.length == 4096 && ringSc.incQ.length == 4096, "ring buffers grew cleanly on wraparound");
+        for (int i = 0; i < 1500; i++) {
+            int dh = ringSc.decH & ringSc.decMask;
+            int ih = ringSc.incH & ringSc.incMask;
+            check(ringSc.decQ[dh] == 20_000L + i && ringSc.decQ[dh + 1] == i * 7L, "ring dec post-wrap order " + i);
+            check(ringSc.incQ[ih] == 30_000L + i && ringSc.incQ[ih + 1] == i * 11L, "ring inc post-wrap order " + i);
+            ringSc.decH += 2;
+            ringSc.incH += 2;
+        }
+        check(ringSc.decH == ringSc.decT && ringSc.incH == ringSc.incT, "ring buffers drained empty");
+        ringSc.decQ = new long[1_048_576];
+        ringSc.incQ = new long[1_048_576];
+        ringSc.clearCaches();
+        check(ringSc.decQ.length == 0 && ringSc.incQ.length == 0, "oversized ring buffers dropped in clearCaches");
+
         // Regression: after clearing a non-null byChunk map, A -> B -> A must reuse A's bucket (no duplicate).
         LightAccelRuntime.ChunkBucket a1 = st.getOrCreateBucket(1, 2, 101L);
         LightAccelRuntime.ChunkBucket b1 = st.getOrCreateBucket(3, 4, 202L);
@@ -377,6 +411,7 @@ public final class LightAccelParityTest {
             try {
                 testSkyFillFromParity(factory);
                 testFaceOcclusionCacheParity();
+                testBulkBlockBfsAndInteriorParity(factory);
                 BlockPos.MutableBlockPos mp = new BlockPos.MutableBlockPos();
                 int[] probeYs = { 320, 319, 251, 240, 128, 65, 64, 17, 16, 0, -48, -63, -64 };
                 for (int x = 0; x < 16; x++) {
@@ -527,6 +562,144 @@ public final class LightAccelParityTest {
                 }
                 compareSkyFill(chunk, trial % 2 == 0 ? 4 : 5);
             }
+        }
+
+        private static void testBulkBlockBfsAndInteriorParity(PalettedContainerFactory factory) {
+            if (!((Object) new BlockLightEngine(makeChunkGetter(new ProtoChunk[9], null)) instanceof LightEngineBridge)) {
+                return;
+            }
+            BlockState air = Blocks.AIR.defaultBlockState();
+            BlockState stone = Blocks.STONE.defaultBlockState();
+            BlockState lava = Blocks.LAVA.defaultBlockState();
+            BlockState glow = Blocks.GLOWSTONE.defaultBlockState();
+            BlockState magma = Blocks.MAGMA_BLOCK.defaultBlockState();
+            BlockState fire = Blocks.FIRE.defaultBlockState();
+            BlockState torch = Blocks.TORCH.defaultBlockState();
+            BlockState slab = Blocks.NETHER_BRICK_SLAB.defaultBlockState();
+            BlockState water = Blocks.WATER.defaultBlockState();
+            BlockState tinted = Blocks.TINTED_GLASS.defaultBlockState();
+            BlockState[] fiveBitPool = {
+                air, stone, Blocks.DIRT.defaultBlockState(), Blocks.OAK_PLANKS.defaultBlockState(),
+                Blocks.COBBLESTONE.defaultBlockState(), Blocks.SAND.defaultBlockState(),
+                Blocks.GRAVEL.defaultBlockState(), Blocks.GLASS.defaultBlockState(),
+                Blocks.OAK_LEAVES.defaultBlockState(), Blocks.BRICKS.defaultBlockState(),
+                Blocks.GRANITE.defaultBlockState(), Blocks.DIORITE.defaultBlockState(),
+                Blocks.ANDESITE.defaultBlockState(), Blocks.DEEPSLATE.defaultBlockState(),
+                Blocks.TUFF.defaultBlockState(), Blocks.CALCITE.defaultBlockState(),
+                slab, water, glow, magma
+            };
+
+            ProtoChunk[] vanChunks = new ProtoChunk[9];
+            ProtoChunk[] optChunks = new ProtoChunk[9];
+            for (int i = 0; i < 9; i++) {
+                ChunkPos cp = new ChunkPos((i % 3) - 1, (i / 3) - 1);
+                vanChunks[i] = new ProtoChunk(cp, UpgradeData.EMPTY, OVERWORLD_HEIGHT, factory, null);
+                optChunks[i] = new ProtoChunk(cp, UpgradeData.EMPTY, OVERWORLD_HEIGHT, factory, null);
+            }
+            Random rng = new Random(0xBEEF_2641L);
+            for (int ci = 0; ci < 9; ci++) {
+                LevelChunkSection[] vs = vanChunks[ci].getSections();
+                LevelChunkSection[] os = optChunks[ci].getSections();
+                int si0 = 0 - vanChunks[ci].getMinSectionY();
+                for (int ly = 0; ly < 16; ly++) {
+                    for (int lz = 0; lz < 16; lz++) {
+                        for (int lx = 0; lx < 16; lx++) {
+                            // Section sy=0: overlapping lava(15) + magma(3) + air (>512 emitters total).
+                            BlockState s0 = (ly < 6 && ci == 4) ? lava
+                                : (ly == 6 && rng.nextInt(8) == 0 ? magma : air);
+                            if (s0 != air) {
+                                vs[si0].setBlockState(lx, ly, lz, s0, false);
+                                os[si0].setBlockState(lx, ly, lz, s0, false);
+                            }
+                            // Section sy=1: 4-bit mixed with glowstone, fire, slab, water, tinted glass.
+                            int r = rng.nextInt(120);
+                            BlockState s1 = r == 0 ? glow : (r == 1 ? fire : (r == 2 ? magma
+                                : (r == 3 ? slab : (r == 4 ? water : (r == 5 ? tinted : (r < 25 ? stone : air))))));
+                            if (s1 != air) {
+                                vs[si0 + 1].setBlockState(lx, ly, lz, s1, false);
+                                os[si0 + 1].setBlockState(lx, ly, lz, s1, false);
+                            }
+                        }
+                    }
+                }
+                // Section sy=2 in center chunk: 5-bit palette (20 distinct states -> raw4 == null fallback).
+                if (ci == 4) {
+                    for (int j = 0; j < fiveBitPool.length; j++) {
+                        vs[si0 + 2].setBlockState(j & 15, 0, j >> 4, fiveBitPool[j], false);
+                        os[si0 + 2].setBlockState(j & 15, 0, j >> 4, fiveBitPool[j], false);
+                    }
+                    // Section sy=3 in center chunk: all-air-like + torch (BLK_ALL_AIR | BLK_HAS_EMIT).
+                    vs[si0 + 3].setBlockState(8, 8, 8, torch, false);
+                    os[si0 + 3].setBlockState(8, 8, 8, torch, false);
+                }
+            }
+
+            BlockLightEngine van = new BlockLightEngine(makeChunkGetter(vanChunks, null));
+            BlockLightEngine opt = new BlockLightEngine(makeChunkGetter(optChunks, null));
+            for (int cz = -1; cz <= 1; cz++) {
+                for (int cx = -1; cx <= 1; cx++) {
+                    ChunkPos cp = new ChunkPos(cx, cz);
+                    for (int sy = -1; sy <= 4; sy++) {
+                        LightAccelState.lightAccel = false;
+                        van.updateSectionStatus(SectionPos.of(cp, sy), false);
+                        LightAccelState.lightAccel = true;
+                        opt.updateSectionStatus(SectionPos.of(cp, sy), false);
+                    }
+                    LightAccelState.lightAccel = false;
+                    van.setLightEnabled(cp, true);
+                    LightAccelState.lightAccel = true;
+                    opt.setLightEnabled(cp, true);
+                }
+            }
+            LightAccelState.lightAccel = false;
+            van.runLightUpdates();
+            for (int cz = -1; cz <= 1; cz++) {
+                for (int cx = -1; cx <= 1; cx++) {
+                    van.propagateLightSources(new ChunkPos(cx, cz));
+                }
+            }
+            int vanSeedSize = ((LongArrayFIFOQueue) ((LightEngineBridge) (Object) van).marrow$increaseQueue()).size();
+            check(vanSeedSize > 512, "bulk block BFS test exercises >512 vanInc entries (got " + vanSeedSize + ")");
+            van.runLightUpdates();
+
+            LightAccelState.lightAccel = true;
+            opt.runLightUpdates();
+            for (int cz = -1; cz <= 1; cz++) {
+                for (int cx = -1; cx <= 1; cx++) {
+                    opt.propagateLightSources(new ChunkPos(cx, cz));
+                }
+            }
+            opt.runLightUpdates();
+
+            for (int sy = 0; sy <= 3; sy++) {
+                assertBlockSectionEqual(van, opt, sy);
+            }
+            it.unimi.dsi.fastutil.longs.LongSet vanAff = (it.unimi.dsi.fastutil.longs.LongSet) ((LightStorageBridge) ((LightEngineBridge) (Object) van).marrow$storage()).marrow$affectedSections();
+            it.unimi.dsi.fastutil.longs.LongSet optAff = (it.unimi.dsi.fastutil.longs.LongSet) ((LightStorageBridge) ((LightEngineBridge) (Object) opt).marrow$storage()).marrow$affectedSections();
+            check(optAff.equals(vanAff), "bulk increase affectedSections parity: van=" + vanAff.size() + " opt=" + optAff.size());
+
+            // Now break emitters in sy=0, sy=1, sy=2, sy=3 to exercise interior + raw4 + no-emit decrease paths.
+            BlockPos[] edits = {
+                new BlockPos(8, 5, 8), new BlockPos(7, 5, 8), new BlockPos(8, 5, 7),
+                new BlockPos(8, 56, 8), new BlockPos(0, 16, 0), new BlockPos(15, 31, 15)
+            };
+            for (BlockPos p : edits) {
+                int si = (p.getY() >> 4) - vanChunks[4].getMinSectionY();
+                vanChunks[4].getSections()[si].setBlockState(p.getX() & 15, p.getY() & 15, p.getZ() & 15, air, false);
+                optChunks[4].getSections()[si].setBlockState(p.getX() & 15, p.getY() & 15, p.getZ() & 15, air, false);
+                LightAccelState.lightAccel = false;
+                van.checkBlock(p);
+                LightAccelState.lightAccel = true;
+                opt.checkBlock(p);
+            }
+            LightAccelState.lightAccel = false;
+            van.runLightUpdates();
+            LightAccelState.lightAccel = true;
+            opt.runLightUpdates();
+            for (int sy = 0; sy <= 3; sy++) {
+                assertBlockSectionEqual(van, opt, sy);
+            }
+            check(optAff.equals(vanAff), "bulk decrease affectedSections parity: van=" + vanAff.size() + " opt=" + optAff.size());
         }
 
         private static void testFaceOcclusionCacheParity() {
@@ -1359,12 +1532,17 @@ public final class LightAccelParityTest {
     public static void main(String[] args) throws Throwable {
         testCompileOnlyStateAndClassload();
         if (hasBootstrapRuntimeDeps()) {
-            // Verify EngineScratch inline markAffected / markAffectedStrip parity against SectionPos.aroundAndAtBlockPos
-            // and bitmask-tracked clearCaches() reset.
+            // Verify EngineScratch inline 27-bit secAffMask markAffected / markAffectedStrip parity
+            // against SectionPos.aroundAndAtBlockPos across all interior, face, edge, and corner cases.
             LightAccelRuntime.EngineScratch sc = new LightAccelRuntime.EngineScratch();
             int[][] testCoords = {
                 { 8, 24, 8 },   // interior
                 { 0, 24, 8 },   // west face
+                { 15, 24, 8 },  // east face
+                { 8, 16, 8 },   // bottom face
+                { 8, 31, 8 },   // top face
+                { 8, 24, 0 },   // north face
+                { 8, 24, 15 },  // south face
                 { 15, 16, 15 }, // corner crossing X, Y, Z boundaries
                 { -1, -1, -1 }, // negative corner
                 { -16, 31, 0 }  // negative edge + top face
@@ -1374,9 +1552,14 @@ public final class LightAccelParityTest {
                 SectionPos.aroundAndAtBlockPos(c[0], c[1], c[2], expected::add);
                 LongOpenHashSet actual = new LongOpenHashSet();
                 sc.clearCaches();
-                sc.markAffected(actual, SectionPos.asLong(c[0] >> 4, c[1] >> 4, c[2] >> 4), c[0], c[1], c[2]);
-                // Second identical call exercises the 6-int last-boundary-box dedup path.
-                sc.markAffected(actual, SectionPos.asLong(c[0] >> 4, c[1] >> 4, c[2] >> 4), c[0], c[1], c[2]);
+                int sx = c[0] >> 4, sy = c[1] >> 4, sz = c[2] >> 4;
+                int slot = LightAccelRuntime.EngineScratch.secSlot(sx, sy, sz);
+                long sk = SectionPos.asLong(sx, sy, sz);
+                sc.secKey[slot] = sk;
+                sc.secUsed[sc.secUsedCount++] = (short) slot;
+                sc.markAffected(actual, slot, sk, c[0], c[1], c[2]);
+                // Second identical call exercises the secAffMask bit hit path.
+                sc.markAffected(actual, slot, sk, c[0], c[1], c[2]);
                 check(actual.equals(expected),
                     "markAffected matches SectionPos.aroundAndAtBlockPos at (" + c[0] + "," + c[1] + "," + c[2] + ")");
             }

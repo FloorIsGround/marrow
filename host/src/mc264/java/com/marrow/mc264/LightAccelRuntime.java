@@ -79,6 +79,7 @@ public final class LightAccelRuntime {
     private static final int[] DX = { 0, 0, 0, 0, -1, 1 };
     private static final int[] DY = { -1, 1, 0, 0, 0, 0 };
     private static final int[] DZ = { 0, 0, -1, 1, 0, 0 };
+    private static final int[] DLI = { -256, 256, -16, 16, -1, 1 };
     private static final Long2ObjectOpenHashMap<DataLayer> EMPTY_STUB_MAP = new Long2ObjectOpenHashMap<>(0);
 
     private LightAccelRuntime() {}
@@ -205,11 +206,12 @@ public final class LightAccelRuntime {
         }
 
         boolean occluded(BlockState upper, BlockState lower) {
-            VoxelShape a = upper == null ? Shapes.empty() : LightEngine.getOcclusionShape(upper, Direction.DOWN);
-            VoxelShape b = lower == null ? Shapes.empty() : LightEngine.getOcclusionShape(lower, Direction.UP);
+            VoxelShape emp = Shapes.empty();
+            VoxelShape a = upper == null ? emp : LightEngine.getOcclusionShape(upper, Direction.DOWN);
+            VoxelShape b = lower == null ? emp : LightEngine.getOcclusionShape(lower, Direction.UP);
             VoxelShape blk = Shapes.block();
             if (a == blk || b == blk) return true;
-            if (a.isEmpty() && b.isEmpty()) return false;
+            if (a == emp && b == emp) return false;
             int sum = System.identityHashCode(a) + System.identityHashCode(b);
             int slot = (sum ^ (sum >>> 7)) & 63;
             VoxelShape ca = down[slot];
@@ -1249,38 +1251,49 @@ public final class LightAccelRuntime {
     // =========================================================================
 
     static final class EngineScratch {
-        static final int SEC_CACHE_SIZE = 64;
-        static final int SEC_CACHE_MASK = SEC_CACHE_SIZE - 1;
-        static final int CHUNK_CACHE_SIZE = 64;
-        static final int CHUNK_CACHE_MASK = CHUNK_CACHE_SIZE - 1;
+        static final int SEC_CACHE_SIZE = 512;
+        static final int CHUNK_CACHE_SIZE = 256;
         private static final int OCC_CACHE_SIZE = 64;
         private static final int OCC_CACHE_MASK = OCC_CACHE_SIZE - 1;
         private static final int INITIAL_QUEUE_CAP = 2048;
         private static final int MAX_RETAINED_QUEUE_CAP = 524_288;
         private static final long[] EMPTY_Q = new long[0];
 
+        static final byte BLK_LOADED = 1;
+        static final byte BLK_ALL_AIR = 2;
+        static final byte BLK_ALL_OPAQUE = 4;
+        static final byte BLK_HAS_EMIT = 8;
+
         final long[] secKey = new long[SEC_CACHE_SIZE];
         final DataLayer[] secDl = new DataLayer[SEC_CACHE_SIZE];
         final byte[][] secBytes = new byte[SEC_CACHE_SIZE][];
         final boolean[] secEmpty = new boolean[SEC_CACHE_SIZE];
         final LevelChunkSection[] secBlk = new LevelChunkSection[SEC_CACHE_SIZE];
-        final boolean[] secBlkLoaded = new boolean[SEC_CACHE_SIZE];
+        final byte[] secFlags = new byte[SEC_CACHE_SIZE];
+        final long[][] secRaw4 = new long[SEC_CACHE_SIZE][];
+        final short[] secPal = new short[SEC_CACHE_SIZE << 4];
+        final int[] secAffMask = new int[SEC_CACHE_SIZE];
+        final short[] secUsed = new short[SEC_CACHE_SIZE];
+        final Object[] packPair = new Object[2];
+        int secUsedCount;
 
         final long[] chkKey = new long[CHUNK_CACHE_SIZE];
         final LightChunk[] chkVal = new LightChunk[CHUNK_CACHE_SIZE];
+        final short[] chkUsed = new short[CHUNK_CACHE_SIZE];
+        int chkUsedCount;
         VoxelShape[] occA;
         VoxelShape[] occB;
         byte[] occVal;
-        long secUsedMask;
-        long chkUsedMask;
         long occUsedMask;
 
         long[] decQ = EMPTY_Q;
         int decH;
         int decT;
+        int decMask;
         long[] incQ = EMPTY_Q;
         int incH;
         int incT;
+        int incMask;
         long lastAffectedSec = Long.MIN_VALUE;
         int lastBx0 = Integer.MIN_VALUE;
         int lastBx1;
@@ -1299,26 +1312,30 @@ public final class LightAccelRuntime {
         }
 
         void clearCaches() {
-            long sm = secUsedMask;
-            if (sm != 0L) {
-                secUsedMask = 0L;
-                while (sm != 0L) {
-                    int s = Long.numberOfTrailingZeros(sm);
-                    sm &= sm - 1L;
+            int sc = secUsedCount;
+            if (sc != 0) {
+                secUsedCount = 0;
+                short[] su = secUsed;
+                for (int i = 0; i < sc; i++) {
+                    int s = su[i];
                     secKey[s] = Long.MIN_VALUE;
                     secDl[s] = null;
                     secBytes[s] = null;
                     secEmpty[s] = false;
                     secBlk[s] = null;
-                    secBlkLoaded[s] = false;
+                    secFlags[s] = 0;
+                    secRaw4[s] = null;
+                    secAffMask[s] = 0;
                 }
             }
-            long cm = chkUsedMask;
-            if (cm != 0L) {
-                chkUsedMask = 0L;
-                while (cm != 0L) {
-                    int s = Long.numberOfTrailingZeros(cm);
-                    cm &= cm - 1L;
+            packPair[0] = null;
+            packPair[1] = null;
+            int cc = chkUsedCount;
+            if (cc != 0) {
+                chkUsedCount = 0;
+                short[] cu = chkUsed;
+                for (int i = 0; i < cc; i++) {
+                    int s = cu[i];
                     chkKey[s] = Long.MIN_VALUE;
                     chkVal[s] = null;
                 }
@@ -1342,70 +1359,118 @@ public final class LightAccelRuntime {
             incT = 0;
             if (decQ.length > MAX_RETAINED_QUEUE_CAP) {
                 decQ = EMPTY_Q;
+                decMask = 0;
             }
             if (incQ.length > MAX_RETAINED_QUEUE_CAP) {
                 incQ = EMPTY_Q;
+                incMask = 0;
             }
         }
 
         static int secSlot(int sx, int sy, int sz) {
-            return ((sx * 73856093) ^ (sy * 19349663) ^ (sz * 83492791)) & SEC_CACHE_MASK;
+            return ((sx & 7) << 6) | ((sz & 7) << 3) | (sy & 7);
         }
 
         void pushDec(long pos, long entry) {
             int t = decT;
             long[] q = decQ;
-            if (t + 2 > q.length) {
-                t = growDec(t);
-                q = decQ;
+            if (t - decH >= q.length) {
+                q = growDec();
+                t = decT;
             }
-            q[t] = pos;
-            q[t + 1] = entry;
+            int ti = t & decMask;
+            q[ti] = pos;
+            q[ti + 1] = entry;
             decT = t + 2;
         }
 
-        private int growDec(int t) {
-            if (decQ.length == 0) {
-                decQ = new long[INITIAL_QUEUE_CAP];
-                return 0;
-            }
-            int h = decH;
-            if (h >= (decQ.length >>> 1)) {
-                int live = t - h;
-                System.arraycopy(decQ, h, decQ, 0, live);
+        private long[] growDec() {
+            long[] old = decQ;
+            int oldLen = old.length;
+            if (oldLen == 0) {
+                long[] nq = new long[INITIAL_QUEUE_CAP];
+                decQ = nq;
+                decMask = INITIAL_QUEUE_CAP - 1;
                 decH = 0;
-                return live;
+                decT = 0;
+                return nq;
             }
-            decQ = Arrays.copyOf(decQ, decQ.length << 1);
-            return t;
+            int newLen = oldLen << 1;
+            long[] nq = new long[newLen];
+            int hi = decH & decMask;
+            int first = oldLen - hi;
+            System.arraycopy(old, hi, nq, 0, first);
+            if (hi > 0) {
+                System.arraycopy(old, 0, nq, first, hi);
+            }
+            decQ = nq;
+            decMask = newLen - 1;
+            decH = 0;
+            decT = oldLen;
+            return nq;
         }
 
         void pushInc(long pos, long entry) {
             int t = incT;
             long[] q = incQ;
-            if (t + 2 > q.length) {
-                t = growInc(t);
-                q = incQ;
+            if (t - incH >= q.length) {
+                q = growInc();
+                t = incT;
             }
-            q[t] = pos;
-            q[t + 1] = entry;
+            int ti = t & incMask;
+            q[ti] = pos;
+            q[ti + 1] = entry;
             incT = t + 2;
         }
 
-        private int growInc(int t) {
-            if (incQ.length == 0) {
-                incQ = new long[INITIAL_QUEUE_CAP];
-                return 0;
-            }
-            int h = incH;
-            if (h >= (incQ.length >>> 1)) {
-                int live = t - h;
-                System.arraycopy(incQ, h, incQ, 0, live);
+        private long[] growInc() {
+            long[] old = incQ;
+            int oldLen = old.length;
+            if (oldLen == 0) {
+                long[] nq = new long[INITIAL_QUEUE_CAP];
+                incQ = nq;
+                incMask = INITIAL_QUEUE_CAP - 1;
                 incH = 0;
-                return live;
+                incT = 0;
+                return nq;
             }
-            incQ = Arrays.copyOf(incQ, incQ.length << 1);
-            return t;
+            int newLen = oldLen << 1;
+            long[] nq = new long[newLen];
+            int hi = incH & incMask;
+            int first = oldLen - hi;
+            System.arraycopy(old, hi, nq, 0, first);
+            if (hi > 0) {
+                System.arraycopy(old, 0, nq, first, hi);
+            }
+            incQ = nq;
+            incMask = newLen - 1;
+            incH = 0;
+            incT = oldLen;
+            return nq;
+        }
+
+        void drainIntoInc(LongArrayFIFOQueue vanInc) {
+            int vsz = vanInc.size();
+            if (vsz == 0) return;
+            if (incH == incT) {
+                if (vsz > incQ.length) {
+                    int cap = Math.max(INITIAL_QUEUE_CAP, Integer.highestOneBit(vsz - 1) << 1);
+                    if (cap < vsz) cap = vsz;
+                    incQ = new long[cap];
+                    incMask = cap - 1;
+                }
+                long[] q = incQ;
+                int t = 0;
+                while (!vanInc.isEmpty()) {
+                    q[t++] = vanInc.dequeueLong();
+                }
+                incH = 0;
+                incT = t;
+            } else {
+                while (!vanInc.isEmpty()) {
+                    pushInc(vanInc.dequeueLong(), vanInc.dequeueLong());
+                }
+            }
         }
 
         int fetchSec(DataLayerStorageMap<?> updMap, CowBuckets cow, int sx, int sy, int sz) {
@@ -1414,31 +1479,38 @@ public final class LightAccelRuntime {
             if (secKey[s] == k) {
                 return s;
             }
+            return fetchSecMiss(updMap, cow, s, k);
+        }
+
+        private int fetchSecMiss(DataLayerStorageMap<?> updMap, CowBuckets cow, int s, long k) {
+            if (secKey[s] == Long.MIN_VALUE) {
+                secUsed[secUsedCount++] = (short) s;
+            }
             DataLayer dl = (cow != null) ? cow.get(k) : updMap.getLayer(k);
             secKey[s] = k;
             secDl[s] = dl;
             secBytes[s] = null;
             secEmpty[s] = (dl == null || dl.isEmpty());
             secBlk[s] = null;
-            secBlkLoaded[s] = false;
-            secUsedMask |= (1L << s);
+            secFlags[s] = 0;
+            secRaw4[s] = null;
+            secAffMask[s] = 0;
             return s;
         }
 
         byte[] ensureWritable(DataLayerStorageMap<?> updMap, CowBuckets cow, LongSet changed, int s, long k) {
-            if (secKey[s] != k) {
-                DataLayer dl = (cow != null) ? cow.get(k) : updMap.getLayer(k);
-                secKey[s] = k;
-                secDl[s] = dl;
-                secBytes[s] = null;
-                secEmpty[s] = (dl == null || dl.isEmpty());
-                secBlk[s] = null;
-                secBlkLoaded[s] = false;
-                secUsedMask |= (1L << s);
+            if (secKey[s] == k) {
+                byte[] b = secBytes[s];
+                if (b != null) {
+                    return b;
+                }
             }
-            byte[] b = secBytes[s];
-            if (b != null) {
-                return b;
+            return ensureWritableMiss(updMap, cow, changed, s, k);
+        }
+
+        private byte[] ensureWritableMiss(DataLayerStorageMap<?> updMap, CowBuckets cow, LongSet changed, int s, long k) {
+            if (secKey[s] != k) {
+                fetchSecMiss(updMap, cow, s, k);
             }
             DataLayer dl = secDl[s];
             if (changed.add(k)) {
@@ -1452,7 +1524,7 @@ public final class LightAccelRuntime {
                 }
                 secDl[s] = dl;
             }
-            b = dl.getData();
+            byte[] b = dl.getData();
             secBytes[s] = b;
             secEmpty[s] = false;
             return b;
@@ -1460,21 +1532,31 @@ public final class LightAccelRuntime {
 
         LightChunk getChunk(LightChunkGetter src, int cx, int cz) {
             long k = ChunkPos.pack(cx, cz);
-            int s = ((cx * 73856093) ^ (cz * 19349663)) & CHUNK_CACHE_MASK;
+            int s = ((cx & 15) << 4) | (cz & 15);
             if (chkKey[s] == k) {
                 return chkVal[s];
+            }
+            return getChunkMiss(src, cx, cz, s, k);
+        }
+
+        private LightChunk getChunkMiss(LightChunkGetter src, int cx, int cz, int s, long k) {
+            if (chkKey[s] == Long.MIN_VALUE) {
+                chkUsed[chkUsedCount++] = (short) s;
             }
             LightChunk c = src.getChunkForLighting(cx, cz);
             chkKey[s] = k;
             chkVal[s] = c;
-            chkUsedMask |= (1L << s);
             return c;
         }
 
         LevelChunkSection getBlkSec(LightChunkGetter src, int s, int sx, int sy, int sz) {
-            if (secBlkLoaded[s]) {
+            if ((secFlags[s] & BLK_LOADED) != 0) {
                 return secBlk[s];
             }
+            return getBlkSecMiss(src, s, sx, sy, sz);
+        }
+
+        LevelChunkSection getBlkSecMiss(LightChunkGetter src, int s, int sx, int sy, int sz) {
             LightChunk c = getChunk(src, sx, sz);
             LevelChunkSection bs = null;
             if (c instanceof ChunkAccess ca) {
@@ -1484,8 +1566,94 @@ public final class LightAccelRuntime {
                 }
             }
             secBlk[s] = bs;
-            secBlkLoaded[s] = true;
+            secRaw4[s] = null;
+            byte flags = BLK_LOADED | BLK_HAS_EMIT;
+            if (bs != null) {
+                if (bs.hasOnlyAir()) {
+                    flags = BLK_LOADED | BLK_ALL_AIR;
+                } else if (bs.getStates() instanceof PackBridge pb) {
+                    flags = decodeBlkPack(pb, s);
+                }
+            }
+            secFlags[s] = flags;
             return bs;
+        }
+
+        private byte decodeBlkPack(PackBridge pb, int s) {
+            Object[] pair = packPair;
+            pb.marrow$readPackData(pair);
+            Object palObj = pair[0];
+            Object stoObj = pair[1];
+            pair[0] = null;
+            pair[1] = null;
+            if (!(palObj instanceof Palette<?> pal)) {
+                return BLK_LOADED | BLK_HAS_EMIT;
+            }
+            if (stoObj instanceof ZeroBitStorage) {
+                BlockState st = (BlockState) pal.valueFor(0);
+                int em = st.getLightEmission();
+                int damp = st.getLightDampening();
+                byte flags = (byte) (BLK_LOADED | (em > 0 ? BLK_HAS_EMIT : 0));
+                if (damp >= 15) {
+                    return (byte) (flags | BLK_ALL_OPAQUE);
+                }
+                if (damp == 0 && isEmptyShape(st)) {
+                    return (byte) (flags | BLK_ALL_AIR);
+                }
+                return flags;
+            }
+            if (!(stoObj instanceof SimpleBitStorage bits) || bits.getSize() != 4096
+                || !(pal instanceof LinearPalette<?> || pal instanceof HashMapPalette<?>)) {
+                return BLK_LOADED | BLK_HAS_EMIT;
+            }
+            int size = pal.getSize();
+            if (size < 1 || size > 256) {
+                return BLK_LOADED | BLK_HAS_EMIT;
+            }
+            if (bits.getBits() == 4 && size <= 16) {
+                long[] raw = bits.getRaw();
+                if (raw != null && raw.length == 256) {
+                    short[] pt = secPal;
+                    int base = s << 4;
+                    boolean anyEmit = false;
+                    boolean allOpaque = true;
+                    boolean allAirLike = true;
+                    for (int id = 0; id < size; id++) {
+                        BlockState st = (BlockState) pal.valueFor(id);
+                        int rawDamp = st.getLightDampening();
+                        int damp = Math.max(1, rawDamp);
+                        boolean emp = isEmptyShape(st);
+                        int em = st.getLightEmission();
+                        if (em > 0) anyEmit = true;
+                        if (rawDamp < 15) allOpaque = false;
+                        if (rawDamp != 0 || !emp) allAirLike = false;
+                        pt[base | id] = (short) (damp | (emp ? 16 : 0) | (em << 8));
+                    }
+                    for (int id = size; id < 16; id++) {
+                        pt[base | id] = (short) 15;
+                    }
+                    byte flags = (byte) (BLK_LOADED | (anyEmit ? BLK_HAS_EMIT : 0));
+                    if (allOpaque) {
+                        if (anyEmit) secRaw4[s] = raw;
+                        return (byte) (flags | BLK_ALL_OPAQUE);
+                    }
+                    if (allAirLike) {
+                        if (anyEmit) secRaw4[s] = raw;
+                        return (byte) (flags | BLK_ALL_AIR);
+                    }
+                    secRaw4[s] = raw;
+                    return flags;
+                }
+            }
+            boolean anyEmit = false;
+            boolean allOpaque = true;
+            for (int id = 0; id < size; id++) {
+                BlockState st = (BlockState) pal.valueFor(id);
+                if (st.getLightEmission() > 0) anyEmit = true;
+                if (st.getLightDampening() < 15) allOpaque = false;
+            }
+            byte flags = (byte) (BLK_LOADED | (anyEmit ? BLK_HAS_EMIT : 0));
+            return allOpaque ? (byte) (flags | BLK_ALL_OPAQUE) : flags;
         }
 
         boolean faceShapeOccludes(VoxelShape s1, VoxelShape s2) {
@@ -1493,7 +1661,8 @@ public final class LightAccelRuntime {
             if (s1 == blk || s2 == blk) {
                 return true;
             }
-            if (s1.isEmpty() && s2.isEmpty()) {
+            VoxelShape emp = Shapes.empty();
+            if (s1 == emp && s2 == emp) {
                 return false;
             }
             return faceShapeOccludesCached(s1, s2);
@@ -1525,6 +1694,16 @@ public final class LightAccelRuntime {
             occVal[slot] = res ? (byte) 2 : (byte) 1;
             occUsedMask |= (1L << slot);
             return res;
+        }
+
+        BlockState getBlockStateFallback(
+            LightChunkGetter src, int s, int sx, int sy, int sz, int x, int y, int z,
+            BlockState air, BlockState bedrock
+        ) {
+            LevelChunkSection bs = secBlk[s];
+            return (bs != null)
+                ? bs.getBlockState(x & 15, y & 15, z & 15)
+                : getBlockState(src, s, sx, sy, sz, x, y, z, air, bedrock);
         }
 
         BlockState getBlockState(
@@ -1565,15 +1744,22 @@ public final class LightAccelRuntime {
             }
         }
 
-        void markAffected(LongSet affected, long k, int x, int y, int z) {
-            int lx = x & 15;
-            int ly = y & 15;
-            int lz = z & 15;
-            if (lx > 0 && lx < 15 && ly > 0 && ly < 15 && lz > 0 && lz < 15) {
-                if (k != lastAffectedSec) {
-                    affected.add(k);
-                    lastAffectedSec = k;
-                }
+        void markAffected(LongSet affected, int s, long k, int x, int y, int z) {
+            int lx = x & 15, ly = y & 15, lz = z & 15;
+            int cx = ((lx + 15) >>> 4) + ((lx + 1) >>> 4);
+            int cy = ((ly + 15) >>> 4) + ((ly + 1) >>> 4);
+            int cz = ((lz + 15) >>> 4) + ((lz + 1) >>> 4);
+            int bit = 1 << (cx * 9 + cy * 3 + cz);
+            if ((secAffMask[s] & bit) == 0) {
+                markAffectedMiss(affected, s, k, x, y, z, bit);
+            }
+        }
+
+        private void markAffectedMiss(LongSet affected, int s, long k, int x, int y, int z, int bit) {
+            secAffMask[s] |= bit;
+            if (bit == (1 << 13)) {
+                affected.add(k);
+                lastAffectedSec = k;
             } else {
                 addAroundBlockPos(affected, x, y, z);
                 lastAffectedSec = k;
@@ -1659,7 +1845,7 @@ public final class LightAccelRuntime {
         LongOpenHashSet nodes = (LongOpenHashSet) engBridge.marrow$blockNodesToCheck();
         LongArrayFIFOQueue vanDec = (LongArrayFIFOQueue) engBridge.marrow$decreaseQueue();
         LongArrayFIFOQueue vanInc = (LongArrayFIFOQueue) engBridge.marrow$increaseQueue();
-        if (nodes.isEmpty() && vanDec.isEmpty() && (vanInc.isEmpty() || vanInc.size() > 512)) {
+        if (nodes.isEmpty() && vanDec.isEmpty() && vanInc.isEmpty()) {
             return -1;
         }
         if (!(engBridge.marrow$storage() instanceof LightStorageBridge stBridge)) {
@@ -1678,11 +1864,16 @@ public final class LightAccelRuntime {
             LongSet affected = (LongSet) stBridge.marrow$affectedSections();
             LongSet colsWithSrc = (LongSet) stBridge.marrow$columnsWithSources();
 
+            boolean bulkInitial = nodes.isEmpty() && vanDec.isEmpty() && vanInc.size() > 512;
             while (!vanDec.isEmpty()) {
                 sc.pushDec(vanDec.dequeueLong(), vanDec.dequeueLong());
             }
-            while (!vanInc.isEmpty()) {
-                sc.pushInc(vanInc.dequeueLong(), vanInc.dequeueLong());
+            if (!vanInc.isEmpty()) {
+                if (bulkInitial) {
+                    drainAndPreseedBlockInc(sc, vanInc, updMap, cow, changed, affected);
+                } else {
+                    sc.drainIntoInc(vanInc);
+                }
             }
 
             BlockState air = BlockHolder.AIR;
@@ -1733,7 +1924,7 @@ public final class LightAccelRuntime {
             if (em < old) {
                 byte[] wb = sc.ensureWritable(updMap, cow, changed, s, sk);
                 setNibble(wb, x & 15, y & 15, z & 15, 0);
-                sc.markAffected(affected, sk, x, y, z);
+                sc.markAffected(affected, s, sk, x, y, z);
                 sc.pushDec(pos, LightEngine.QueueEntry.decreaseAllDirections(old));
             } else if (!sc.secEmpty[s]
                 || (x & 15) == 0 || (x & 15) == 15
@@ -1756,10 +1947,13 @@ public final class LightAccelRuntime {
     ) {
         long[] decSkip = BfsConstants.DEC_SKIP_MASK;
         long[] incOnly = BfsConstants.INC_ONLY_MASK;
+        boolean hasLightImitates = Mc264BlockExtras.hasAnyLightImitates();
         int steps = 0;
-        while (sc.decH < sc.decT) {
-            long pos = sc.decQ[sc.decH++];
-            long entry = sc.decQ[sc.decH++];
+        while (sc.decH != sc.decT) {
+            int hi = sc.decH & sc.decMask;
+            long pos = sc.decQ[hi];
+            long entry = sc.decQ[hi + 1];
+            sc.decH += 2;
             int thr = LightEngine.QueueEntry.getFromLevel(entry) - 1;
             int px = BlockPos.getX(pos), py = BlockPos.getY(pos), pz = BlockPos.getZ(pos);
             int psx = px >> 4, psy = py >> 4, psz = pz >> 4;
@@ -1768,7 +1962,28 @@ public final class LightAccelRuntime {
             DataLayer pDl = sc.secDl[ps];
             byte[] pBytes = sc.secBytes[ps];
             boolean pEmpty = sc.secEmpty[ps];
-            LevelChunkSection pBlk = sc.getBlkSec(chunkSrc, ps, psx, psy, psz);
+            int plx = px & 15, ply = py & 15, plz = pz & 15;
+            if (!pEmpty && pBytes != null && !hasLightImitates
+                && plx > 0 && plx < 15 && ply > 0 && ply < 15 && plz > 0 && plz < 15) {
+                byte pFlags = sc.secFlags[ps];
+                if ((pFlags & EngineScratch.BLK_LOADED) == 0) {
+                    sc.getBlkSecMiss(chunkSrc, ps, psx, psy, psz);
+                    pFlags = sc.secFlags[ps];
+                }
+                if ((pFlags & EngineScratch.BLK_HAS_EMIT) == 0) {
+                    propagateDecreaseInteriorNoEmit(sc, affected, ps, pk, pBytes, px, py, pz, plx, ply, plz, entry, thr);
+                    steps++;
+                    continue;
+                }
+                long[] pRaw4 = sc.secRaw4[ps];
+                if (pRaw4 != null) {
+                    propagateDecreaseInteriorRaw4(
+                        sc, affected, colsWithSrc, ps, pk, pBytes, pRaw4,
+                        psx, psz, px, py, pz, plx, ply, plz, entry, thr);
+                    steps++;
+                    continue;
+                }
+            }
 
             for (int d = 0; d < 6; d++) {
                 if ((entry & (1L << (d + 4))) == 0L) continue;
@@ -1793,20 +2008,43 @@ public final class LightAccelRuntime {
                 if (nOld == 0) continue;
                 long nPos = BlockPos.asLong(nx, ny, nz);
                 if (nOld <= thr) {
-                    LevelChunkSection nBlk = sameSec ? pBlk : sc.getBlkSec(chunkSrc, ns, nsx, nsy, nsz);
-                    BlockState nSt = (nBlk != null)
-                        ? (nBlk.hasOnlyAir() ? air : nBlk.getBlockState(nx & 15, ny & 15, nz & 15))
-                        : sc.getBlockState(chunkSrc, ns, nsx, nsy, nsz, nx, ny, nz, air, bedrock);
-                    int em = fastGetEmission(chunkSrc, colsWithSrc, nPos, nsx, nsz, nSt, air);
+                    if ((sc.secFlags[ns] & EngineScratch.BLK_LOADED) == 0) {
+                        sc.getBlkSecMiss(chunkSrc, ns, nsx, nsy, nsz);
+                    }
+                    int em = 0;
+                    boolean nEmpty = true;
+                    if (hasLightImitates) {
+                        BlockState nSt = sc.getBlockState(chunkSrc, ns, nsx, nsy, nsz, nx, ny, nz, air, bedrock);
+                        em = fastGetEmission(chunkSrc, colsWithSrc, nPos, nsx, nsz, nSt, air);
+                        if (em > 0) nEmpty = isEmptyShape(nSt);
+                    } else if ((sc.secFlags[ns] & EngineScratch.BLK_HAS_EMIT) != 0) {
+                        long[] raw4 = sc.secRaw4[ns];
+                        if (raw4 != null) {
+                            int id = (int) (raw4[((ny & 15) << 4) | (nz & 15)] >>> ((nx & 15) << 2)) & 15;
+                            int prop = sc.secPal[(ns << 4) | id];
+                            int rawEm = (prop >>> 8) & 15;
+                            if (rawEm > 0 && colsWithSrc.contains(SectionPos.getZeroNode(nsx, nsz))) {
+                                em = rawEm;
+                                nEmpty = (prop & 16) != 0;
+                            }
+                        } else {
+                            LevelChunkSection nBlk = sc.secBlk[ns];
+                            BlockState nSt = (nBlk != null)
+                                ? (nBlk.hasOnlyAir() ? air : nBlk.getBlockState(nx & 15, ny & 15, nz & 15))
+                                : sc.getBlockState(chunkSrc, ns, nsx, nsy, nsz, nx, ny, nz, air, bedrock);
+                            em = fastGetEmission(chunkSrc, colsWithSrc, nPos, nsx, nsz, nSt, air);
+                            if (em > 0) nEmpty = isEmptyShape(nSt);
+                        }
+                    }
                     byte[] wb = (nBytes != null) ? nBytes : sc.ensureWritable(updMap, cow, changed, ns, nk);
                     if (sameSec) { pBytes = wb; pEmpty = false; }
                     setNibble(wb, nx & 15, ny & 15, nz & 15, 0);
-                    sc.markAffected(affected, nk, nx, ny, nz);
+                    sc.markAffected(affected, ns, nk, nx, ny, nz);
                     if (em < nOld) {
                         sc.pushDec(nPos, decSkip[d] | nOld);
                     }
                     if (em > 0) {
-                        sc.pushInc(nPos, LightEngine.QueueEntry.increaseLightFromEmission(em, isEmptyShape(nSt)));
+                        sc.pushInc(nPos, LightEngine.QueueEntry.increaseLightFromEmission(em, nEmpty));
                     }
                 } else {
                     sc.pushInc(nPos, incOnly[d] | nOld);
@@ -1819,6 +2057,212 @@ public final class LightAccelRuntime {
         return steps;
     }
 
+    private static void propagateDecreaseInteriorNoEmit(
+        EngineScratch sc, LongSet affected, int ps, long pk, byte[] pBytes,
+        int px, int py, int pz, int plx, int ply, int plz, long entry, int thr
+    ) {
+        long[] decSkip = BfsConstants.DEC_SKIP_MASK;
+        long[] incOnly = BfsConstants.INC_ONLY_MASK;
+        int pLi = (ply << 8) | (plz << 4) | plx;
+        boolean noMark = (plx >= 2 && plx <= 13 && ply >= 2 && ply <= 13 && plz >= 2 && plz <= 13
+            && (sc.secAffMask[ps] & (1 << 13)) != 0);
+        for (int d = 0; d < 6; d++) {
+            if ((entry & (1L << (d + 4))) == 0L) continue;
+            int nLi = pLi + DLI[d];
+            int bi = nLi >>> 1;
+            int oldByte = pBytes[bi];
+            int nOld = ((nLi & 1) == 0 ? oldByte : (oldByte >>> 4)) & 15;
+            if (nOld == 0) continue;
+            int nx = px + DX[d], ny = py + DY[d], nz = pz + DZ[d];
+            long nPos = BlockPos.asLong(nx, ny, nz);
+            if (nOld <= thr) {
+                pBytes[bi] = (byte) ((nLi & 1) == 0 ? (oldByte & 0xF0) : (oldByte & 0x0F));
+                if (!noMark) {
+                    sc.markAffected(affected, ps, pk, nx, ny, nz);
+                }
+                sc.pushDec(nPos, decSkip[d] | nOld);
+            } else {
+                sc.pushInc(nPos, incOnly[d] | nOld);
+            }
+        }
+    }
+
+    private static void propagateDecreaseInteriorRaw4(
+        EngineScratch sc, LongSet affected, LongSet colsWithSrc, int ps, long pk, byte[] pBytes, long[] pRaw4,
+        int psx, int psz, int px, int py, int pz, int plx, int ply, int plz, long entry, int thr
+    ) {
+        long[] decSkip = BfsConstants.DEC_SKIP_MASK;
+        long[] incOnly = BfsConstants.INC_ONLY_MASK;
+        short[] secPal = sc.secPal;
+        int pPalBase = ps << 4;
+        int pLi = (ply << 8) | (plz << 4) | plx;
+        boolean noMark = (plx >= 2 && plx <= 13 && ply >= 2 && ply <= 13 && plz >= 2 && plz <= 13
+            && (sc.secAffMask[ps] & (1 << 13)) != 0);
+        int colChecked = 0; // 0 = unchecked, 1 = no src, 2 = has src
+        for (int d = 0; d < 6; d++) {
+            if ((entry & (1L << (d + 4))) == 0L) continue;
+            int nLi = pLi + DLI[d];
+            int bi = nLi >>> 1;
+            int oldByte = pBytes[bi];
+            int nOld = ((nLi & 1) == 0 ? oldByte : (oldByte >>> 4)) & 15;
+            if (nOld == 0) continue;
+            int nx = px + DX[d], ny = py + DY[d], nz = pz + DZ[d];
+            long nPos = BlockPos.asLong(nx, ny, nz);
+            if (nOld <= thr) {
+                int id = (int) (pRaw4[nLi >>> 4] >>> ((nLi & 15) << 2)) & 15;
+                int prop = secPal[pPalBase | id];
+                int rawEm = (prop >>> 8) & 15;
+                int em = 0;
+                if (rawEm > 0) {
+                    if (colChecked == 0) {
+                        colChecked = colsWithSrc.contains(SectionPos.getZeroNode(psx, psz)) ? 2 : 1;
+                    }
+                    if (colChecked == 2) {
+                        em = rawEm;
+                    }
+                }
+                pBytes[bi] = (byte) ((nLi & 1) == 0 ? (oldByte & 0xF0) : (oldByte & 0x0F));
+                if (!noMark) {
+                    sc.markAffected(affected, ps, pk, nx, ny, nz);
+                }
+                if (em < nOld) {
+                    sc.pushDec(nPos, decSkip[d] | nOld);
+                }
+                if (em > 0) {
+                    sc.pushInc(nPos, LightEngine.QueueEntry.increaseLightFromEmission(em, (prop & 16) != 0));
+                }
+            } else {
+                sc.pushInc(nPos, incOnly[d] | nOld);
+            }
+        }
+    }
+
+    private static boolean isOccludedFromEmpty(
+        EngineScratch sc, LightChunkGetter chunkSrc, int ps, int psx, int psy, int psz,
+        int nx, int ny, int nz, int d, BlockState air, BlockState bedrock
+    ) {
+        BlockState nSt = sc.getBlockState(chunkSrc, ps, psx, psy, psz, nx, ny, nz, air, bedrock);
+        return sc.faceShapeOccludes(Shapes.empty(), LightEngine.getOcclusionShape(nSt, BfsConstants.OPP_DIRS[d]));
+    }
+
+    private static void propagateInteriorAir(
+        EngineScratch sc, LongSet affected, int ps, long pk, byte[] pBytes,
+        int px, int py, int pz, int plx, int ply, int plz, long entry, int maxNbr
+    ) {
+        long[] incSkipEmpty = BfsConstants.INC_SKIP_EMPTY_MASK;
+        int pLi = (ply << 8) | (plz << 4) | plx;
+        boolean noMark = (plx >= 2 && plx <= 13 && ply >= 2 && ply <= 13 && plz >= 2 && plz <= 13
+            && (sc.secAffMask[ps] & (1 << 13)) != 0);
+        for (int d = 0; d < 6; d++) {
+            if ((entry & (1L << (d + 4))) == 0L) continue;
+            int nLi = pLi + DLI[d];
+            int bi = nLi >>> 1;
+            int oldByte = pBytes[bi];
+            int nOld = ((nLi & 1) == 0 ? oldByte : (oldByte >>> 4)) & 15;
+            if (maxNbr <= nOld) continue;
+            pBytes[bi] = (byte) ((nLi & 1) == 0 ? ((oldByte & 0xF0) | maxNbr) : ((oldByte & 0x0F) | (maxNbr << 4)));
+            int nx = px + DX[d], ny = py + DY[d], nz = pz + DZ[d];
+            if (!noMark) {
+                sc.markAffected(affected, ps, pk, nx, ny, nz);
+            }
+            if (maxNbr > 1) {
+                sc.pushInc(BlockPos.asLong(nx, ny, nz), incSkipEmpty[d] | maxNbr);
+            }
+        }
+    }
+
+    private static void propagateInteriorRaw4(
+        EngineScratch sc, LightChunkGetter chunkSrc, LongSet affected,
+        int ps, long pk, byte[] pBytes, long[] pRaw4,
+        int psx, int psy, int psz, int px, int py, int pz, int plx, int ply, int plz,
+        long entry, int fromLvl, int maxNbr, BlockState air, BlockState bedrock
+    ) {
+        long[] incSkipEmpty = BfsConstants.INC_SKIP_EMPTY_MASK;
+        long[] incSkipSolid = BfsConstants.INC_SKIP_SOLID_MASK;
+        short[] secPal = sc.secPal;
+        int pPalBase = ps << 4;
+        int pLi = (ply << 8) | (plz << 4) | plx;
+        boolean noMark = (plx >= 2 && plx <= 13 && ply >= 2 && ply <= 13 && plz >= 2 && plz <= 13
+            && (sc.secAffMask[ps] & (1 << 13)) != 0);
+        for (int d = 0; d < 6; d++) {
+            if ((entry & (1L << (d + 4))) == 0L) continue;
+            int nLi = pLi + DLI[d];
+            int bi = nLi >>> 1;
+            int oldByte = pBytes[bi];
+            int nOld = ((nLi & 1) == 0 ? oldByte : (oldByte >>> 4)) & 15;
+            if (maxNbr <= nOld) continue;
+            int id = (int) (pRaw4[nLi >>> 4] >>> ((nLi & 15) << 2)) & 15;
+            int prop = secPal[pPalBase | id];
+            int newLvl = fromLvl - (prop & 15);
+            if (newLvl <= nOld) continue;
+            boolean nEmpty = (prop & 16) != 0;
+            int nx = px + DX[d], ny = py + DY[d], nz = pz + DZ[d];
+            if (!nEmpty && isOccludedFromEmpty(sc, chunkSrc, ps, psx, psy, psz, nx, ny, nz, d, air, bedrock)) {
+                continue;
+            }
+            pBytes[bi] = (byte) ((nLi & 1) == 0 ? ((oldByte & 0xF0) | newLvl) : ((oldByte & 0x0F) | (newLvl << 4)));
+            if (!noMark) {
+                sc.markAffected(affected, ps, pk, nx, ny, nz);
+            }
+            if (newLvl > 1) {
+                sc.pushInc(BlockPos.asLong(nx, ny, nz),
+                    (nEmpty ? incSkipEmpty[d] : incSkipSolid[d]) | newLvl);
+            }
+        }
+    }
+
+    private static void drainAndPreseedBlockInc(
+        EngineScratch sc, LongArrayFIFOQueue vanInc,
+        DataLayerStorageMap<?> updMap, CowBuckets cow,
+        LongSet changed, LongSet affected
+    ) {
+        int vsz = vanInc.size();
+        if (vsz == 0) return;
+        if (sc.incH == sc.incT) {
+            if (vsz > sc.incQ.length) {
+                int cap = Math.max(EngineScratch.INITIAL_QUEUE_CAP, Integer.highestOneBit(vsz - 1) << 1);
+                if (cap < vsz) cap = vsz;
+                sc.incQ = new long[cap];
+                sc.incMask = cap - 1;
+            }
+            long[] q = sc.incQ;
+            int t = 0;
+            while (!vanInc.isEmpty()) {
+                long pos = vanInc.dequeueLong();
+                long entry = vanInc.dequeueLong();
+                q[t] = pos;
+                q[t + 1] = entry;
+                t += 2;
+                if ((entry & 2048L) != 0L) {
+                    int px = BlockPos.getX(pos), py = BlockPos.getY(pos), pz = BlockPos.getZ(pos);
+                    int ps = sc.fetchSec(updMap, cow, px >> 4, py >> 4, pz >> 4);
+                    DataLayer pDl = sc.secDl[ps];
+                    if (pDl != null) {
+                        int fromLvl = (int) (entry & 15L);
+                        byte[] pBytes = sc.secBytes[ps];
+                        int stored = sc.secEmpty[ps]
+                            ? 0
+                            : (pBytes != null ? getNibble(pBytes, px & 15, py & 15, pz & 15) : pDl.get(px & 15, py & 15, pz & 15));
+                        if (stored < fromLvl) {
+                            long pk = sc.secKey[ps];
+                            byte[] wb = (pBytes != null) ? pBytes : sc.ensureWritable(updMap, cow, changed, ps, pk);
+                            setNibble(wb, px & 15, py & 15, pz & 15, fromLvl);
+                            sc.markAffected(affected, ps, pk, px, py, pz);
+                        }
+                    }
+                }
+            }
+            sc.incH = 0;
+            sc.incT = t;
+        } else {
+            while (!vanInc.isEmpty()) {
+                long pos = vanInc.dequeueLong();
+                long entry = vanInc.dequeueLong();
+                sc.pushInc(pos, entry);
+            }
+        }
+    }
+
     private static int blockPropagateIncrease(
         EngineScratch sc, LightChunkGetter chunkSrc, DataLayerStorageMap<?> updMap,
         CowBuckets cow, LongSet changed, LongSet affected,
@@ -1829,9 +2273,11 @@ public final class LightAccelRuntime {
         long[] incSkipEmpty = BfsConstants.INC_SKIP_EMPTY_MASK;
         long[] incSkipSolid = BfsConstants.INC_SKIP_SOLID_MASK;
         int steps = 0;
-        while (sc.incH < sc.incT) {
-            long pos = sc.incQ[sc.incH++];
-            long entry = sc.incQ[sc.incH++];
+        while (sc.incH != sc.incT) {
+            int hi = sc.incH & sc.incMask;
+            long pos = sc.incQ[hi];
+            long entry = sc.incQ[hi + 1];
+            sc.incH += 2;
             int px = BlockPos.getX(pos), py = BlockPos.getY(pos), pz = BlockPos.getZ(pos);
             int psx = px >> 4, psy = py >> 4, psz = pz >> 4;
             int ps = sc.fetchSec(updMap, cow, psx, psy, psz);
@@ -1851,14 +2297,39 @@ public final class LightAccelRuntime {
                 pBytes = sc.ensureWritable(updMap, cow, changed, ps, pk);
                 pEmpty = false;
                 setNibble(pBytes, px & 15, py & 15, pz & 15, fromLvl);
-                sc.markAffected(affected, pk, px, py, pz);
+                sc.markAffected(affected, ps, pk, px, py, pz);
                 stored = fromLvl;
             }
             if (stored == fromLvl) {
-                BlockState fromState = null;
                 boolean fromEmpty = (entry & 1024L) != 0L;
                 int maxNbr = fromLvl - 1;
-                LevelChunkSection pBlk = sc.getBlkSec(chunkSrc, ps, psx, psy, psz);
+                int plx = px & 15, ply = py & 15, plz = pz & 15;
+                if (fromEmpty && pBytes != null
+                    && plx > 0 && plx < 15 && ply > 0 && ply < 15 && plz > 0 && plz < 15) {
+                    byte pFlags = sc.secFlags[ps];
+                    if ((pFlags & EngineScratch.BLK_LOADED) == 0) {
+                        sc.getBlkSecMiss(chunkSrc, ps, psx, psy, psz);
+                        pFlags = sc.secFlags[ps];
+                    }
+                    if ((pFlags & EngineScratch.BLK_ALL_OPAQUE) != 0) {
+                        steps++;
+                        continue;
+                    }
+                    if ((pFlags & EngineScratch.BLK_ALL_AIR) != 0) {
+                        propagateInteriorAir(sc, affected, ps, pk, pBytes, px, py, pz, plx, ply, plz, entry, maxNbr);
+                        steps++;
+                        continue;
+                    }
+                    long[] pRaw4 = sc.secRaw4[ps];
+                    if (pRaw4 != null) {
+                        propagateInteriorRaw4(
+                            sc, chunkSrc, affected, ps, pk, pBytes, pRaw4,
+                            psx, psy, psz, px, py, pz, plx, ply, plz, entry, fromLvl, maxNbr, air, bedrock);
+                        steps++;
+                        continue;
+                    }
+                }
+                BlockState fromState = null;
 
                 for (int d = 0; d < 6; d++) {
                     if ((entry & (1L << (d + 4))) == 0L) continue;
@@ -1885,23 +2356,37 @@ public final class LightAccelRuntime {
                             : nDl.get(nx & 15, ny & 15, nz & 15));
                     if (maxNbr <= nOld) continue;
 
-                    LevelChunkSection nBlk = sameSec ? pBlk : sc.getBlkSec(chunkSrc, ns, nsx, nsy, nsz);
-                    BlockState nSt;
+                    byte nFlags = sc.secFlags[ns];
+                    if ((nFlags & EngineScratch.BLK_LOADED) == 0) {
+                        sc.getBlkSecMiss(chunkSrc, ns, nsx, nsy, nsz);
+                        nFlags = sc.secFlags[ns];
+                    }
+                    BlockState nSt = null;
                     int newLvl;
                     boolean nEmpty;
-                    if (nBlk != null && nBlk.hasOnlyAir()) {
-                        nSt = air; newLvl = maxNbr; nEmpty = true;
+                    if ((nFlags & EngineScratch.BLK_ALL_AIR) != 0) {
+                        newLvl = maxNbr;
+                        nEmpty = true;
+                    } else if ((nFlags & EngineScratch.BLK_ALL_OPAQUE) != 0) {
+                        continue;
                     } else {
-                        nSt = (nBlk != null)
-                            ? nBlk.getBlockState(nx & 15, ny & 15, nz & 15)
-                            : sc.getBlockState(chunkSrc, ns, nsx, nsy, nsz, nx, ny, nz, air, bedrock);
-                        if (nSt == air) {
-                            newLvl = maxNbr;
-                            nEmpty = true;
-                        } else {
-                            newLvl = fromLvl - Math.max(1, nSt.getLightDampening());
+                        long[] raw4 = sc.secRaw4[ns];
+                        if (raw4 != null) {
+                            int id = (int) (raw4[((ny & 15) << 4) | (nz & 15)] >>> ((nx & 15) << 2)) & 15;
+                            int prop = sc.secPal[(ns << 4) | id];
+                            newLvl = fromLvl - (prop & 15);
                             if (newLvl <= nOld) continue;
-                            nEmpty = isEmptyShape(nSt);
+                            nEmpty = (prop & 16) != 0;
+                        } else {
+                            nSt = sc.getBlockStateFallback(chunkSrc, ns, nsx, nsy, nsz, nx, ny, nz, air, bedrock);
+                            if (nSt == air) {
+                                newLvl = maxNbr;
+                                nEmpty = true;
+                            } else {
+                                newLvl = fromLvl - Math.max(1, nSt.getLightDampening());
+                                if (newLvl <= nOld) continue;
+                                nEmpty = isEmptyShape(nSt);
+                            }
                         }
                     }
                     if (!fromEmpty || !nEmpty) {
@@ -1909,6 +2394,11 @@ public final class LightAccelRuntime {
                             fromState = fromEmpty
                                 ? air
                                 : sc.getBlockState(chunkSrc, ps, psx, psy, psz, px, py, pz, air, bedrock);
+                        }
+                        if (nSt == null) {
+                            nSt = nEmpty
+                                ? air
+                                : sc.getBlockState(chunkSrc, ns, nsx, nsy, nsz, nx, ny, nz, air, bedrock);
                         }
                         if (sc.faceShapeOccludes(
                             LightEngine.getOcclusionShape(fromState, dirs[d]),
@@ -1919,7 +2409,7 @@ public final class LightAccelRuntime {
                     byte[] wb = (nBytes != null) ? nBytes : sc.ensureWritable(updMap, cow, changed, ns, nk);
                     if (sameSec) { pBytes = wb; pEmpty = false; }
                     setNibble(wb, nx & 15, ny & 15, nz & 15, newLvl);
-                    sc.markAffected(affected, nk, nx, ny, nz);
+                    sc.markAffected(affected, ns, nk, nx, ny, nz);
                     if (newLvl > 1) {
                         sc.pushInc(BlockPos.asLong(nx, ny, nz),
                             (nEmpty ? incSkipEmpty[d] : incSkipSolid[d]) | newLvl);
@@ -2337,7 +2827,7 @@ public final class LightAccelRuntime {
         LongOpenHashSet nodes = (LongOpenHashSet) engBridge.marrow$blockNodesToCheck();
         LongArrayFIFOQueue vanDec = (LongArrayFIFOQueue) engBridge.marrow$decreaseQueue();
         LongArrayFIFOQueue vanInc = (LongArrayFIFOQueue) engBridge.marrow$increaseQueue();
-        if (nodes.isEmpty() && vanDec.isEmpty() && (vanInc.isEmpty() || vanInc.size() > 512)) {
+        if (nodes.isEmpty() && vanDec.isEmpty() && vanInc.isEmpty()) {
             return -1;
         }
         if (!(engBridge.marrow$storage() instanceof LightStorageBridge stBridge)) {
@@ -2364,8 +2854,8 @@ public final class LightAccelRuntime {
             while (!vanDec.isEmpty()) {
                 sc.pushDec(vanDec.dequeueLong(), vanDec.dequeueLong());
             }
-            while (!vanInc.isEmpty()) {
-                sc.pushInc(vanInc.dequeueLong(), vanInc.dequeueLong());
+            if (!vanInc.isEmpty()) {
+                sc.drainIntoInc(vanInc);
             }
 
             if (!nodes.isEmpty()) {
@@ -2433,7 +2923,7 @@ public final class LightAccelRuntime {
                     long sk = sc.secKey[s];
                     byte[] wb = sc.ensureWritable(updMap, cow, changed, s, sk);
                     setNibble(wb, x & 15, y & 15, z & 15, 0);
-                    sc.markAffected(affected, sk, x, y, z);
+                    sc.markAffected(affected, s, sk, x, y, z);
                     sc.pushDec(pos, LightEngine.QueueEntry.decreaseAllDirections(old));
                 } else if (!sc.secEmpty[s]
                     || (x & 15) == 0 || (x & 15) == 15
@@ -2549,9 +3039,11 @@ public final class LightAccelRuntime {
         long[] decSkip = BfsConstants.DEC_SKIP_MASK;
         long[] incOnly = BfsConstants.INC_ONLY_MASK;
         int steps = 0;
-        while (sc.decH < sc.decT) {
-            long pos = sc.decQ[sc.decH++];
-            long entry = sc.decQ[sc.decH++];
+        while (sc.decH != sc.decT) {
+            int hi = sc.decH & sc.decMask;
+            long pos = sc.decQ[hi];
+            long entry = sc.decQ[hi + 1];
+            sc.decH += 2;
             int px = BlockPos.getX(pos), py = BlockPos.getY(pos), pz = BlockPos.getZ(pos);
             int psx = px >> 4, psy = py >> 4, psz = pz >> 4;
             int emptyBelow = ((py & 15) == 0 && ((px & 15) == 0 || (px & 15) == 15 || (pz & 15) == 0 || (pz & 15) == 15))
@@ -2563,6 +3055,13 @@ public final class LightAccelRuntime {
             DataLayer pDl = sc.secDl[ps];
             byte[] pBytes = sc.secBytes[ps];
             boolean pEmpty = sc.secEmpty[ps];
+            int plx = px & 15, ply = py & 15, plz = pz & 15;
+            if (!pEmpty && pBytes != null
+                && plx > 0 && plx < 15 && ply > 0 && ply < 15 && plz > 0 && plz < 15) {
+                propagateDecreaseInteriorNoEmit(sc, affected, ps, pk, pBytes, px, py, pz, plx, ply, plz, entry, thr);
+                steps++;
+                continue;
+            }
 
             for (int d = 0; d < 6; d++) {
                 if ((entry & (1L << (d + 4))) == 0L) continue;
@@ -2590,7 +3089,7 @@ public final class LightAccelRuntime {
                     byte[] wb = (nBytes != null) ? nBytes : sc.ensureWritable(updMap, cow, changed, ns, nk);
                     if (sameSec) { pBytes = wb; pEmpty = false; }
                     setNibble(wb, nx & 15, ny & 15, nz & 15, 0);
-                    sc.markAffected(affected, nk, nx, ny, nz);
+                    sc.markAffected(affected, ns, nk, nx, ny, nz);
                     sc.pushDec(nPos, decSkip[d] | nOld);
                     if (emptyBelow != 0 && d >= 2) {
                         propagateFromEmpty(sc, updMap, cow, changed, affected, nx, ny, nz, d, nOld, false, emptyBelow);
@@ -2622,9 +3121,11 @@ public final class LightAccelRuntime {
         long[] incSkipEmpty = BfsConstants.INC_SKIP_EMPTY_MASK;
         long[] incSkipSolid = BfsConstants.INC_SKIP_SOLID_MASK;
         int steps = 0;
-        while (sc.incH < sc.incT) {
-            long pos = sc.incQ[sc.incH++];
-            long entry = sc.incQ[sc.incH++];
+        while (sc.incH != sc.incT) {
+            int hi = sc.incH & sc.incMask;
+            long pos = sc.incQ[hi];
+            long entry = sc.incQ[hi + 1];
+            sc.incH += 2;
             int px = BlockPos.getX(pos), py = BlockPos.getY(pos), pz = BlockPos.getZ(pos);
             int psx = px >> 4, psy = py >> 4, psz = pz >> 4;
             int ps = sc.fetchSec(updMap, cow, psx, psy, psz);
@@ -2644,12 +3145,40 @@ public final class LightAccelRuntime {
                 pBytes = sc.ensureWritable(updMap, cow, changed, ps, pk);
                 pEmpty = false;
                 setNibble(pBytes, px & 15, py & 15, pz & 15, fromLvl);
-                sc.markAffected(affected, pk, px, py, pz);
+                sc.markAffected(affected, ps, pk, px, py, pz);
                 stored = fromLvl;
             }
             if (stored == fromLvl) {
+                boolean fromEmpty = (entry & 1024L) != 0L;
+                int maxNbr = fromLvl - 1;
+                int plx = px & 15, ply = py & 15, plz = pz & 15;
+                if (fromEmpty && pBytes != null
+                    && plx > 0 && plx < 15 && ply > 0 && ply < 15 && plz > 0 && plz < 15) {
+                    byte pFlags = sc.secFlags[ps];
+                    if ((pFlags & EngineScratch.BLK_LOADED) == 0) {
+                        sc.getBlkSecMiss(chunkSrc, ps, psx, psy, psz);
+                        pFlags = sc.secFlags[ps];
+                    }
+                    if ((pFlags & EngineScratch.BLK_ALL_OPAQUE) != 0) {
+                        steps++;
+                        continue;
+                    }
+                    if ((pFlags & EngineScratch.BLK_ALL_AIR) != 0) {
+                        propagateInteriorAir(sc, affected, ps, pk, pBytes, px, py, pz, plx, ply, plz, entry, maxNbr);
+                        steps++;
+                        continue;
+                    }
+                    long[] pRaw4 = sc.secRaw4[ps];
+                    if (pRaw4 != null) {
+                        propagateInteriorRaw4(
+                            sc, chunkSrc, affected, ps, pk, pBytes, pRaw4,
+                            psx, psy, psz, px, py, pz, plx, ply, plz, entry, fromLvl, maxNbr, air, bedrock);
+                        steps++;
+                        continue;
+                    }
+                }
                 BlockState fromState = null;
-                int emptyBelow = ((py & 15) == 0 && ((px & 15) == 0 || (px & 15) == 15 || (pz & 15) == 0 || (pz & 15) == 15))
+                int emptyBelow = (ply == 0 && (plx == 0 || plx == 15 || plz == 0 || plz == 15))
                     ? countEmptyBelow(sc, updMap, cow, curLowestSecY, psx, psy, psz)
                     : 0;
                 // countEmptyBelow probes (psx, psy - k, psz) which can alias/evict slot ps for even k.
@@ -2659,9 +3188,6 @@ public final class LightAccelRuntime {
                     pBytes = sc.secBytes[ps];
                     pEmpty = sc.secEmpty[ps];
                 }
-                boolean fromEmpty = (entry & 1024L) != 0L;
-                int maxNbr = fromLvl - 1;
-                LevelChunkSection pBlk = sc.getBlkSec(chunkSrc, ps, psx, psy, psz);
 
                 for (int d = 0; d < 6; d++) {
                     if ((entry & (1L << (d + 4))) == 0L) continue;
@@ -2688,23 +3214,37 @@ public final class LightAccelRuntime {
                             : nDl.get(nx & 15, ny & 15, nz & 15));
                     if (maxNbr <= nOld) continue;
 
-                    LevelChunkSection nBlk = sameSec ? pBlk : sc.getBlkSec(chunkSrc, ns, nsx, nsy, nsz);
-                    BlockState nSt;
+                    byte nFlags = sc.secFlags[ns];
+                    if ((nFlags & EngineScratch.BLK_LOADED) == 0) {
+                        sc.getBlkSecMiss(chunkSrc, ns, nsx, nsy, nsz);
+                        nFlags = sc.secFlags[ns];
+                    }
+                    BlockState nSt = null;
                     int newLvl;
                     boolean nEmpty;
-                    if (nBlk != null && nBlk.hasOnlyAir()) {
-                        nSt = air; newLvl = maxNbr; nEmpty = true;
+                    if ((nFlags & EngineScratch.BLK_ALL_AIR) != 0) {
+                        newLvl = maxNbr;
+                        nEmpty = true;
+                    } else if ((nFlags & EngineScratch.BLK_ALL_OPAQUE) != 0) {
+                        continue;
                     } else {
-                        nSt = (nBlk != null)
-                            ? nBlk.getBlockState(nx & 15, ny & 15, nz & 15)
-                            : sc.getBlockState(chunkSrc, ns, nsx, nsy, nsz, nx, ny, nz, air, bedrock);
-                        if (nSt == air) {
-                            newLvl = maxNbr;
-                            nEmpty = true;
-                        } else {
-                            newLvl = fromLvl - Math.max(1, nSt.getLightDampening());
+                        long[] raw4 = sc.secRaw4[ns];
+                        if (raw4 != null) {
+                            int id = (int) (raw4[((ny & 15) << 4) | (nz & 15)] >>> ((nx & 15) << 2)) & 15;
+                            int prop = sc.secPal[(ns << 4) | id];
+                            newLvl = fromLvl - (prop & 15);
                             if (newLvl <= nOld) continue;
-                            nEmpty = isEmptyShape(nSt);
+                            nEmpty = (prop & 16) != 0;
+                        } else {
+                            nSt = sc.getBlockStateFallback(chunkSrc, ns, nsx, nsy, nsz, nx, ny, nz, air, bedrock);
+                            if (nSt == air) {
+                                newLvl = maxNbr;
+                                nEmpty = true;
+                            } else {
+                                newLvl = fromLvl - Math.max(1, nSt.getLightDampening());
+                                if (newLvl <= nOld) continue;
+                                nEmpty = isEmptyShape(nSt);
+                            }
                         }
                     }
                     if (!fromEmpty || !nEmpty) {
@@ -2712,6 +3252,11 @@ public final class LightAccelRuntime {
                             fromState = fromEmpty
                                 ? air
                                 : sc.getBlockState(chunkSrc, ps, psx, psy, psz, px, py, pz, air, bedrock);
+                        }
+                        if (nSt == null) {
+                            nSt = nEmpty
+                                ? air
+                                : sc.getBlockState(chunkSrc, ns, nsx, nsy, nsz, nx, ny, nz, air, bedrock);
                         }
                         if (sc.faceShapeOccludes(
                             LightEngine.getOcclusionShape(fromState, dirs[d]),
@@ -2722,7 +3267,7 @@ public final class LightAccelRuntime {
                     byte[] wb = (nBytes != null) ? nBytes : sc.ensureWritable(updMap, cow, changed, ns, nk);
                     if (sameSec) { pBytes = wb; pEmpty = false; }
                     setNibble(wb, nx & 15, ny & 15, nz & 15, newLvl);
-                    sc.markAffected(affected, nk, nx, ny, nz);
+                    sc.markAffected(affected, ns, nk, nx, ny, nz);
                     if (newLvl > 1) {
                         sc.pushInc(BlockPos.asLong(nx, ny, nz),
                             (nEmpty ? incSkipEmpty[d] : incSkipSolid[d]) | newLvl);
@@ -2735,7 +3280,6 @@ public final class LightAccelRuntime {
                             pDl = sc.secDl[ps];
                             pBytes = sc.secBytes[ps];
                             pEmpty = sc.secEmpty[ps];
-                            pBlk = sc.getBlkSec(chunkSrc, ps, psx, psy, psz);
                         }
                     }
                 }
