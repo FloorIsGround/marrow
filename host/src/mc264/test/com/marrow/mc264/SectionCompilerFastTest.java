@@ -4,6 +4,9 @@ import com.marrow.hostcore.Mc264TerrainHooks.MetaHolder;
 import com.marrow.hostcore.Mc264TerrainHooks.RegionAccess;
 import com.marrow.hostcore.Mc264TerrainHooks.SectionCopyAccess;
 import com.mojang.blaze3d.vertex.QuadInstance;
+import com.mojang.blaze3d.vertex.SectionBufferBuilder;
+import com.mojang.renderpearl.api.pipeline.PrimitiveTopology;
+import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -11,6 +14,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import net.minecraft.SharedConstants;
+import net.minecraft.client.color.block.BlockTintSource;
+import net.minecraft.client.model.geom.builders.UVPair;
 import net.minecraft.client.renderer.block.BlockAndTintGetter;
 import net.minecraft.client.renderer.block.BlockModelLighter;
 import net.minecraft.client.renderer.block.BlockStateModelSet;
@@ -28,13 +33,17 @@ import net.minecraft.core.Direction;
 import net.minecraft.core.SectionPos;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.util.SimpleBitStorage;
+import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.CardinalLighting;
 import net.minecraft.world.level.ColorResolver;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.SlabBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
+import net.minecraft.world.level.block.state.properties.SlabType;
 import net.minecraft.world.level.chunk.LinearPalette;
 import net.minecraft.world.level.chunk.Palette;
 import net.minecraft.world.level.chunk.PalettedContainer;
@@ -43,6 +52,8 @@ import net.minecraft.world.level.lighting.LevelLightEngine;
 import net.minecraft.world.level.material.Fluid;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.level.material.Fluids;
+import net.minecraft.world.level.material.WaterFluid;
+import net.minecraft.world.phys.Vec3;
 import org.joml.Vector3f;
 import org.joml.Vector3fc;
 
@@ -367,6 +378,296 @@ public final class SectionCompilerFastTest {
             "clearModelCaches clears all model/renderer references");
     }
 
+    private static final class StubMetaSectionBufferBuilder extends SectionBufferBuilder implements MetaHolder {
+        private Object meta;
+
+        StubMetaSectionBufferBuilder(ChunkSectionLayer layer) {
+            super(null, PrimitiveTopology.QUADS, layer);
+        }
+
+        @Override public Object marrow$getMeta() { return meta; }
+        @Override public void marrow$setMeta(Object meta) { this.meta = meta; }
+    }
+
+    private static int registerWithVanillaFallback(
+        SectionBufferBuilder sbb,
+        BakedQuad quad,
+        ArrayList<BakedQuad> bakedQuads,
+        ChunkSectionLayer layer,
+        Object2IntOpenHashMap<BakedQuad> vanillaCache
+    ) {
+        int idx = RenderpearlTerrainAccel.tryGetOrRegisterBakedQuad(sbb, quad, bakedQuads, layer, vanillaCache);
+        if (idx >= 0) {
+            return idx;
+        }
+        int next = bakedQuads.size();
+        int existing = vanillaCache.putIfAbsent(quad, next);
+        if (existing != -1) {
+            return existing;
+        }
+        bakedQuads.add(quad);
+        return next;
+    }
+
+    private static void testFluidQuadCachePureAndOverflow() {
+        RenderpearlTerrainAccel.FluidQuadCache fqc = new RenderpearlTerrainAccel.FluidQuadCache();
+        long uv0 = UVPair.pack(0.0f, 0.0f);
+        long uv1 = UVPair.pack(0.0f, 0.25f);
+        long uv2 = UVPair.pack(0.25f, 0.25f);
+        long uv3 = UVPair.pack(0.25f, 0.0f);
+
+        // Exact float-bit distinction (+0.0f vs -0.0f, 1-ULP difference, 1-bit UV difference) & identity reuse.
+        BakedQuad posZero = fqc.getOrCreate(0.0f, 0.5f, 0.0f, 0.0f, 0.5f, 1.0f, 1.0f, 0.5f, 1.0f, 1.0f, 0.5f, 0.0f,
+            uv0, uv1, uv2, uv3, null);
+        BakedQuad posZeroHit = fqc.getOrCreate(0.0f, 0.5f, 0.0f, 0.0f, 0.5f, 1.0f, 1.0f, 0.5f, 1.0f, 1.0f, 0.5f, 0.0f,
+            uv0, uv1, uv2, uv3, null);
+        check(posZero != null && posZero == posZeroHit && posZero.materialInfo() == null,
+            "identical key returns exact canonical BakedQuad instance");
+        BakedQuad negZero = fqc.getOrCreate(-0.0f, 0.5f, 0.0f, 0.0f, 0.5f, 1.0f, 1.0f, 0.5f, 1.0f, 1.0f, 0.5f, 0.0f,
+            uv0, uv1, uv2, uv3, null);
+        check(negZero != null && posZero != negZero && !posZero.equals(negZero), "+0.0f and -0.0f do not collide");
+        BakedQuad ulpDiff = fqc.getOrCreate(0.0f, Math.nextUp(0.5f), 0.0f, 0.0f, 0.5f, 1.0f, 1.0f, 0.5f, 1.0f, 1.0f, 0.5f, 0.0f,
+            uv0, uv1, uv2, uv3, null);
+        check(ulpDiff != null && ulpDiff != posZero && !ulpDiff.equals(posZero), "1-ULP vertex difference does not collide");
+        BakedQuad uvDiff = fqc.getOrCreate(0.0f, 0.5f, 0.0f, 0.0f, 0.5f, 1.0f, 1.0f, 0.5f, 1.0f, 1.0f, 0.5f, 0.0f,
+            uv0 ^ 1L, uv1, uv2, uv3, null);
+        check(uvDiff != null && uvDiff != posZero && !uvDiff.equals(posZero), "1-bit UV difference does not collide");
+
+        // getOrCreateBack shares immutable Vector3f instances with fwd and caches canonically.
+        BakedQuad back0 = fqc.getOrCreateBack(posZero, uv0, uv3, uv2, uv1, null);
+        BakedQuad back1 = fqc.getOrCreateBack(posZero, uv0, uv3, uv2, uv1, null);
+        check(back0 != null && back0 == back1 && back0.position0() == posZero.position0()
+            && back0.position1() == posZero.position3(),
+            "getOrCreateBack caches canonically and shares corner Vector3f instances");
+
+        // Bounded overflow: fill to MAX_ENTRIES, verify existing entries still hit and new entry returns null.
+        fqc.clear();
+        check(fqc.size == 0, "clear resets size to 0");
+        BakedQuad firstEntry = null;
+        for (int i = 0; i < RenderpearlTerrainAccel.FluidQuadCache.MAX_ENTRIES; i++) {
+            float y = 0.0001f * (i + 1);
+            BakedQuad q = fqc.getOrCreate(0.0f, y, 0.0f, 0.0f, y, 1.0f, 1.0f, y, 1.0f, 1.0f, y, 0.0f,
+                uv0, uv1, uv2, uv3, null);
+            check(q != null, "insert " + i + " succeeds below MAX_ENTRIES");
+            if (i == 0) firstEntry = q;
+        }
+        check(fqc.size == RenderpearlTerrainAccel.FluidQuadCache.MAX_ENTRIES, "size reached MAX_ENTRIES");
+        check(fqc.getOrCreate(0.0f, 0.0001f, 0.0f, 0.0f, 0.0001f, 1.0f, 1.0f, 0.0001f, 1.0f, 1.0f, 0.0001f, 0.0f,
+            uv0, uv1, uv2, uv3, null) == firstEntry, "existing entry still hits when full");
+        check(fqc.getOrCreate(0.0f, 0.9999f, 0.0f, 0.0f, 0.9999f, 1.0f, 1.0f, 0.9999f, 1.0f, 1.0f, 0.9999f, 0.0f,
+            uv0, uv1, uv2, uv3, null) == null, "overflow returns null cleanly");
+
+        // Between-section flush triggers above FLUSH_THRESHOLD and restores insert capacity.
+        fqc.maybeFlushBetweenSections();
+        check(fqc.size == 0, "maybeFlushBetweenSections flushes when size >= FLUSH_THRESHOLD");
+        check(fqc.getOrCreate(0.0f, 0.001f, 0.0f, 1.0f, 0.001f, 0.0f, 1.0f, 0.001f, 1.0f, 0.0f, 0.001f, 1.0f,
+            uv0, uv3, uv2, uv1, null) != null, "insert works after flush");
+    }
+
+    private static void testFluidQuadCacheFlatUpDownDirections() {
+        RenderpearlTerrainAccel.FluidQuadCache fqc = new RenderpearlTerrainAccel.FluidQuadCache();
+        long uv0 = UVPair.pack(0.0f, 0.0f);
+        long uv1 = UVPair.pack(0.0f, 0.25f);
+        long uv2 = UVPair.pack(0.25f, 0.25f);
+        long uv3 = UVPair.pack(0.25f, 0.0f);
+
+        // Tier 1 flat UP: single-sided then upgraded to double-sided, and MRU slot 0/1 reuse.
+        float hWater = 0.8878889f;
+        float hLava = 0.7767778f;
+        check(fqc.getOrCreateFlatUpPair(hWater, uv0, uv1, uv2, uv3, false), "flat UP single-sided created");
+        BakedQuad wFwd0 = fqc.pairFwd;
+        check(wFwd0 != null && fqc.pairBack == null && wFwd0.direction() == Direction.UP && wFwd0.materialInfo() == null,
+            "flat UP single-sided fields");
+        check(fqc.getOrCreateFlatUpPair(hWater, uv0, uv1, uv2, uv3, true), "flat UP upgraded to double-sided");
+        BakedQuad wFwd1 = fqc.pairFwd;
+        BakedQuad wBack1 = fqc.pairBack;
+        check(wFwd1 == wFwd0 && wBack1 != null && wBack1.direction() == Direction.DOWN,
+            "flat UP upgrade reuses canonical fwd and creates back");
+        check(wBack1.position0() == wFwd0.position0() && wBack1.position1() == wFwd0.position3(),
+            "flat UP back shares immutable corner Vector3f instances with fwd");
+
+        // Second flat UP height enters MRU slot 0 while water shifts to MRU slot 1.
+        check(fqc.getOrCreateFlatUpPair(hLava, uv0, uv1, uv2, uv3, true), "second flat UP height created");
+        BakedQuad lFwd = fqc.pairFwd;
+        BakedQuad lBack = fqc.pairBack;
+        check(lFwd != wFwd0 && lBack != wBack1, "distinct height produces distinct canonical quads");
+        check(fqc.getOrCreateFlatUpPair(hWater, uv0, uv1, uv2, uv3, true), "MRU slot 1 hit for water");
+        check(fqc.pairFwd == wFwd0 && fqc.pairBack == wBack1, "MRU slot 1 returns exact canonical instances");
+
+        // Cross-face canonical equality: UP back at y=0.001f and flat DOWN at y=0.001f share the exact same BakedQuad.
+        long dUv0 = uv0, dUv1 = uv3, dUv2 = uv2, dUv3 = uv1;
+        BakedQuad downQ = fqc.getOrCreateFlatDown(0.001f, dUv0, dUv1, dUv2, dUv3);
+        check(downQ != null && downQ.direction() == Direction.DOWN, "flat DOWN created");
+        check(fqc.getOrCreateFlatDown(0.001f, dUv0, dUv1, dUv2, dUv3) == downQ, "flat DOWN MRU hit");
+        check(fqc.getOrCreateFlatUpPair(0.001f, uv0, uv1, uv2, uv3, true), "flat UP at y=0.001f created");
+        check(fqc.pairBack == downQ && fqc.pairBack.equals(downQ),
+            "UP backward at y=0.001f shares exact canonical instance with DOWN forward");
+
+        // Direction separation.
+        BakedQuad upQ = fqc.getOrCreate(0.0f, 0.5f, 0.0f, 0.0f, 0.5f, 1.0f, 1.0f, 0.5f, 1.0f, 1.0f, 0.5f, 0.0f,
+            uv0, uv1, uv2, uv3, Direction.UP);
+        BakedQuad northQ = fqc.getOrCreate(0.0f, 0.5f, 0.0f, 0.0f, 0.5f, 1.0f, 1.0f, 0.5f, 1.0f, 1.0f, 0.5f, 0.0f,
+            uv0, uv1, uv2, uv3, Direction.NORTH);
+        check(upQ != northQ && !upQ.equals(northQ), "direction difference does not collide");
+
+        // Tier 1 overflow behavior when backing table is full.
+        fqc.clear();
+        for (int i = 0; i < RenderpearlTerrainAccel.FluidQuadCache.MAX_ENTRIES; i++) {
+            float y = 0.0001f * (i + 1);
+            fqc.getOrCreate(0.0f, y, 0.0f, 0.0f, y, 1.0f, 1.0f, y, 1.0f, 1.0f, y, 0.0f,
+                uv0, uv1, uv2, uv3, Direction.UP);
+        }
+        check(!fqc.getOrCreateFlatUpPair(0.9999f, uv0, uv1, uv2, uv3, true), "flat UP overflow returns false cleanly");
+        check(fqc.getOrCreateFlatDown(0.9999f, dUv0, dUv1, dUv2, dUv3) == null, "flat DOWN overflow returns null cleanly");
+    }
+
+    private static void testTryGetOrRegisterFluidQuadDedupAndBackfill() {
+        boolean prevRebuild = RenderpearlTerrainAccel.terrainRebuildEnabled;
+        RenderpearlTerrainAccel.CompileContext ctx = RenderpearlTerrainAccel.compileContextForTest();
+        try {
+            long uv0 = UVPair.pack(0.0f, 0.0f);
+            long uv1 = UVPair.pack(0.0f, 0.25f);
+            long uv2 = UVPair.pack(0.25f, 0.25f);
+            long uv3 = UVPair.pack(0.25f, 0.0f);
+            BakedQuad canonFwd = new BakedQuad(
+                new Vector3f(0f, 0.8878889f, 0f), new Vector3f(0f, 0.8878889f, 1f),
+                new Vector3f(1f, 0.8878889f, 1f), new Vector3f(1f, 0.8878889f, 0f),
+                uv0, uv1, uv2, uv3, null, null
+            );
+            BakedQuad canonBack = new BakedQuad(
+                canonFwd.position0(), canonFwd.position3(), canonFwd.position2(), canonFwd.position1(),
+                uv0, uv3, uv2, uv1, null, null
+            );
+            BakedQuad freshEqualFwd = new BakedQuad(
+                new Vector3f(0f, 0.8878889f, 0f), new Vector3f(0f, 0.8878889f, 1f),
+                new Vector3f(1f, 0.8878889f, 1f), new Vector3f(1f, 0.8878889f, 0f),
+                uv0, uv1, uv2, uv3, null, null
+            );
+            BakedQuad blockQuad = new BakedQuad(
+                new Vector3f(0f, 1f, 0f), new Vector3f(0f, 1f, 1f),
+                new Vector3f(1f, 1f, 1f), new Vector3f(1f, 1f, 0f),
+                0L, 0L, 0L, 0L, null,
+                new BakedQuad.MaterialInfo(null, ChunkSectionLayer.SOLID, null, null, null, -1, null, 0)
+            );
+            check(canonFwd != freshEqualFwd && canonFwd.equals(freshEqualFwd),
+                "freshEqualFwd is distinct object equal by value to canonFwd");
+
+            // 0. Bare Marrow: terrainRebuildEnabled == false must always return -1.
+            RenderpearlTerrainAccel.terrainRebuildEnabled = false;
+            ctx.canonicalFluidQuad = canonFwd;
+            StubMetaSectionBufferBuilder bareSbb = new StubMetaSectionBufferBuilder(ChunkSectionLayer.TRANSLUCENT);
+            Object2IntOpenHashMap<BakedQuad> bareVanilla = new Object2IntOpenHashMap<>();
+            bareVanilla.defaultReturnValue(-1);
+            check(RenderpearlTerrainAccel.tryGetOrRegisterBakedQuad(
+                bareSbb, canonFwd, new ArrayList<>(), ChunkSectionLayer.TRANSLUCENT, bareVanilla) == -1,
+                "bare Marrow returns -1 even for canonical fluid quad");
+
+            RenderpearlTerrainAccel.terrainRebuildEnabled = true;
+
+            // 1. Pure canonical alternating pair (ocean surface): zero vanillaCache touches, exact MRU hits.
+            StubMetaSectionBufferBuilder sbb1 = new StubMetaSectionBufferBuilder(ChunkSectionLayer.TRANSLUCENT);
+            ArrayList<BakedQuad> list1 = new ArrayList<>();
+            Object2IntOpenHashMap<BakedQuad> van1 = new Object2IntOpenHashMap<>();
+            van1.defaultReturnValue(-1);
+            for (int i = 0; i < 16; i++) {
+                ctx.canonicalFluidQuad = canonFwd;
+                check(registerWithVanillaFallback(sbb1, canonFwd, list1, ChunkSectionLayer.TRANSLUCENT, van1) == 0,
+                    "pure canonical fwd idx == 0 iter=" + i);
+                ctx.canonicalFluidQuad = canonBack;
+                check(registerWithVanillaFallback(sbb1, canonBack, list1, ChunkSectionLayer.TRANSLUCENT, van1) == 1,
+                    "pure canonical back idx == 1 iter=" + i);
+            }
+            check(list1.size() == 2
+                && (RenderpearlTerrainAccel.DISABLE_FLUID_QUAD_CACHE ? van1.size() == 2 : van1.isEmpty()),
+                "pure canonical fluid path deduplicates to 2 entries (vanillaCache empty iff enabled)");
+            RenderpearlTerrainAccel.onSectionBufferBuilt(
+                null, sbb1, ChunkSectionLayer.TRANSLUCENT, PrimitiveTopology.QUADS, list1);
+
+            // 2. Canonical first, then non-canonical equal: backfills vanillaCache so zero duplicates occur.
+            StubMetaSectionBufferBuilder sbb2 = new StubMetaSectionBufferBuilder(ChunkSectionLayer.TRANSLUCENT);
+            ArrayList<BakedQuad> list2 = new ArrayList<>();
+            Object2IntOpenHashMap<BakedQuad> van2 = new Object2IntOpenHashMap<>();
+            van2.defaultReturnValue(-1);
+            ctx.canonicalFluidQuad = canonFwd;
+            check(registerWithVanillaFallback(sbb2, canonFwd, list2, ChunkSectionLayer.TRANSLUCENT, van2) == 0,
+                "ordering2 canonical first idx == 0");
+            ctx.canonicalFluidQuad = null;
+            check(registerWithVanillaFallback(sbb2, freshEqualFwd, list2, ChunkSectionLayer.TRANSLUCENT, van2) == 0,
+                "ordering2 non-canonical equal dedups to idx == 0 via backfill");
+            ctx.canonicalFluidQuad = canonFwd;
+            check(registerWithVanillaFallback(sbb2, canonFwd, list2, ChunkSectionLayer.TRANSLUCENT, van2) == 0,
+                "ordering2 subsequent canonical still dedups to idx == 0");
+            check(list2.size() == 1, "ordering2 no duplicate BakedQuad registered");
+            RenderpearlTerrainAccel.onSectionBufferBuilt(
+                null, sbb2, ChunkSectionLayer.TRANSLUCENT, PrimitiveTopology.QUADS, list2);
+
+            // 3. Non-canonical first, then canonical equal: sees !vanillaCache.isEmpty() and dedups cleanly.
+            StubMetaSectionBufferBuilder sbb3 = new StubMetaSectionBufferBuilder(ChunkSectionLayer.TRANSLUCENT);
+            ArrayList<BakedQuad> list3 = new ArrayList<>();
+            Object2IntOpenHashMap<BakedQuad> van3 = new Object2IntOpenHashMap<>();
+            van3.defaultReturnValue(-1);
+            ctx.canonicalFluidQuad = null;
+            check(registerWithVanillaFallback(sbb3, freshEqualFwd, list3, ChunkSectionLayer.TRANSLUCENT, van3) == 0,
+                "ordering3 non-canonical first idx == 0");
+            ctx.canonicalFluidQuad = canonFwd;
+            check(registerWithVanillaFallback(sbb3, canonFwd, list3, ChunkSectionLayer.TRANSLUCENT, van3) == 0,
+                "ordering3 canonical equal dedups to idx == 0");
+            check(list3.size() == 1, "ordering3 no duplicate BakedQuad registered");
+            RenderpearlTerrainAccel.onSectionBufferBuilt(
+                null, sbb3, ChunkSectionLayer.TRANSLUCENT, PrimitiveTopology.QUADS, list3);
+
+            // 4. Block quad, then non-canonical fluid, then canonical equal fluid.
+            StubMetaSectionBufferBuilder sbb4 = new StubMetaSectionBufferBuilder(ChunkSectionLayer.TRANSLUCENT);
+            ArrayList<BakedQuad> list4 = new ArrayList<>();
+            Object2IntOpenHashMap<BakedQuad> van4 = new Object2IntOpenHashMap<>();
+            van4.defaultReturnValue(-1);
+            ctx.canonicalFluidQuad = null;
+            check(registerWithVanillaFallback(sbb4, blockQuad, list4, ChunkSectionLayer.TRANSLUCENT, van4) == 0,
+                "ordering4 block quad idx == 0");
+            check(registerWithVanillaFallback(sbb4, freshEqualFwd, list4, ChunkSectionLayer.TRANSLUCENT, van4) == 1,
+                "ordering4 non-canonical fluid idx == 1");
+            ctx.canonicalFluidQuad = canonFwd;
+            check(registerWithVanillaFallback(sbb4, canonFwd, list4, ChunkSectionLayer.TRANSLUCENT, van4) == 1,
+                "ordering4 canonical equal dedups to idx == 1");
+            check(list4.size() == 2, "ordering4 exact 2 unique quads");
+            RenderpearlTerrainAccel.onSectionBufferBuilt(
+                null, sbb4, ChunkSectionLayer.TRANSLUCENT, PrimitiveTopology.QUADS, list4);
+
+            // 5. Non-canonical fluid, then block quad (creates BuilderState), then canonical equal fluid.
+            StubMetaSectionBufferBuilder sbb5 = new StubMetaSectionBufferBuilder(ChunkSectionLayer.TRANSLUCENT);
+            ArrayList<BakedQuad> list5 = new ArrayList<>();
+            Object2IntOpenHashMap<BakedQuad> van5 = new Object2IntOpenHashMap<>();
+            van5.defaultReturnValue(-1);
+            ctx.canonicalFluidQuad = null;
+            check(registerWithVanillaFallback(sbb5, freshEqualFwd, list5, ChunkSectionLayer.TRANSLUCENT, van5) == 0,
+                "ordering5 non-canonical fluid idx == 0");
+            check(registerWithVanillaFallback(sbb5, blockQuad, list5, ChunkSectionLayer.TRANSLUCENT, van5) == 1,
+                "ordering5 block quad idx == 1");
+            ctx.canonicalFluidQuad = canonFwd;
+            check(registerWithVanillaFallback(sbb5, canonFwd, list5, ChunkSectionLayer.TRANSLUCENT, van5) == 0,
+                "ordering5 canonical equal dedups to idx == 0 even after block quad created BuilderState");
+            check(list5.size() == 2, "ordering5 exact 2 unique quads");
+            RenderpearlTerrainAccel.onSectionBufferBuilt(
+                null, sbb5, ChunkSectionLayer.TRANSLUCENT, PrimitiveTopology.QUADS, list5);
+
+            // 6. Verify pooled BuilderState reset cleanly after release (hasNonCanonicalFluid cleared).
+            StubMetaSectionBufferBuilder sbb6 = new StubMetaSectionBufferBuilder(ChunkSectionLayer.TRANSLUCENT);
+            ArrayList<BakedQuad> list6 = new ArrayList<>();
+            Object2IntOpenHashMap<BakedQuad> van6 = new Object2IntOpenHashMap<>();
+            van6.defaultReturnValue(-1);
+            ctx.canonicalFluidQuad = canonFwd;
+            check(registerWithVanillaFallback(sbb6, canonFwd, list6, ChunkSectionLayer.TRANSLUCENT, van6) == 0,
+                "post-release pooled BuilderState accepts canonical fluid cleanly");
+            check(RenderpearlTerrainAccel.DISABLE_FLUID_QUAD_CACHE ? van6.size() == 1 : van6.isEmpty(),
+                "post-release pooled BuilderState respects fluid_quad_cache state");
+            RenderpearlTerrainAccel.onSectionBufferBuilt(
+                null, sbb6, ChunkSectionLayer.TRANSLUCENT, PrimitiveTopology.QUADS, list6);
+        } finally {
+            ctx.canonicalFluidQuad = null;
+            RenderpearlTerrainAccel.terrainRebuildEnabled = prevRebuild;
+        }
+    }
+
     private static final class StubMetaHolder implements MetaHolder {
         private Object meta;
 
@@ -412,6 +713,8 @@ public final class SectionCompilerFastTest {
             SharedConstants.tryDetectVersion();
             Bootstrap.bootStrap();
             testClassifyQuadShape();
+            testFluidQuadCacheFlatUpDownDirections();
+            testTryGetOrRegisterFluidQuadDedupAndBackfill();
             testRenderSectionRegionSubclassFallback();
             testQuadShapeCacheResetOnModelSetChange();
             testRegionBlockCacheLifecycle();
@@ -678,12 +981,27 @@ public final class SectionCompilerFastTest {
             BakedQuad quad, int tint, int shade, int light
         ) {}
 
-        private static void assertFluidParity(
+        private static List<EmittedFluidQuad> assertFluidParity(
             String label,
             FluidStateModelSet modelSet,
             MockWorld world,
             int ox, int oy, int oz,
             int lx, int ly, int lz
+        ) {
+            List<EmittedFluidQuad> cachedOut = assertFluidParityMode(
+                label + "[cached]", modelSet, world, ox, oy, oz, lx, ly, lz, true);
+            assertFluidParityMode(
+                label + "[uncached]", modelSet, world, ox, oy, oz, lx, ly, lz, false);
+            return cachedOut;
+        }
+
+        private static List<EmittedFluidQuad> assertFluidParityMode(
+            String label,
+            FluidStateModelSet modelSet,
+            MockWorld world,
+            int ox, int oy, int oz,
+            int lx, int ly, int lz,
+            boolean useQuadCache
         ) {
             RenderpearlTerrainAccel.RegionBlockCache rbc = new RenderpearlTerrainAccel.RegionBlockCache();
             world.populateCache(rbc, ox, oy, oz);
@@ -705,11 +1023,12 @@ public final class SectionCompilerFastTest {
             int idx = ((ly + 2) * 20 + (lz + 2)) * 20 + (lx + 2);
             BlockPos.MutableBlockPos scratch = new BlockPos.MutableBlockPos();
             RenderpearlTerrainAccel.tesselateFluidFast(
+                RenderpearlTerrainAccel.compileContextForTest(),
                 modelSet, world, rbc, flc, pos, scratch,
                 wx, wy, wz, lx, ly, lz, idx,
                 (layer, x, y, z, q, tint, shade, light) ->
                     actual.add(new EmittedFluidQuad(layer, x, y, z, q, tint, shade, light)),
-                bs, fs
+                bs, fs, useQuadCache
             );
 
             check(actual.size() == expected.size(),
@@ -722,16 +1041,50 @@ public final class SectionCompilerFastTest {
                     label + " quad[" + i + "] meta mismatch: got=" + a + " exp=" + e);
                 check(a.quad.direction() == e.quad.direction() && a.quad.materialInfo() == e.quad.materialInfo(),
                     label + " quad[" + i + "] dir/material mismatch");
+                boolean vertical = a.quad.direction() == Direction.UP || a.quad.direction() == Direction.DOWN;
                 for (int v = 0; v < 4; v++) {
                     Vector3fc ap = a.quad.position(v);
                     Vector3fc ep = e.quad.position(v);
-                    check(Math.abs(ap.x() - ep.x()) <= 1e-6f
-                        && Math.abs(ap.y() - ep.y()) <= 1e-6f
-                        && Math.abs(ap.z() - ep.z()) <= 1e-6f,
-                        label + " quad[" + i + "] pos[" + v + "] mismatch: got=" + ap + " exp=" + ep);
+                    if (vertical) {
+                        check(Float.floatToIntBits(ap.x()) == Float.floatToIntBits(ep.x())
+                            && Float.floatToIntBits(ap.y()) == Float.floatToIntBits(ep.y())
+                            && Float.floatToIntBits(ap.z()) == Float.floatToIntBits(ep.z()),
+                            label + " quad[" + i + "] vertical pos[" + v + "] not bit-exact: got=" + ap + " exp=" + ep);
+                    } else {
+                        check(Math.abs(ap.x() - ep.x()) <= 1e-6f
+                            && Math.abs(ap.y() - ep.y()) <= 1e-6f
+                            && Math.abs(ap.z() - ep.z()) <= 1e-6f,
+                            label + " quad[" + i + "] pos[" + v + "] mismatch: got=" + ap + " exp=" + ep);
+                    }
                     check(a.quad.packedUV(v) == e.quad.packedUV(v),
                         label + " quad[" + i + "] uv[" + v + "] mismatch");
                 }
+            }
+            return actual;
+        }
+
+        private static final class CustomFlowWaterFluid extends WaterFluid {
+            private net.minecraft.core.Holder.Reference<Fluid> holder;
+
+            CustomFlowWaterFluid() {
+                super(Fluid.Properties.of());
+            }
+
+            @SuppressWarnings("unchecked")
+            static CustomFlowWaterFluid create() throws Exception {
+                CustomFlowWaterFluid f = allocateWithoutCtor(CustomFlowWaterFluid.class);
+                java.lang.reflect.Method m = net.minecraft.core.Holder.Reference.class.getMethod(
+                    "createIntrusive", net.minecraft.core.HolderOwner.class, Object.class);
+                f.holder = (net.minecraft.core.Holder.Reference<Fluid>) m.invoke(null, null, f);
+                return f;
+            }
+
+            @SuppressWarnings("deprecation")
+            @Override public net.minecraft.core.Holder.Reference<Fluid> builtInRegistryHolder() { return holder; }
+            @Override public float getOwnHeight(FluidState state) { return 8.0f / 9.0f; }
+            @Override public boolean isEmpty() { return false; }
+            @Override public Vec3 getFlow(BlockGetter level, BlockPos pos, FluidState fluidState) {
+                return new Vec3(1.0, 0.0, 0.0);
             }
         }
 
@@ -789,6 +1142,154 @@ public final class SectionCompilerFastTest {
             w5.set(wx, wy, wz - 1, Blocks.GLASS.defaultBlockState());
             w5.set(wx, wy - 1, wz, Blocks.STONE.defaultBlockState());
             assertFluidParity("lava_no_overlay", modelSet, w5, ox, oy, oz, lx, ly, lz);
+
+            // Case 6: Ocean surface interior (flat still water) + canonical quad identity reuse across blocks.
+            MockWorld wOcean = new MockWorld();
+            for (int dz = -2; dz <= 2; dz++) {
+                for (int dx = -2; dx <= 2; dx++) {
+                    wOcean.set(wx + dx, wy, wz + dz, Blocks.WATER.defaultBlockState());
+                    wOcean.set(wx + dx, wy - 1, wz + dz, Blocks.WATER.defaultBlockState());
+                }
+            }
+            List<EmittedFluidQuad> oceanA = assertFluidParity("ocean_interior_A", modelSet, wOcean, ox, oy, oz, lx, ly, lz);
+            List<EmittedFluidQuad> oceanB = assertFluidParity("ocean_interior_B", modelSet, wOcean, ox, oy, oz, lx + 1, ly, lz);
+            check(oceanA.size() == 2 && oceanB.size() == 2, "ocean surface emits fwd+back UP pair");
+            check(oceanA.get(0).quad == oceanB.get(0).quad && oceanA.get(1).quad == oceanB.get(1).quad,
+                "adjacent ocean surface blocks reuse exact canonical BakedQuad instances");
+
+            // Case 7: Shoreline still water next to solid stone/sand (empty neighbors with solid below -> zero flow).
+            MockWorld wShore = new MockWorld();
+            wShore.set(wx, wy, wz, Blocks.WATER.defaultBlockState());
+            wShore.set(wx - 1, wy, wz, Blocks.WATER.defaultBlockState());
+            wShore.set(wx + 1, wy, wz, Blocks.STONE.defaultBlockState());
+            wShore.set(wx + 1, wy - 1, wz, Blocks.STONE.defaultBlockState());
+            wShore.set(wx, wy, wz - 1, Blocks.SAND.defaultBlockState());
+            wShore.set(wx, wy - 1, wz - 1, Blocks.SAND.defaultBlockState());
+            wShore.set(wx, wy, wz + 1, Blocks.WATER.defaultBlockState());
+            wShore.set(wx, wy - 1, wz, Blocks.SAND.defaultBlockState());
+            assertFluidParity("shoreline_solid", modelSet, wShore, ox, oy, oz, lx, ly, lz);
+
+            // Case 8: Water flowing over a ledge (air neighbor with water directly below it -> non-zero flow).
+            MockWorld wLedge = new MockWorld();
+            wLedge.set(wx, wy, wz, Blocks.WATER.defaultBlockState());
+            wLedge.set(wx, wy - 1, wz, Blocks.STONE.defaultBlockState());
+            wLedge.set(wx + 1, wy - 1, wz, Fluids.WATER.getFlowing(8).createLegacyBlock());
+            assertFluidParity("ledge_water_below_flow", modelSet, wLedge, ox, oy, oz, lx, ly, lz);
+
+            // Case 9: Falling water with solid wall + horizontal gradient (exercises isFalling() fallback).
+            MockWorld wFall = new MockWorld();
+            wFall.set(wx, wy, wz, Fluids.WATER.getFlowing(8).createLegacyBlock());
+            wFall.set(wx + 1, wy, wz, Fluids.WATER.getFlowing(4).createLegacyBlock());
+            wFall.set(wx - 1, wy, wz, Blocks.STONE.defaultBlockState());
+            wFall.set(wx, wy - 1, wz, Blocks.WATER.defaultBlockState());
+            assertFluidParity("falling_horizontal_grad", modelSet, wFall, ox, oy, oz, lx, ly, lz);
+
+            // Case 10: Flat water surface with diagonal fluid-above column -> raises NE corner to 1.0f.
+            MockWorld wDiagAbove = new MockWorld();
+            for (int dz = -1; dz <= 1; dz++) {
+                for (int dx = -1; dx <= 1; dx++) {
+                    wDiagAbove.set(wx + dx, wy, wz + dz, Blocks.WATER.defaultBlockState());
+                    wDiagAbove.set(wx + dx, wy - 1, wz + dz, Blocks.WATER.defaultBlockState());
+                }
+            }
+            wDiagAbove.set(wx + 1, wy + 1, wz - 1, Blocks.WATER.defaultBlockState());
+            assertFluidParity("diagonal_water_above", modelSet, wDiagAbove, ox, oy, oz, lx, ly, lz);
+
+            // Case 11a: Solid ceiling over entire 3x3 at y+1 -> shouldRenderBackwardUpFace == false (1 UP quad).
+            MockWorld wClosedCeil = new MockWorld();
+            wClosedCeil.set(wx, wy, wz, Blocks.WATER.defaultBlockState());
+            wClosedCeil.set(wx, wy - 1, wz, Blocks.WATER.defaultBlockState());
+            for (int dz = -1; dz <= 1; dz++) {
+                for (int dx = -1; dx <= 1; dx++) {
+                    wClosedCeil.set(wx + dx, wy, wz + dz, Blocks.WATER.defaultBlockState());
+                    wClosedCeil.set(wx + dx, wy + 1, wz + dz, Blocks.STONE.defaultBlockState());
+                }
+            }
+            List<EmittedFluidQuad> closedQ = assertFluidParity("solid_ceiling_enclosed", modelSet, wClosedCeil, ox, oy, oz, lx, ly, lz);
+            check(closedQ.size() == 1, "fully enclosed solid ceiling emits single-sided UP quad");
+
+            // Case 11b: Solid ceiling with 1 diagonal air gap at y+1 -> shouldRenderBackwardUpFace == true (2 UP quads).
+            wClosedCeil.set(wx + 1, wy + 1, wz + 1, Blocks.AIR.defaultBlockState());
+            List<EmittedFluidQuad> openCornerQ = assertFluidParity("solid_ceiling_open_corner", modelSet, wClosedCeil, ox, oy, oz, lx, ly, lz);
+            check(openCornerQ.size() == 2, "solid ceiling with diagonal air gap emits double-sided UP quad");
+
+            // Case 12: Waterlogged bottom slab surrounded by water + air above.
+            MockWorld wSlab = new MockWorld();
+            BlockState wlSlab = Blocks.OAK_SLAB.defaultBlockState()
+                .setValue(SlabBlock.TYPE, SlabType.BOTTOM)
+                .setValue(BlockStateProperties.WATERLOGGED, Boolean.TRUE);
+            wSlab.set(wx, wy, wz, wlSlab);
+            wSlab.set(wx - 1, wy, wz, Blocks.WATER.defaultBlockState());
+            wSlab.set(wx + 1, wy, wz, Blocks.AIR.defaultBlockState());
+            wSlab.set(wx, wy - 1, wz, Blocks.STONE.defaultBlockState());
+            assertFluidParity("waterlogged_slab", modelSet, wSlab, ox, oy, oz, lx, ly, lz);
+
+            // Case 13: Custom WaterFluid subclass overriding getFlow() -> exact-class guard falls back cleanly.
+            check(RenderpearlTerrainAccel.isVanillaFlowingFluid(Fluids.WATER), "Fluids.WATER is vanilla");
+            check(RenderpearlTerrainAccel.isVanillaFlowingFluid(Fluids.LAVA), "Fluids.LAVA is vanilla");
+            CustomFlowWaterFluid customFluid = CustomFlowWaterFluid.create();
+            check(!RenderpearlTerrainAccel.isVanillaFlowingFluid(customFluid),
+                "WaterFluid subclass must fail exact-class guard");
+            FluidState customFs = new FluidState(
+                customFluid,
+                new net.minecraft.world.level.block.state.properties.Property<?>[0],
+                new Comparable<?>[0]
+            );
+            FluidStateModelSet customModelSet = new FluidStateModelSet(Map.of(customFluid, waterModel), waterModel);
+            MockWorld wCustom = new MockWorld();
+            RenderpearlTerrainAccel.RegionBlockCache customRbc = new RenderpearlTerrainAccel.RegionBlockCache();
+            wCustom.populateCache(customRbc, ox, oy, oz);
+            RenderpearlTerrainAccel.FastLightCache customFlc = new RenderpearlTerrainAccel.FastLightCache();
+            customFlc.enabled = true;
+            customFlc.anchorForSection(wCustom, customRbc.baseX, customRbc.baseY, customRbc.baseZ);
+            BlockPos customPos = new BlockPos(wx, wy, wz);
+            int customIdx = ((ly + 2) * 20 + (lz + 2)) * 20 + (lx + 2);
+            List<EmittedFluidQuad> expCustom = new ArrayList<>();
+            new FluidRenderer(customModelSet).tesselate(wCustom, customPos,
+                (layer, x, y, z, q, tint, shade, light) ->
+                    expCustom.add(new EmittedFluidQuad(layer, x, y, z, q, tint, shade, light)),
+                Blocks.AIR.defaultBlockState(), customFs);
+            List<EmittedFluidQuad> actCustom = new ArrayList<>();
+            RenderpearlTerrainAccel.tesselateFluidFast(
+                RenderpearlTerrainAccel.compileContextForTest(),
+                customModelSet, wCustom, customRbc, customFlc, customPos, new BlockPos.MutableBlockPos(),
+                wx, wy, wz, lx, ly, lz, customIdx,
+                (layer, x, y, z, q, tint, shade, light) ->
+                    actCustom.add(new EmittedFluidQuad(layer, x, y, z, q, tint, shade, light)),
+                Blocks.AIR.defaultBlockState(), customFs, true
+            );
+            check(actCustom.size() == expCustom.size() && !actCustom.isEmpty(),
+                "custom fluid quad count matches vanilla");
+            check(actCustom.get(0).quad.packedUV0() == expCustom.get(0).quad.packedUV0()
+                && actCustom.get(0).quad.packedUV1() == expCustom.get(0).quad.packedUV1()
+                && actCustom.get(0).quad.packedUV2() == expCustom.get(0).quad.packedUV2()
+                && actCustom.get(0).quad.packedUV3() == expCustom.get(0).quad.packedUV3(),
+                "custom fluid uses overridden getFlow() flowing UVs");
+
+            // Case 14: FluidStateModelSet change (resource reload) clears FluidQuadCache and emits updated UVs.
+            Material.Baked stillReloaded = new Material.Baked(FakeSprite.of(0.5f, 0.75f, 0.5f, 0.75f), false);
+            FluidModel waterReloaded = new FluidModel(ChunkSectionLayer.TRANSLUCENT, stillReloaded, flowing, overlay, null);
+            FluidStateModelSet reloadedSet = new FluidStateModelSet(Map.of(Fluids.WATER, waterReloaded), waterReloaded);
+            List<EmittedFluidQuad> oceanReloaded = assertFluidParity(
+                "ocean_reloaded_model_set", reloadedSet, wOcean, ox, oy, oz, lx, ly, lz);
+            check(oceanReloaded.get(0).quad != oceanA.get(0).quad
+                && oceanReloaded.get(0).quad.packedUV0() != oceanA.get(0).quad.packedUV0(),
+                "modelSet change invalidates cached fluid quads and emits new atlas UVs");
+
+            // Case 15: Biome tint blending preserves per-block tint while still reusing canonical BakedQuad.
+            BlockTintSource posTint = new BlockTintSource() {
+                @Override public int color(BlockState state) { return 0x3F76E4; }
+                @Override public int colorInWorld(BlockState state, BlockAndTintGetter level, BlockPos pos) {
+                    return 0xFF000000 | ((pos.getX() * 17) & 0xFF) << 16 | ((pos.getZ() * 31) & 0xFF);
+                }
+            };
+            FluidModel tintedWater = new FluidModel(ChunkSectionLayer.TRANSLUCENT, still, flowing, overlay, posTint);
+            FluidStateModelSet tintedSet = new FluidStateModelSet(Map.of(Fluids.WATER, tintedWater), tintedWater);
+            List<EmittedFluidQuad> tintA = assertFluidParity("biome_tint_A", tintedSet, wOcean, ox, oy, oz, lx, ly, lz);
+            List<EmittedFluidQuad> tintB = assertFluidParity("biome_tint_B", tintedSet, wOcean, ox, oy, oz, lx + 1, ly, lz);
+            check(tintA.get(0).tint != tintB.get(0).tint, "adjacent blocks have distinct biome tints");
+            check(tintA.get(0).quad == tintB.get(0).quad && tintA.get(1).quad == tintB.get(1).quad,
+                "distinct biome tints still reuse exact canonical BakedQuad instances");
         }
     }
 
@@ -797,6 +1298,7 @@ public final class SectionCompilerFastTest {
         testBitUnpacking();
         testFastLightCacheAnchoringAndAoMismatch();
         testTryCompileSectionFastGatingPure();
+        testFluidQuadCachePureAndOverflow();
         if (hasRuntimeClasspath()) {
             BootstrapRunner.runAll();
             System.out.println("[SectionCompilerFastTest] PASS (" + checks + " checks, full runtime)");

@@ -375,6 +375,8 @@ public final class Mc264TerrainHooksTest {
                     }
                     check(sawStamp && sawRigid && sawSubdiv && sawAux,
                         "4-way chained SectionBufferBuilder preserves TerrainMaterialClassifier and TerrainStrandSubdivider hooks");
+                    check(Mc264TerrainHooks.patchClass(internal, patched, false, resolver) == null,
+                        "SectionBufferBuilder retransform idempotent");
                 }
                 if (Mc264TerrainHooks.CLS_SHADER_MANAGER.equals(internal)) {
                     boolean sawBegin = false;

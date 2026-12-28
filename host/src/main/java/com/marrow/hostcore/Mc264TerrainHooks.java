@@ -1149,18 +1149,33 @@ public final class Mc264TerrainHooks {
     }
 
     private static byte[] patchSectionBufferBuilder(ClassFile cf, ClassModel model) {
+        String regDesc = "(Lnet/minecraft/client/resources/model/geometry/BakedQuad;)I";
+        String writeDesc = "(Lnet/minecraft/client/resources/model/geometry/BakedQuad;)V";
+        if (hasMethodInvoke(model, "getOrRegisterBakedQuad", regDesc, ACCEL, "tryGetOrRegisterBakedQuad")) {
+            return null;
+        }
+        require(hasInstanceField(model, "bakedQuads", "Ljava/util/ArrayList;"),
+            CLS_SECTION_BUILDER, "field bakedQuads");
+        require(hasInstanceField(model, "bakedQuadCache", "Lit/unimi/dsi/fastutil/objects/Object2IntMap;"),
+            CLS_SECTION_BUILDER, "field bakedQuadCache");
+        require(hasInstanceField(model, "layer", "Lnet/minecraft/client/renderer/chunk/ChunkSectionLayer;"),
+            CLS_SECTION_BUILDER, "field layer");
+        require(hasInstanceField(model, "buffer", "Lcom/mojang/blaze3d/vertex/ByteBufferBuilder;"),
+            CLS_SECTION_BUILDER, "field buffer");
+        require(hasInstanceField(model, "primitiveTopology", "Lcom/mojang/renderpearl/api/pipeline/PrimitiveTopology;"),
+            CLS_SECTION_BUILDER, "field primitiveTopology");
         ClassDesc cdSelf = ClassDesc.ofInternalName(CLS_SECTION_BUILDER);
         ClassDesc cdBuf = ClassDesc.ofInternalName("com/mojang/blaze3d/vertex/ByteBufferBuilder");
         ClassDesc cdLayer = ClassDesc.ofInternalName("net/minecraft/client/renderer/chunk/ChunkSectionLayer");
         ClassDesc cdTopo = ClassDesc.ofInternalName("com/mojang/renderpearl/api/pipeline/PrimitiveTopology");
         ClassDesc cdList = ClassDesc.ofInternalName("java/util/ArrayList");
-        String regDesc = "(Lnet/minecraft/client/resources/model/geometry/BakedQuad;)I";
-        String writeDesc = "(Lnet/minecraft/client/resources/model/geometry/BakedQuad;)V";
+        ClassDesc cdObj2IntMap = ClassDesc.ofInternalName("it/unimi/dsi/fastutil/objects/Object2IntMap");
         MethodTypeDesc tryRegDesc = MethodTypeDesc.ofDescriptor(
             "(Lcom/mojang/blaze3d/vertex/SectionBufferBuilder;"
                 + "Lnet/minecraft/client/resources/model/geometry/BakedQuad;"
                 + "Ljava/util/ArrayList;"
-                + "Lnet/minecraft/client/renderer/chunk/ChunkSectionLayer;)I"
+                + "Lnet/minecraft/client/renderer/chunk/ChunkSectionLayer;"
+                + "Lit/unimi/dsi/fastutil/objects/Object2IntMap;)I"
         );
         MethodTypeDesc buildStartDesc = MethodTypeDesc.ofDescriptor(
             "(Lcom/mojang/blaze3d/vertex/SectionBufferBuilder;)V"
@@ -1203,6 +1218,8 @@ public final class Mc264TerrainHooks {
                                 code.getfield(cdSelf, "bakedQuads", cdList);
                                 code.aload(0);
                                 code.getfield(cdSelf, "layer", cdLayer);
+                                code.aload(0);
+                                code.getfield(cdSelf, "bakedQuadCache", cdObj2IntMap);
                                 code.invokestatic(CD_ACCEL, "tryGetOrRegisterBakedQuad", tryRegDesc);
                                 code.dup();
                                 code.iflt(fallback);
