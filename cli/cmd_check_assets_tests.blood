@@ -1320,6 +1320,320 @@ priv fn car_test_count_path_rule(rep: AssetRefReport, is_error: bool, rule: str,
     c
 }
 
+test "issue_2048_check_assets_large_model_elements_sequential" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root: str = pjoin(std.sys.temp_dir(), "marrow-car-2048-tmp")
+        fs_remove_tree_quiet(root)
+        defer fs_remove_tree_quiet(root)
+
+        let count: u64 = 2500u64
+        let ok_mod: str = pjoin(root, "ok")
+        car_test_write_mod_shell(ok_mod, "demo", "namespace demo\n")
+        assert fs_write_text(pjoin(ok_mod, "assets/demo/lang/en_us.json"), "{\"item.demo.mesh\":\"Mesh\"}")
+
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(count * 70u64 + 128u64)
+        buf.push_str("{\"textures\":{\"ok\":\"minecraft:block/stone\"},\"elements\":[")
+        let i: u64 = 0u64
+        while i < count {
+            if i > 0u64 {
+                buf.push_byte(',')
+            }
+            buf.push_str("{\"from\":[0,0,0],\"to\":[1,1,1],\"faces\":{\"up\":{\"texture\":\"#ok\"}}}")
+            i += 1u64
+        }
+        buf.push_str("]}")
+        let ok_json: str = try { buf.to_str()? } catch { std.Malformed { .. } => "" }
+        assert ok_json.len() > 0u64
+        assert fs_write_text(pjoin(ok_mod, "assets/demo/models/item/mesh.json"), ok_json)
+        let r_ok: AssetRefReport = car_test_run(ok_mod)
+        assert r_ok.error_count == 0u64
+        assert r_ok.warning_count == 0u64
+
+        // Place an unresolved texture variable on the final element and a missing override model
+        // to verify the sequential pass still validates every element and override entry.
+        let bad_mod: str = pjoin(root, "bad")
+        car_test_write_mod_shell(bad_mod, "demo", "namespace demo\n")
+        assert fs_write_text(pjoin(bad_mod, "assets/demo/lang/en_us.json"), "{\"item.demo.mesh\":\"Mesh\"}")
+        let bbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(count * 70u64 + 256u64)
+        bbuf.push_str("{\"textures\":{\"ok\":\"minecraft:block/stone\"},\"elements\":[")
+        i = 0u64
+        while i < count {
+            if i > 0u64 {
+                bbuf.push_byte(',')
+            }
+            if i + 1u64 == count {
+                bbuf.push_str("{\"from\":[0,0,0],\"to\":[1,1,1],\"faces\":{\"up\":{\"texture\":\"#missing_tail\"}}}")
+            } else {
+                bbuf.push_str("{\"from\":[0,0,0],\"to\":[1,1,1],\"faces\":{\"up\":{\"texture\":\"#ok\"}}}")
+            }
+            i += 1u64
+        }
+        bbuf.push_str("],\"overrides\":[{\"predicate\":{},\"model\":\"demo:item/missing_ov\"}]}")
+        let bad_json: str = try { bbuf.to_str()? } catch { std.Malformed { .. } => "" }
+        assert bad_json.len() > 0u64
+        assert fs_write_text(pjoin(bad_mod, "assets/demo/models/item/mesh.json"), bad_json)
+        let r_bad: AssetRefReport = car_test_run(bad_mod)
+        assert car_test_has_item(r_bad, true, "unresolved_texture_var", "#missing_tail")
+        assert car_test_has_item(r_bad, true, "missing_model", "demo:item/missing_ov")
+    }
+}
+
+test "issue_2049_check_assets_dir_clot_precedence_matches_fuse" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root: str = pjoin(std.sys.temp_dir(), "marrow-car-2049-tmp")
+        fs_remove_tree_quiet(root)
+        defer fs_remove_tree_quiet(root)
+
+        let tpl_path: str = "assets/demo/models/template.json"
+        let tpl_slot: str = "{\"elements\":[{\"from\":[0,0,0],\"to\":[1,1,1],\"faces\":{\"up\":{\"texture\":\"#slot\"}}}]}"
+        let tpl_hole: str = "{\"elements\":[{\"from\":[0,0,0],\"to\":[1,1,1],\"faces\":{\"up\":{\"texture\":\"#hole\"}}}]}"
+
+        let mod_d: str = pjoin(root, "mod")
+        car_test_write_mod_shell(mod_d, "demo", "namespace demo\n")
+        assert fs_write_text(pjoin(mod_d, "assets/demo/models/item/gem.json"),
+            "{\"parent\":\"demo:template\",\"textures\":{\"slot\":\"minecraft:block/stone\"}}")
+        assert fs_write_text(pjoin(mod_d, "assets/demo/lang/en_us.json"), "{\"item.demo.gem\":\"Gem\"}")
+
+        // 1. Packed parent uses #slot (valid), loose parent uses #hole (invalid): packed wins -> passes.
+        let mix1: str = pjoin(root, "mix1")
+        assert fs_mkdir_all(mix1)
+        let cb1: pack.ClotBuilder = pack.ClotBuilder.new()
+        cb1.add_asset(tpl_path, tpl_slot)
+        let b1: Vec<u8> = pack.ClotBuilder.finish(move cb1)
+        assert fs_write_bytes(pjoin(mix1, "base.clot"), b1.view_of())
+        assert fs_write_text(pjoin(mix1, tpl_path), tpl_hole)
+        let r1: AssetRefReport = asset_ref_report_empty()
+        check_mod_dir_asset_refs(mod_d, "demo", "", [mix1], mut r1)
+        assert r1.error_count == 0u64
+        assert r1.warning_count == 0u64
+
+        // 2. Packed parent uses #hole (invalid), loose parent uses #slot (valid): packed wins -> fails.
+        let mix2: str = pjoin(root, "mix2")
+        assert fs_mkdir_all(mix2)
+        let cb2: pack.ClotBuilder = pack.ClotBuilder.new()
+        cb2.add_asset(tpl_path, tpl_hole)
+        let b2: Vec<u8> = pack.ClotBuilder.finish(move cb2)
+        assert fs_write_bytes(pjoin(mix2, "base.clot"), b2.view_of())
+        assert fs_write_text(pjoin(mix2, tpl_path), tpl_slot)
+        let r2: AssetRefReport = asset_ref_report_empty()
+        check_mod_dir_asset_refs(mod_d, "demo", "", [mix2.clone()], mut r2)
+        assert car_test_has_item(r2, true, "unresolved_texture_var", "#hole")
+
+        // 3. Sorted .clot order and earlier --assets-dir .clot beats later --assets-dir loose file.
+        let d_clot: str = pjoin(root, "d_clot")
+        let d_loose: str = pjoin(root, "d_loose")
+        assert fs_mkdir_all(d_clot)
+        let cba: pack.ClotBuilder = pack.ClotBuilder.new()
+        cba.add_asset(tpl_path, tpl_slot)
+        let ba: Vec<u8> = pack.ClotBuilder.finish(move cba)
+        let cbb: pack.ClotBuilder = pack.ClotBuilder.new()
+        cbb.add_asset(tpl_path, tpl_hole)
+        let bb: Vec<u8> = pack.ClotBuilder.finish(move cbb)
+        assert fs_write_bytes(pjoin(d_clot, "a.clot"), ba.view_of())
+        assert fs_write_bytes(pjoin(d_clot, "b.clot"), bb.view_of())
+        assert fs_write_text(pjoin(d_loose, tpl_path), tpl_hole)
+        let r3: AssetRefReport = asset_ref_report_empty()
+        check_mod_dir_asset_refs(mod_d, "demo", "", [d_clot, d_loose], mut r3)
+        assert r3.error_count == 0u64
+
+        // 4. Mod dir's own parent still beats a .clot in --assets-dir (matches fuse).
+        let mod_own: str = pjoin(root, "mod_own")
+        car_test_write_mod_shell(mod_own, "demo", "namespace demo\n")
+        assert fs_write_text(pjoin(mod_own, tpl_path), tpl_slot)
+        assert fs_write_text(pjoin(mod_own, "assets/demo/models/item/gem.json"),
+            "{\"parent\":\"demo:template\",\"textures\":{\"slot\":\"minecraft:block/stone\"}}")
+        assert fs_write_text(pjoin(mod_own, "assets/demo/lang/en_us.json"), "{\"item.demo.gem\":\"Gem\"}")
+        let r4: AssetRefReport = asset_ref_report_empty()
+        check_mod_dir_asset_refs(mod_own, "demo", "", [mix2], mut r4)
+        assert r4.error_count == 0u64
+    }
+}
+
+test "issue_2050_check_assets_merges_split_atlases_and_lang" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root: str = pjoin(std.sys.temp_dir(), "marrow-car-2050-tmp")
+        fs_remove_tree_quiet(root)
+        defer fs_remove_tree_quiet(root)
+
+        let atlas_p: str = "assets/minecraft/atlases/items.json"
+        let lang_p: str = "assets/demo/lang/en_us.json"
+        let atlas_iron: str = "{\"sources\":[{\"type\":\"minecraft:single\",\"resource\":\"minecraft:item/iron_ingot\",\"sprite\":\"demo:item/iron\"}]}"
+        let atlas_gold: str = "{\"sources\":[{\"type\":\"minecraft:single\",\"resource\":\"minecraft:item/gold_ingot\",\"sprite\":\"demo:item/gold\"}]}"
+
+        // 1. Split across mod_dir and loose --assets-dir.
+        let m1: str = pjoin(root, "m1")
+        let l1: str = pjoin(root, "l1")
+        car_test_write_mod_shell(m1, "demo", "namespace demo\n")
+        assert fs_write_text(pjoin(m1, atlas_p), atlas_iron)
+        assert fs_write_text(pjoin(m1, lang_p), "{\"item.demo.other\":\"Other\"}")
+        assert fs_write_text(pjoin(m1, "assets/demo/models/item/gem.json"),
+            "{\"parent\":\"minecraft:item/generated\",\"textures\":{\"layer0\":\"demo:item/gold\",\"layer1\":\"demo:item/iron\"}}")
+        assert fs_write_text(pjoin(l1, atlas_p), atlas_gold)
+        assert fs_write_text(pjoin(l1, lang_p), "{\"item.demo.gem\":\"Gem\"}")
+        let r1: AssetRefReport = asset_ref_report_empty()
+        check_mod_dir_asset_refs(m1, "demo", "", [l1], mut r1)
+        assert r1.error_count == 0u64
+        assert r1.warning_count == 0u64
+
+        // 2. Split across .clot and loose inside the same --assets-dir.
+        let m2: str = pjoin(root, "m2")
+        let l2: str = pjoin(root, "l2")
+        car_test_write_mod_shell(m2, "demo", "namespace demo\n")
+        assert fs_write_text(pjoin(m2, "assets/demo/models/item/gem.json"),
+            "{\"parent\":\"minecraft:item/generated\",\"textures\":{\"layer0\":\"demo:item/gold\",\"layer1\":\"demo:item/iron\"}}")
+        assert fs_mkdir_all(l2)
+        let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+        cb.add_asset(atlas_p, atlas_iron)
+        cb.add_asset(lang_p, "{\"item.demo.other\":\"Other\"}")
+        let cbytes: Vec<u8> = pack.ClotBuilder.finish(move cb)
+        assert fs_write_bytes(pjoin(l2, "base.clot"), cbytes.view_of())
+        assert fs_write_text(pjoin(l2, atlas_p), atlas_gold)
+        assert fs_write_text(pjoin(l2, lang_p), "{\"item.demo.gem\":\"Gem\"}")
+        let r2: AssetRefReport = asset_ref_report_empty()
+        check_mod_dir_asset_refs(m2, "demo", "", [l2], mut r2)
+        assert r2.error_count == 0u64
+        assert r2.warning_count == 0u64
+
+        // 3. First-wins empty lang value in mod_dir matches fuse's merge_lang_json.
+        let m3: str = pjoin(root, "m3")
+        let l3: str = pjoin(root, "l3")
+        car_test_write_mod_shell(m3, "demo", "namespace demo\n")
+        assert fs_write_text(pjoin(m3, lang_p), "{\"item.demo.gem\":\"\"}")
+        assert fs_write_text(pjoin(m3, "assets/demo/models/item/gem.json"),
+            "{\"parent\":\"minecraft:item/generated\",\"textures\":{\"layer0\":\"minecraft:item/diamond\"}}")
+        assert fs_write_text(pjoin(l3, lang_p), "{\"item.demo.gem\":\"Gem\"}")
+        let r3: AssetRefReport = asset_ref_report_empty()
+        check_mod_dir_asset_refs(m3, "demo", "", [l3], mut r3)
+        assert r3.error_count == 0u64
+        assert car_test_has_item(r3, false, "missing_lang", "item.demo.gem")
+
+        // 4. Malformed second loose atlas and lang files are still reported as invalid_json.
+        let l4: str = pjoin(root, "l4")
+        assert fs_write_text(pjoin(l4, atlas_p), "{broken")
+        assert fs_write_text(pjoin(l4, lang_p), "{broken")
+        let r4: AssetRefReport = asset_ref_report_empty()
+        check_mod_dir_asset_refs(m1, "demo", "", [l4], mut r4)
+        assert car_test_count_path_rule(r4, true, "invalid_json", atlas_p) == 1u64
+        assert car_test_count_path_rule(r4, true, "invalid_json", lang_p) == 1u64
+    }
+}
+
+priv fn car_test_build_condition_chain(depth: u64, leaf_model: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(depth * 115u64 + 128u64)
+    b.push_str("{\"model\":")
+    let i: u64 = 0u64
+    while i < depth {
+        b.push_str("{\"type\":\"minecraft:condition\",\"property\":\"minecraft:using_item\",\"on_false\":{\"type\":\"minecraft:empty\"},\"on_true\":")
+        i += 1u64
+    }
+    b.push_str("{\"type\":\"minecraft:model\",\"model\":\"")
+    b.push_str(leaf_model)
+    b.push_str("\"}")
+    i = 0u64
+    while i < depth {
+        b.push_byte('}')
+        i += 1u64
+    }
+    b.push_byte('}')
+    try { b.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+test "issue_2051_check_assets_deep_item_model_iterative_and_limit" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root: str = pjoin(std.sys.temp_dir(), "marrow-car-2051-tmp")
+        fs_remove_tree_quiet(root)
+        defer fs_remove_tree_quiet(root)
+
+        let leaf_json: str = "{\"parent\":\"minecraft:item/generated\",\"textures\":{\"layer0\":\"minecraft:item/diamond\"}}"
+        let depths: [u64; 3] = [65u64, 256u64, 1024u64]
+        let di: u64 = 0u64
+        while di < depths.len() {
+            let d: u64 = depths[di]
+            let md: str = pjoin(root, "d_${d}_ok")
+            car_test_write_mod_shell(md, "demo", "namespace demo\n")
+            assert fs_write_text(pjoin(md, "assets/demo/lang/en_us.json"), "{\"item.demo.gem\":\"Gem\"}")
+            assert fs_write_text(pjoin(md, "assets/demo/items/gem.json"), car_test_build_condition_chain(d, "demo:shape/gem"))
+            assert fs_write_text(pjoin(md, "assets/demo/models/shape/gem.json"), leaf_json)
+            let r_ok: AssetRefReport = car_test_run(md)
+            assert r_ok.error_count == 0u64
+            assert r_ok.warning_count == 0u64
+            assert r_ok.unreferenced.len() == 0u64
+
+            let mm: str = pjoin(root, "d_${d}_miss")
+            car_test_write_mod_shell(mm, "demo", "namespace demo\n")
+            assert fs_write_text(pjoin(mm, "assets/demo/lang/en_us.json"), "{\"item.demo.gem\":\"Gem\"}")
+            assert fs_write_text(pjoin(mm, "assets/demo/items/gem.json"), car_test_build_condition_chain(d, "demo:shape/gem"))
+            let r_miss: AssetRefReport = car_test_run(mm)
+            assert car_test_has_item(r_miss, true, "missing_model", "demo:shape/gem")
+            di += 1u64
+        }
+
+        // Mixed select / range_dispatch / composite / condition chain past depth 64.
+        let mx: str = pjoin(root, "mixed")
+        car_test_write_mod_shell(mx, "demo", "namespace demo\n")
+        assert fs_write_text(pjoin(mx, "assets/demo/lang/en_us.json"), "{\"item.demo.gem\":\"Gem\"}")
+        let mb: std.bytes.Bytes = std.bytes.Bytes.new()
+        mb.push_str("{\"model\":")
+        let steps: u64 = 120u64
+        let si: u64 = 0u64
+        while si < steps {
+            let k: u64 = si % 4u64
+            if k == 0u64 {
+                mb.push_str("{\"type\":\"minecraft:select\",\"property\":\"minecraft:display_context\",\"cases\":[{\"when\":\"gui\",\"model\":")
+            } else if k == 1u64 {
+                mb.push_str("{\"type\":\"minecraft:range_dispatch\",\"property\":\"minecraft:damage\",\"entries\":[{\"threshold\":0.5,\"model\":")
+            } else if k == 2u64 {
+                mb.push_str("{\"type\":\"minecraft:composite\",\"models\":[")
+            } else {
+                mb.push_str("{\"type\":\"minecraft:condition\",\"property\":\"minecraft:using_item\",\"on_true\":")
+            }
+            si += 1u64
+        }
+        mb.push_str("{\"type\":\"minecraft:model\",\"model\":\"demo:shape/mixed\"}")
+        si = steps
+        while si > 0u64 {
+            si -= 1u64
+            let k: u64 = si % 4u64
+            if k == 0u64 || k == 1u64 {
+                mb.push_str("}]}")
+            } else if k == 2u64 {
+                mb.push_str("]}")
+            } else {
+                mb.push_str("}")
+            }
+        }
+        mb.push_str("}")
+        let mx_json: str = try { mb.to_str()? } catch { std.Malformed { .. } => "" }
+        assert fs_write_text(pjoin(mx, "assets/demo/items/gem.json"), mx_json)
+        assert fs_write_text(pjoin(mx, "assets/demo/models/shape/mixed.json"), leaf_json)
+        let r_mx: AssetRefReport = car_test_run(mx)
+        assert r_mx.error_count == 0u64
+        assert r_mx.warning_count == 0u64
+        assert r_mx.unreferenced.len() == 0u64
+
+        // Exceeding CAR_MAX_ITEM_MODEL_DEPTH (2048) emits an explicit warning and suppresses
+        // false unreferenced model reporting for the skipped target.
+        let cap_d: str = pjoin(root, "cap")
+        car_test_write_mod_shell(cap_d, "demo", "namespace demo\n")
+        assert fs_write_text(pjoin(cap_d, "assets/demo/lang/en_us.json"), "{\"item.demo.gem\":\"Gem\"}")
+        assert fs_write_text(pjoin(cap_d, "assets/demo/items/gem.json"),
+            car_test_build_condition_chain(CAR_MAX_ITEM_MODEL_DEPTH + 2u64, "demo:shape/deep"))
+        assert fs_write_text(pjoin(cap_d, "assets/demo/models/shape/deep.json"), leaf_json)
+        let r_cap: AssetRefReport = car_test_run(cap_d)
+        assert r_cap.error_count == 0u64
+        assert car_test_count_rule(r_cap, "item_model_limit") == 1u64
+        assert !r_cap.unreferenced.contains("assets/demo/models/shape/deep.json")
+
+        // Trailing garbage on an item definition is still rejected as invalid_json.
+        let tr_d: str = pjoin(root, "trail")
+        car_test_write_mod_shell(tr_d, "demo", "namespace demo\n")
+        assert fs_write_text(pjoin(tr_d, "assets/demo/items/gem.json"),
+            "{\"model\":{\"type\":\"minecraft:empty\"}} trailing")
+        let r_tr: AssetRefReport = car_test_run(tr_d)
+        assert car_test_has_item(r_tr, true, "invalid_json", "")
+    }
+}
+
 test "issue_1998_check_assets_refuses_all_invalid_data_json" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let root: str = pjoin(std.sys.temp_dir(), "marrow-car-1998-tmp")
