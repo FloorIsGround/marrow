@@ -2442,6 +2442,190 @@ public final class Mc264WorldgenAdditionsTest {
             PerfAccelConfig.resetFromSystemProperties();
         }
 
+        private static final class MockHeightmap implements Mc264WorldgenAccelHooks.HeightmapBridge {
+            final java.util.function.Predicate<net.minecraft.world.level.block.state.BlockState> pred;
+            final int[] heights = new int[256];
+
+            MockHeightmap(java.util.function.Predicate<net.minecraft.world.level.block.state.BlockState> pred, int minY) {
+                this.pred = pred;
+                Arrays.fill(this.heights, minY);
+            }
+
+            @Override public Object marrow$isOpaque() { return pred; }
+            @Override public void marrow$setHeight(int x, int z, int y) { heights[(z << 4) | x] = y; }
+        }
+
+        @SuppressWarnings({"unchecked", "rawtypes"})
+        private static void testHeightmapPrime() {
+            SharedConstants.tryDetectVersion();
+            Bootstrap.bootStrap();
+            var air = net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();
+            var caveAir = net.minecraft.world.level.block.Blocks.CAVE_AIR.defaultBlockState();
+            var water = net.minecraft.world.level.block.Blocks.WATER.defaultBlockState();
+            var leaves = net.minecraft.world.level.block.Blocks.OAK_LEAVES.defaultBlockState();
+            var stone = net.minecraft.world.level.block.Blocks.STONE.defaultBlockState();
+            var bedrock = net.minecraft.world.level.block.Blocks.BEDROCK.defaultBlockState();
+            var extraBlocks = new net.minecraft.world.level.block.state.BlockState[] {
+                air, caveAir, water, leaves, stone, bedrock,
+                net.minecraft.world.level.block.Blocks.DIRT.defaultBlockState(),
+                net.minecraft.world.level.block.Blocks.GRASS_BLOCK.defaultBlockState(),
+                net.minecraft.world.level.block.Blocks.SAND.defaultBlockState(),
+                net.minecraft.world.level.block.Blocks.GRAVEL.defaultBlockState(),
+                net.minecraft.world.level.block.Blocks.DEEPSLATE.defaultBlockState(),
+                net.minecraft.world.level.block.Blocks.GRANITE.defaultBlockState(),
+                net.minecraft.world.level.block.Blocks.DIORITE.defaultBlockState(),
+                net.minecraft.world.level.block.Blocks.ANDESITE.defaultBlockState(),
+                net.minecraft.world.level.block.Blocks.TUFF.defaultBlockState(),
+                net.minecraft.world.level.block.Blocks.COAL_ORE.defaultBlockState(),
+                net.minecraft.world.level.block.Blocks.IRON_ORE.defaultBlockState(),
+                net.minecraft.world.level.block.Blocks.GOLD_ORE.defaultBlockState(),
+                net.minecraft.world.level.block.Blocks.COPPER_ORE.defaultBlockState(),
+                net.minecraft.world.level.block.Blocks.GLASS.defaultBlockState()
+            };
+
+            java.util.function.Predicate<net.minecraft.world.level.block.state.BlockState>[] preds =
+                new java.util.function.Predicate[] {
+                    net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE.isOpaque(),
+                    net.minecraft.world.level.levelgen.Heightmap.Types.OCEAN_FLOOR.isOpaque(),
+                    net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING.isOpaque(),
+                    net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES.isOpaque(),
+                    // Exotic predicate returning true for Blocks.AIR: vanilla skips Blocks.AIR before Predicate.test.
+                    (java.util.function.Predicate<net.minecraft.world.level.block.state.BlockState>) s -> true
+                };
+
+            var biomeReg = new MappedRegistry<>(Registries.BIOME, Lifecycle.stable());
+            var dummyBiome = new Biome.BiomeBuilder()
+                .hasPrecipitation(false).temperature(0.5f).downfall(0.5f)
+                .specialEffects(new BiomeSpecialEffects.Builder().waterColor(0x3F76E4).build())
+                .mobSpawnSettings(MobSpawnSettings.EMPTY)
+                .generationSettings(BiomeGenerationSettings.EMPTY).build();
+            var biomeHolder = biomeReg.register(
+                ResourceKey.create(Registries.BIOME, Identifier.withDefaultNamespace("plains")),
+                dummyBiome, RegistrationInfo.BUILT_IN);
+            var biomeStrategy = net.minecraft.world.level.chunk.Strategy.createForBiomes(biomeReg.asHolderIdMap());
+            var blockStrategy = net.minecraft.world.level.chunk.Strategy.createForBlockStates(net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY);
+
+            var rng = new java.util.Random(2641007L);
+            int minSecY = -4;
+            int minY = minSecY << 4;
+            int numSecs = 8;
+
+            // Test 32 randomized multi-section chunks exercising ZeroBit (air/water/stone),
+            // 4-bit LinearPalette, 5-bit HashMapPalette (20 entries), and unbridged fallback.
+            for (int trial = 0; trial < 32; trial++) {
+                var sections = new net.minecraft.world.level.chunk.LevelChunkSection[numSecs];
+                var pals = new net.minecraft.world.level.chunk.Palette[numSecs];
+                var stors = new net.minecraft.util.BitStorage[numSecs];
+                for (int s = 0; s < numSecs; s++) {
+                    var biomes = new net.minecraft.world.level.chunk.PalettedContainer<>(biomeHolder, biomeStrategy);
+                    var states = new net.minecraft.world.level.chunk.PalettedContainer<>(air, blockStrategy);
+                    var sec = new net.minecraft.world.level.chunk.LevelChunkSection(states, biomes);
+                    int mode = (trial + s) % 6;
+                    if (mode == 0) {
+                        // Empty air section (ZeroBitStorage air).
+                        pals[s] = net.minecraft.world.level.chunk.SingleValuePalette.create(0, List.of(air));
+                        stors[s] = new net.minecraft.util.ZeroBitStorage(4096);
+                    } else if (mode == 1) {
+                        // Uniform water (ZeroBitStorage non-air, transparent to OCEAN_FLOOR).
+                        for (int y = 0; y < 16; y++)
+                            for (int z = 0; z < 16; z++)
+                                for (int x = 0; x < 16; x++) sec.setBlockState(x, y, z, water, false);
+                        pals[s] = net.minecraft.world.level.chunk.SingleValuePalette.create(0, List.of(water));
+                        stors[s] = new net.minecraft.util.ZeroBitStorage(4096);
+                    } else if (mode == 2) {
+                        // Uniform stone (ZeroBitStorage opaque to all).
+                        for (int y = 0; y < 16; y++)
+                            for (int z = 0; z < 16; z++)
+                                for (int x = 0; x < 16; x++) sec.setBlockState(x, y, z, stone, false);
+                        pals[s] = net.minecraft.world.level.chunk.SingleValuePalette.create(0, List.of(stone));
+                        stors[s] = new net.minecraft.util.ZeroBitStorage(4096);
+                    } else if (mode == 3 || mode == 4) {
+                        // 4-bit LinearPalette (6 entries: air, caveAir, water, leaves, stone, bedrock).
+                        var lin = net.minecraft.world.level.chunk.LinearPalette.create(4, List.of(air, caveAir, water, leaves, stone, bedrock));
+                        var sbs = new net.minecraft.util.SimpleBitStorage(4, 4096);
+                        for (int y = 0; y < 16; y++) {
+                            for (int z = 0; z < 16; z++) {
+                                // Leave some full-air rows (word == 0L) to exercise 1-cycle zero-row skip.
+                                if (mode == 3 && ((y + z + trial) & 3) == 0) continue;
+                                for (int x = 0; x < 16; x++) {
+                                    int r = rng.nextInt(16);
+                                    int id = r < 9 ? 0 : (r - 8) % 6;
+                                    var st = extraBlocks[id];
+                                    if (id != 0) sec.setBlockState(x, y, z, st, false);
+                                    sbs.set((y << 8) | (z << 4) | x, id);
+                                }
+                            }
+                        }
+                        pals[s] = lin;
+                        stors[s] = sbs;
+                    } else {
+                        // 5-bit HashMapPalette (20 entries > LINEAR_PALETTE_LIMIT, exercises lazy palMask).
+                        var hmPal = net.minecraft.world.level.chunk.HashMapPalette.create(5, Arrays.asList(extraBlocks));
+                        var sbs = new net.minecraft.util.SimpleBitStorage(5, 4096);
+                        for (int y = 0; y < 16; y++) {
+                            for (int z = 0; z < 16; z++) {
+                                for (int x = 0; x < 16; x++) {
+                                    int r = rng.nextInt(28);
+                                    int id = r < 10 ? 0 : r % extraBlocks.length;
+                                    var st = extraBlocks[id];
+                                    if (id != 0) sec.setBlockState(x, y, z, st, false);
+                                    sbs.set((y << 8) | (z << 4) | x, id);
+                                }
+                            }
+                        }
+                        pals[s] = hmPal;
+                        stors[s] = sbs;
+                    }
+                    sections[s] = sec;
+                }
+
+                // Reference vanilla top-down scan.
+                int topSecIdx = numSecs - 1;
+                while (topSecIdx >= 0 && sections[topSecIdx].hasOnlyAir()) topSecIdx--;
+                int[][] expected = new int[preds.length][256];
+                for (int p = 0; p < preds.length; p++) Arrays.fill(expected[p], minY);
+                if (topSecIdx >= 0) {
+                    int startY = ((minSecY + topSecIdx) << 4) + 15;
+                    for (int x = 0; x < 16; x++) {
+                        for (int z = 0; z < 16; z++) {
+                            int rem = (1 << preds.length) - 1;
+                            for (int y = startY; y >= minY && rem != 0; y--) {
+                                int si = (y >> 4) - minSecY;
+                                var sec = sections[si];
+                                var st = sec.hasOnlyAir() ? air : sec.getBlockState(x, y & 15, z);
+                                if (st.is(net.minecraft.world.level.block.Blocks.AIR)) continue;
+                                for (int p = 0; p < preds.length; p++) {
+                                    if ((rem & (1 << p)) != 0 && preds[p].test(st)) {
+                                        expected[p][(z << 4) | x] = y + 1;
+                                        rem &= ~(1 << p);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Compare both fast-path (explicit Palette/BitStorage) and unbridged fallback path.
+                for (boolean useFast : new boolean[] { true, false }) {
+                    var mocks = new MockHeightmap[preds.length];
+                    for (int p = 0; p < preds.length; p++) mocks[p] = new MockHeightmap(preds[p], minY);
+                    if (topSecIdx >= 0) {
+                        WorldgenAccelRuntime.primeHeightmapsSections(
+                            sections, minSecY, topSecIdx, mocks, preds, preds.length,
+                            useFast ? pals : null, useFast ? stors : null);
+                    }
+                    for (int p = 0; p < preds.length; p++) {
+                        check(Arrays.equals(expected[p], mocks[p].heights),
+                            "heightmap parity trial=" + trial + " pred=" + p + " fast=" + useFast);
+                    }
+                }
+            }
+            check(WorldgenAccelRuntime.tryPrimeHeightmaps(null, java.util.Set.of()) == false, "null chunk falls back");
+            WorldgenAccelState.worldgenAccel = false;
+            check(WorldgenAccelRuntime.tryPrimeHeightmaps(null, null) == false, "disabled falls back");
+            WorldgenAccelState.worldgenAccel = true;
+        }
+
         static int runAll() {
             checks = 0;
             boolean orig = WorldgenAccelState.worldgenAccel;
@@ -2451,10 +2635,11 @@ public final class Mc264WorldgenAdditionsTest {
                     check(!WorldgenAccelState.isActive(), "isActive defaults to false");
                 }
                 var dis = WorldgenAccelState.parseDisableSet(
-                    " worldgen_biome_snapshot , WORLDGEN_PALETTE_PACK ,, ");
-                check(dis.size() == 2
+                    " worldgen_biome_snapshot , WORLDGEN_PALETTE_PACK , worldgen_heightmap_prime ,, ");
+                check(dis.size() == 3
                     && dis.contains("worldgen_biome_snapshot")
-                    && dis.contains("worldgen_palette_pack"), "parseDisableSet trims/lowercases");
+                    && dis.contains("worldgen_palette_pack")
+                    && dis.contains("worldgen_heightmap_prime"), "parseDisableSet trims/lowercases");
                 check(WorldgenAccelState.parseDisableSet(null).isEmpty(), "parseDisableSet null");
                 check(WorldgenAccelState.parseDisableSet("").isEmpty(), "parseDisableSet empty");
 
@@ -2493,8 +2678,15 @@ public final class Mc264WorldgenAdditionsTest {
                 check(WorldgenAccelState.worldgenAccel == WorldgenAccelState.FORCE,
                     "syncFromVessel(false) restores FORCE");
                 WorldgenAccelState.worldgenAccel = true;
+                check(!WorldgenAccelRuntime.tryPrimeHeightmaps(null, java.util.Set.of()),
+                    "null chunk falls back");
+                WorldgenAccelState.worldgenAccel = false;
+                check(!WorldgenAccelRuntime.tryPrimeHeightmaps(null, null),
+                    "disabled falls back");
+                WorldgenAccelState.worldgenAccel = true;
                 if (hasRuntimeDeps()) {
                     testClimate();
+                    testHeightmapPrime();
                 }
             } finally {
                 com.marrow.hostcore.PerfAccelConfig.resetFromSystemProperties();

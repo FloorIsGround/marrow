@@ -1,16 +1,19 @@
 package com.marrow.mc264;
 
+import com.marrow.hostcore.Mc264WorldgenAccelHooks.HeightmapBridge;
+import com.marrow.hostcore.Mc264WorldgenAccelHooks.PackBridge;
 import com.marrow.hostcore.Mc264WorldgenAccelHooks.RTreeBridge;
 import com.marrow.hostcore.Mc264WorldgenAccelHooks.RTreeLeafBridge;
 import com.marrow.hostcore.Mc264WorldgenAccelHooks.RTreeNodeBridge;
 import com.marrow.hostcore.Mc264WorldgenAccelHooks.RTreeSubTreeBridge;
-import com.marrow.hostcore.Mc264WorldgenAccelHooks.PackBridge;
 import it.unimi.dsi.fastutil.objects.ObjectArraySet;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.IdentityHashMap;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.IntUnaryOperator;
+import java.util.function.Predicate;
 import net.minecraft.core.Holder;
 import net.minecraft.core.QuartPos;
 import net.minecraft.util.BitStorage;
@@ -23,14 +26,20 @@ import net.minecraft.world.level.biome.BiomeManager;
 import net.minecraft.world.level.biome.BiomeResolver;
 import net.minecraft.world.level.biome.Climate;
 import net.minecraft.world.level.biome.NoiseBiomeResolver;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.HashMapPalette;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.LinearPalette;
 import net.minecraft.world.level.chunk.Palette;
 import net.minecraft.world.level.chunk.PalettedContainer;
 import net.minecraft.world.level.chunk.PalettedContainerRO;
+import net.minecraft.world.level.chunk.ProtoChunk;
 import net.minecraft.world.level.chunk.SingleValuePalette;
 import net.minecraft.world.level.chunk.Strategy;
+import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.levelgen.RandomState;
 
 /**
@@ -59,6 +68,16 @@ public final class WorldgenAccelRuntime {
     /** Two-slot scratch array cleared immediately in {@code finally} after reading {@code data}. */
     private static final ThreadLocal<Object[]> PACK_PAIR_SCRATCH =
         ThreadLocal.withInitial(() -> new Object[2]);
+
+    /** Primitive-only scratch buffers for {@link #tryPrimeHeightmaps}; retains zero object references. */
+    private static final ThreadLocal<HeightmapScratch> HEIGHTMAP_SCRATCH =
+        ThreadLocal.withInitial(HeightmapScratch::new);
+
+    private static final class HeightmapScratch {
+        final int[] colRem = new int[256];
+        final short[] rowActive = new short[16];
+        final int[] palMask = new int[MAX_COMPACT_PALETTE];
+    }
 
     private WorldgenAccelRuntime() {}
 
@@ -1197,6 +1216,348 @@ public final class WorldgenAccelRuntime {
             long above = v - b[i + 1] + 1L;
             long delta = above > 0L ? above : Math.max(b[i] - v, 0L);
             return delta * delta;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Section-outer Heightmap.primeHeightmaps fast path
+    // -------------------------------------------------------------------------
+
+    /**
+     * Exact-parity section-outer replacement for {@code Heightmap.primeHeightmaps(ChunkAccess, Set)}.
+     *
+     * <p>Skips empty and uniform transparent sections in O(1), evaluates each unique palette entry's
+     * opaque bitmask at most once per section, tracks remaining heightmaps per column in an
+     * {@code int} bitmask, and scans 4-bit {@code SimpleBitStorage} rows directly from packed
+     * {@code long} words. Falls back to vanilla for non-standard chunks or unsupported layouts.
+     *
+     * @return {@code true} when priming completed; {@code false} to run vanilla
+     */
+    @SuppressWarnings("unchecked")
+    public static boolean tryPrimeHeightmaps(ChunkAccess chunk, Set<Heightmap.Types> types) {
+        if (!WorldgenAccelState.isHeightmapPrimeEnabled() || chunk == null || types == null) {
+            return false;
+        }
+        if (types.isEmpty()) {
+            return true;
+        }
+        int n = types.size();
+        if (n > 31) {
+            return false;
+        }
+        Class<?> chunkCls = chunk.getClass();
+        if (chunkCls != ProtoChunk.class && chunkCls != LevelChunk.class) {
+            return false;
+        }
+        LevelChunkSection[] sections = chunk.getSections();
+        int minY = chunk.getMinY();
+        int minSecY = chunk.getMinSectionY();
+        if (sections == null || (minSecY << 4) != minY || sections.length != chunk.getSectionsCount()) {
+            return false;
+        }
+        HeightmapBridge[] bridges = new HeightmapBridge[n];
+        Predicate<BlockState>[] preds = (Predicate<BlockState>[]) new Predicate<?>[n];
+        int hi = 0;
+        for (Heightmap.Types t : types) {
+            Heightmap hm = chunk.getOrCreateHeightmapUnprimed(t);
+            if (!(hm instanceof HeightmapBridge bridge)) {
+                return false;
+            }
+            Object rawPred = bridge.marrow$isOpaque();
+            if (!(rawPred instanceof Predicate<?>)) {
+                return false;
+            }
+            bridges[hi] = bridge;
+            preds[hi] = (Predicate<BlockState>) rawPred;
+            hi++;
+        }
+        int topSecIdx = chunk.getHighestFilledSectionIndex();
+        if (topSecIdx < 0) {
+            if (WorldgenAccelState.STATS) {
+                WorldgenAccelState.heightmapPrimeCalls.increment();
+            }
+            return true;
+        }
+        if (topSecIdx >= sections.length) {
+            return false;
+        }
+        primeHeightmapsSections(sections, minSecY, topSecIdx, bridges, preds, n);
+        return true;
+    }
+
+    /**
+     * Package-private core of {@link #tryPrimeHeightmaps} so unit tests can verify exact parity
+     * across synthetic {@code ZeroBitStorage}, 4-bit, multi-bit, and fallback sections.
+     */
+    @SuppressWarnings("unchecked")
+    static void primeHeightmapsSections(
+        LevelChunkSection[] sections,
+        int minSecY,
+        int topSecIdx,
+        HeightmapBridge[] bridges,
+        Predicate<BlockState>[] preds,
+        int n
+    ) {
+        primeHeightmapsSections(sections, minSecY, topSecIdx, bridges, preds, n, null, null);
+    }
+
+    /**
+     * Package-private test hook allowing unit tests to supply explicit {@code (palette, storage)}
+     * pairs when {@code PalettedContainer} is not bytecode-woven with {@link PackBridge}.
+     */
+    @SuppressWarnings("unchecked")
+    static void primeHeightmapsSections(
+        LevelChunkSection[] sections,
+        int minSecY,
+        int topSecIdx,
+        HeightmapBridge[] bridges,
+        Predicate<BlockState>[] preds,
+        int n,
+        Palette<BlockState>[] testPalettes,
+        BitStorage[] testStorages
+    ) {
+        if (WorldgenAccelState.STATS) {
+            WorldgenAccelState.heightmapPrimeCalls.increment();
+        }
+        HeightmapScratch scratch = HEIGHTMAP_SCRATCH.get();
+        int[] colRem = scratch.colRem;
+        short[] rowActive = scratch.rowActive;
+        int[] palMask = scratch.palMask;
+        Object[] pair = PACK_PAIR_SCRATCH.get();
+
+        int allMask = (1 << n) - 1;
+        Arrays.fill(colRem, allMask);
+        Arrays.fill(rowActive, (short) 0xFFFF);
+        int activeCols = 256;
+
+        for (int secIdx = topSecIdx; secIdx >= 0 && activeCols > 0; secIdx--) {
+            LevelChunkSection sec = sections[secIdx];
+            if (sec == null || sec.hasOnlyAir()) {
+                if (WorldgenAccelState.STATS) {
+                    WorldgenAccelState.heightmapSectionsSkipped.increment();
+                }
+                continue;
+            }
+            int secBaseY = (minSecY + secIdx) << 4;
+            PalettedContainer<BlockState> states = sec.getStates();
+            Palette<BlockState> palette = testPalettes != null ? testPalettes[secIdx] : null;
+            BitStorage storage = testStorages != null ? testStorages[secIdx] : null;
+            if (palette == null && storage == null && states instanceof PackBridge pb) {
+                try {
+                    pb.marrow$readPackData(pair);
+                    palette = (Palette<BlockState>) pair[0];
+                    storage = (BitStorage) pair[1];
+                } finally {
+                    pair[0] = null;
+                    pair[1] = null;
+                }
+            }
+
+            if (storage instanceof ZeroBitStorage && palette != null) {
+                BlockState v0 = palette.valueFor(0);
+                int m = opaqueMask(v0, preds, n);
+                if (m == 0) {
+                    if (WorldgenAccelState.STATS) {
+                        WorldgenAccelState.heightmapSectionsSkipped.increment();
+                    }
+                    continue;
+                }
+                if (WorldgenAccelState.STATS) {
+                    WorldgenAccelState.heightmapFastSections.increment();
+                }
+                int yTop = secBaseY + 16;
+                for (int z = 0; z < 16; z++) {
+                    int rb = rowActive[z] & 0xFFFF;
+                    if (rb == 0) continue;
+                    int zBase = z << 4;
+                    int nextRb = rb;
+                    while (rb != 0) {
+                        int x = Integer.numberOfTrailingZeros(rb);
+                        rb &= rb - 1;
+                        int xz = zBase | x;
+                        int rem = colRem[xz];
+                        int hit = rem & m;
+                        if (hit != 0) {
+                            applyHeightHits(bridges, x, z, yTop, hit);
+                            rem &= ~hit;
+                            colRem[xz] = rem;
+                            if (rem == 0) {
+                                nextRb &= ~(1 << x);
+                                activeCols--;
+                            }
+                        }
+                    }
+                    rowActive[z] = (short) nextRb;
+                }
+                continue;
+            }
+
+            if (storage instanceof SimpleBitStorage sbs
+                && sbs.getSize() == 4096
+                && palette != null
+                && (palette.getClass() == LinearPalette.class || palette.getClass() == HashMapPalette.class)) {
+                int palSize = palette.getSize();
+                if (palSize > 0 && palSize <= MAX_COMPACT_PALETTE) {
+                    int bits = sbs.getBits();
+                    long[] raw = sbs.getRaw();
+                    boolean precomputed = palSize <= LINEAR_PALETTE_LIMIT;
+                    if (precomputed) {
+                        int union = 0;
+                        for (int id = 0; id < palSize; id++) {
+                            int pm = opaqueMask(palette.valueFor(id), preds, n);
+                            palMask[id] = pm;
+                            union |= pm;
+                        }
+                        if (union == 0) {
+                            if (WorldgenAccelState.STATS) {
+                                WorldgenAccelState.heightmapSectionsSkipped.increment();
+                            }
+                            continue;
+                        }
+                    } else {
+                        Arrays.fill(palMask, 0, palSize, -1);
+                    }
+
+                    if (WorldgenAccelState.STATS) {
+                        WorldgenAccelState.heightmapFastSections.increment();
+                    }
+
+                    if (bits == 4 && precomputed && raw != null && raw.length == 256) {
+                        boolean skipZero = palMask[0] == 0;
+                        for (int ly = 15; ly >= 0 && activeCols > 0; ly--) {
+                            int y1 = secBaseY + ly + 1;
+                            int rowBase = ly << 4;
+                            for (int z = 0; z < 16; z++) {
+                                int rb = rowActive[z] & 0xFFFF;
+                                if (rb == 0) continue;
+                                long word = raw[rowBase | z];
+                                if (word == 0L && skipZero) continue;
+                                int zBase = z << 4;
+                                int nextRb = rb;
+                                while (rb != 0) {
+                                    int x = Integer.numberOfTrailingZeros(rb);
+                                    rb &= rb - 1;
+                                    int id = (int) (word >>> (x << 2)) & 0xF;
+                                    if (id >= palSize) continue;
+                                    int pm = palMask[id];
+                                    if (pm == 0) continue;
+                                    int xz = zBase | x;
+                                    int rem = colRem[xz];
+                                    int hit = rem & pm;
+                                    if (hit != 0) {
+                                        applyHeightHits(bridges, x, z, y1, hit);
+                                        rem &= ~hit;
+                                        colRem[xz] = rem;
+                                        if (rem == 0) {
+                                            nextRb &= ~(1 << x);
+                                            activeCols--;
+                                        }
+                                    }
+                                }
+                                rowActive[z] = (short) nextRb;
+                            }
+                        }
+                    } else {
+                        for (int ly = 15; ly >= 0 && activeCols > 0; ly--) {
+                            int y1 = secBaseY + ly + 1;
+                            int yBase = ly << 8;
+                            for (int z = 0; z < 16; z++) {
+                                int rb = rowActive[z] & 0xFFFF;
+                                if (rb == 0) continue;
+                                int zBase = z << 4;
+                                int yzBase = yBase | zBase;
+                                int nextRb = rb;
+                                while (rb != 0) {
+                                    int x = Integer.numberOfTrailingZeros(rb);
+                                    rb &= rb - 1;
+                                    int id = sbs.get(yzBase | x);
+                                    if (id < 0 || id >= palSize) continue;
+                                    int pm = palMask[id];
+                                    if (pm < 0) {
+                                        pm = opaqueMask(palette.valueFor(id), preds, n);
+                                        palMask[id] = pm;
+                                    }
+                                    if (pm == 0) continue;
+                                    int xz = zBase | x;
+                                    int rem = colRem[xz];
+                                    int hit = rem & pm;
+                                    if (hit != 0) {
+                                        applyHeightHits(bridges, x, z, y1, hit);
+                                        rem &= ~hit;
+                                        colRem[xz] = rem;
+                                        if (rem == 0) {
+                                            nextRb &= ~(1 << x);
+                                            activeCols--;
+                                        }
+                                    }
+                                }
+                                rowActive[z] = (short) nextRb;
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            // General fallback for GlobalPalette, unbridged containers, or >256-entry palettes.
+            for (int ly = 15; ly >= 0 && activeCols > 0; ly--) {
+                int y1 = secBaseY + ly + 1;
+                for (int z = 0; z < 16; z++) {
+                    int rb = rowActive[z] & 0xFFFF;
+                    if (rb == 0) continue;
+                    int zBase = z << 4;
+                    int nextRb = rb;
+                    while (rb != 0) {
+                        int x = Integer.numberOfTrailingZeros(rb);
+                        rb &= rb - 1;
+                        BlockState st = sec.getBlockState(x, ly, z);
+                        if (st == null || st.is(Blocks.AIR)) continue;
+                        int xz = zBase | x;
+                        int rem = colRem[xz];
+                        int hit = 0;
+                        int bitsToTest = rem;
+                        while (bitsToTest != 0) {
+                            int bi = Integer.numberOfTrailingZeros(bitsToTest);
+                            bitsToTest &= bitsToTest - 1;
+                            if (preds[bi].test(st)) {
+                                hit |= (1 << bi);
+                            }
+                        }
+                        if (hit != 0) {
+                            applyHeightHits(bridges, x, z, y1, hit);
+                            rem &= ~hit;
+                            colRem[xz] = rem;
+                            if (rem == 0) {
+                                nextRb &= ~(1 << x);
+                                activeCols--;
+                            }
+                        }
+                    }
+                    rowActive[z] = (short) nextRb;
+                }
+            }
+        }
+    }
+
+    private static int opaqueMask(BlockState state, Predicate<BlockState>[] preds, int n) {
+        if (state == null || state.is(Blocks.AIR)) {
+            return 0;
+        }
+        int m = 0;
+        for (int i = 0; i < n; i++) {
+            if (preds[i].test(state)) {
+                m |= (1 << i);
+            }
+        }
+        return m;
+    }
+
+    private static void applyHeightHits(HeightmapBridge[] bridges, int x, int z, int y1, int hitMask) {
+        int m = hitMask;
+        while (m != 0) {
+            int bi = Integer.numberOfTrailingZeros(m);
+            m &= m - 1;
+            bridges[bi].marrow$setHeight(x, z, y1);
         }
     }
 }

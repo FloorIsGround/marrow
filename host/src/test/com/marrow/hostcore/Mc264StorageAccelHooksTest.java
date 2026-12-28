@@ -367,7 +367,7 @@ public final class Mc264StorageAccelHooksTest {
                     "transformer has zero storage accel failures (server=" + dedicatedServer + ")");
 
                 Set<String> wgTargets = Mc264WorldgenAccelHooks.targetClasses(dedicatedServer);
-                check(wgTargets.size() == 7, "exactly 7 worldgen accel targets");
+                check(wgTargets.size() == 8, "exactly 8 worldgen accel targets");
                 check(!Mc264WorldgenAccelHooks.isTargetClass(null, dedicatedServer), "wg null name -> false");
                 check(!Mc264WorldgenAccelHooks.isTargetClass("java/lang/String", dedicatedServer), "wg non-target -> false");
                 check(Mc264WorldgenAccelHooks.patchClass("java/lang/String", new byte[4], dedicatedServer, null) == null,
@@ -405,6 +405,11 @@ public final class Mc264StorageAccelHooksTest {
                         ClassModel pm = verifier.parse(patched);
                         check(hasInterface(pm, Mc264WorldgenAccelHooks.PACK_BRIDGE_INTERNAL),
                             "PalettedContainer implements PackBridge");
+                    }
+                    if (Mc264WorldgenAccelHooks.CLS_HEIGHTMAP.equals(internal)) {
+                        check(!Mc264Hooks.isTargetClass(internal, dedicatedServer), "disjoint heightmap target");
+                        check(hasInterface(verifier.parse(patched), Mc264WorldgenAccelHooks.HEIGHTMAP_BRIDGE_INTERNAL),
+                            "Heightmap implements HeightmapBridge");
                     }
 
                     if (internal.contains("Climate$")) {
