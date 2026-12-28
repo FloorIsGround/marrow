@@ -1240,6 +1240,8 @@ public final class HostCoreAgent {
         public static final String PATCH_SET_WORLDGEN_ACCEL = "Mc264WorldgenAccelHooks";
         /** Patch-set name for optional {@link Mc264FeatureAccelHooks}. */
         public static final String PATCH_SET_FEATURE_ACCEL = "Mc264FeatureAccelHooks";
+        /** Patch-set name for optional {@link Mc264NetSyncAccelHooks}. */
+        public static final String PATCH_SET_NET_SYNC_ACCEL = "Mc264NetSyncAccelHooks";
 
         static final String DIAG_TRANSFORM_ERROR = "MC264_TRANSFORM_ERROR";
         static final String DIAG_MISSING_TARGET = "MC264_MISSING_TARGET";
@@ -1306,7 +1308,7 @@ public final class HostCoreAgent {
         private final AtomicLong transformedCount = new AtomicLong();
 
         /**
-         * Creates the Minecraft {@code 26.4.1} transformer for the six standard patch sets,
+         * Creates the Minecraft {@code 26.4.1} transformer for the standard patch sets,
          * eagerly initializing each hook table before registration.
          */
         public Mc264ClassTransformer(
@@ -1408,6 +1410,12 @@ public final class HostCoreAgent {
                     false,
                     Mc264FeatureAccelHooks.targetClasses(dedicatedServer),
                     (cls, bytes, r) -> Mc264FeatureAccelHooks.patchClass(cls, bytes, dedicatedServer, r)
+                ),
+                new PatchSet(
+                    PATCH_SET_NET_SYNC_ACCEL,
+                    false,
+                    Mc264NetSyncAccelHooks.targetClasses(dedicatedServer),
+                    (cls, bytes, r) -> Mc264NetSyncAccelHooks.patchClass(cls, bytes, dedicatedServer, r)
                 )
             );
         }
