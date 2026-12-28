@@ -45,7 +45,7 @@ public final class Mc264TerrainHooksTest {
     private static void testTargetSetInvariants() {
         check(Mc264TerrainHooks.targetClasses(true).isEmpty(), "dedicated server targets empty");
         Set<String> client = Mc264TerrainHooks.targetClasses(false);
-        check(client.size() == 21, "expected 21 client targets, got " + client.size());
+        check(client.size() == 24, "expected 24 client targets, got " + client.size());
         for (String cls : client) {
             check(Mc264TerrainHooks.isTargetClass(cls, false), "isTargetClass client: " + cls);
             check(!Mc264TerrainHooks.isTargetClass(cls, true), "isTargetClass server false: " + cls);
@@ -245,6 +245,66 @@ public final class Mc264TerrainHooksTest {
                 if (Mc264TerrainHooks.CLS_SECTION_TASK.equals(internal)) {
                     check(hasInterface(pm, "com/marrow/hostcore/Mc264TerrainHooks$TaskStateAccess"),
                         internal + " implements TaskStateAccess");
+                }
+                if (Mc264TerrainHooks.CLS_SECTION_COMPILER.equals(internal)) {
+                    boolean sawFast = false;
+                    boolean sawStart = false;
+                    boolean sawEnd = false;
+                    for (MethodModel mm : pm.methods()) {
+                        if (mm.code().isEmpty()) continue;
+                        for (CodeElement el : mm.code().orElseThrow()) {
+                            if (el instanceof InvokeInstruction inv
+                                && Mc264TerrainHooks.ACCEL.equals(inv.owner().asInternalName())) {
+                                String nm = inv.name().stringValue();
+                                if ("tryCompileSectionFast".equals(nm)) sawFast = true;
+                                if ("onSectionCompileStart".equals(nm)) sawStart = true;
+                                if ("onSectionCompileEnd".equals(nm)) sawEnd = true;
+                            }
+                        }
+                    }
+                    check(sawFast && sawStart && sawEnd,
+                        "SectionCompiler calls tryCompileSectionFast, onSectionCompileStart, and onSectionCompileEnd");
+                }
+                if (Mc264TerrainHooks.CLS_RENDER_SECTION_REGION.equals(internal)) {
+                    check(hasInterface(pm, "com/marrow/hostcore/Mc264TerrainHooks$RegionAccess"),
+                        internal + " implements RegionAccess");
+                    boolean sawBlock = false;
+                    boolean sawFluid = false;
+                    for (MethodModel mm : pm.methods()) {
+                        if (mm.code().isEmpty()) continue;
+                        for (CodeElement el : mm.code().orElseThrow()) {
+                            if (el instanceof InvokeInstruction inv
+                                && Mc264TerrainHooks.ACCEL.equals(inv.owner().asInternalName())) {
+                                String nm = inv.name().stringValue();
+                                if ("tryGetRegionBlockState".equals(nm)) sawBlock = true;
+                                if ("tryGetRegionFluidState".equals(nm)) sawFluid = true;
+                            }
+                        }
+                    }
+                    check(sawBlock && sawFluid,
+                        "RenderSectionRegion calls tryGetRegionBlockState and tryGetRegionFluidState");
+                }
+                if (Mc264TerrainHooks.CLS_BLOCK_MODEL_LIGHTER.equals(internal)) {
+                    boolean sawAo = false;
+                    for (MethodModel mm : pm.methods()) {
+                        if (mm.code().isEmpty()) continue;
+                        for (CodeElement el : mm.code().orElseThrow()) {
+                            if (el instanceof InvokeInstruction inv
+                                && Mc264TerrainHooks.ACCEL.equals(inv.owner().asInternalName())
+                                && "tryPrepareQuadAoFast".equals(inv.name().stringValue())) {
+                                sawAo = true;
+                            }
+                        }
+                    }
+                    check(sawAo, "BlockModelLighter calls tryPrepareQuadAoFast");
+                }
+                if (Mc264TerrainHooks.CLS_SECTION_COPY.equals(internal)) {
+                    check(hasInterface(pm, "com/marrow/hostcore/Mc264TerrainHooks$SectionCopyAccess"),
+                        internal + " implements SectionCopyAccess");
+                }
+                if (Mc264TerrainHooks.CLS_WEIGHTED_VARIANTS.equals(internal)) {
+                    check(hasInterface(pm, "com/marrow/hostcore/Mc264TerrainHooks$WeightedVariantsAccess"),
+                        internal + " implements WeightedVariantsAccess");
                 }
                 if (Mc264TerrainHooks.CLS_SECTION_BUILDER.equals(internal)) {
                     boolean sawStamp = false;
