@@ -1,8 +1,11 @@
 package com.marrow.mc264;
 
+import com.marrow.hostcore.LodBridgeCodec;
+import com.marrow.hostcore.Mc264RenderAccelHooks.VkEncoderAccess;
 import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
+import com.mojang.renderpearl.api.commands.CommandEncoder;
 import com.mojang.renderpearl.api.commands.RenderPass;
 import com.mojang.renderpearl.api.commands.RenderPassDescriptor;
 import com.mojang.renderpearl.api.device.GpuDebugOptions;
@@ -23,6 +26,7 @@ import com.mojang.renderpearl.backend.vulkan.VulkanUtils;
 import com.mojang.renderpearl.backend.vulkan.init.FeatureSet;
 import com.mojang.renderpearl.backend.vulkan.init.VulkanFeature;
 import com.mojang.renderpearl.backend.vulkan.init.VulkanPNextStruct;
+import com.mojang.renderpearl.frontend.FrontendCommandEncoder;
 import com.mojang.renderpearl.util.TextureViewAndSampler;
 import com.mojang.renderpearl.util.dx.DXUtils;
 import com.mojang.renderpearl.util.dx.dxgi.DXGISwapchain3;
@@ -51,7 +55,6 @@ import java.util.concurrent.locks.LockSupport;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
-import com.marrow.hostcore.LodBridgeCodec;
 import com.mojang.renderpearl.api.device.DeviceInfo;
 import org.lwjgl.util.vma.Vma;
 import org.lwjgl.util.vma.VmaBudget;
@@ -727,6 +730,32 @@ public final class RenderpearlVulkanAccel {
         if ((dst.buffer().usage() & GpuBuffer.USAGE_MAP_READ) != 0) {
             needHostRead = true;
         }
+    }
+
+    /**
+     * Returns the current Vulkan submit index for {@code encoder}, or {@code -1L} when
+     * {@code encoder} is not backed by an instrumented {@code VulkanCommandEncoder}.
+     */
+    public static long currentSubmitIndex(CommandEncoder encoder) {
+        if (encoder instanceof FrontendCommandEncoder fe
+            && fe.backend() instanceof VulkanCommandEncoder vce
+            && vce instanceof VkEncoderAccess access) {
+            return access.marrow$currentSubmitIndex();
+        }
+        return -1L;
+    }
+
+    /**
+     * Submits pending Vulkan commands when {@code encoder} is outside a render pass.
+     * Used only as an emergency overflow fallback if all staging ring slots are consumed
+     * within a single unsubmitted frame.
+     */
+    public static boolean submitIfOutsideRenderPass(CommandEncoder encoder) {
+        if (encoder instanceof FrontendCommandEncoder fe && !fe.isInRenderPass()) {
+            fe.submit();
+            return true;
+        }
+        return false;
     }
 
     /** {@code HEAD} on {@code clearColorTexture}, {@code clearDepthTexture}, {@code clearStencilTexture}. */

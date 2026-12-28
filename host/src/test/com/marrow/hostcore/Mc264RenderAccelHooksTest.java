@@ -369,8 +369,20 @@ public final class Mc264RenderAccelHooksTest {
         }
     }
 
+    private static void testMissingSubmitIndex() {
+        String name = Mc264RenderAccelHooks.CLS_VK_CMD_ENCODER;
+        byte[] raw = ClassFile.of().build(ClassDesc.ofInternalName(name), builder -> {});
+        try {
+            Mc264RenderAccelHooks.patchVulkanCommandEncoderAccess(raw, ClassHierarchyResolver.defaultResolver());
+            throw new AssertionError("accepted encoder without currentSubmitIndex");
+        } catch (IllegalStateException failure) {
+            check(failure.getMessage().contains("currentSubmitIndex:J"), "missing submit index fails closed");
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         HostSuite.expectHostErrors();
+        testMissingSubmitIndex();
         testDisjointOwnershipAndSideGating();
         testExportedSignaturesAndState();
 
@@ -393,6 +405,14 @@ public final class Mc264RenderAccelHooksTest {
                     // 1. Standalone patch + verify.
                     byte[] patched = Mc264RenderAccelHooks.patchClass(internal, raw, false, resolver);
                     check(patched != null && patched.length > 0, "patched " + internal);
+                    if (internal.equals(Mc264RenderAccelHooks.CLS_VK_CMD_ENCODER)) {
+                        ClassModel model = ClassFile.of().parse(patched);
+                        check(model.interfaces().stream().anyMatch(i -> i.asInternalName().equals(
+                            "com/marrow/hostcore/Mc264RenderAccelHooks$VkEncoderAccess")), "VkEncoderAccess");
+                        check(model.methods().stream().anyMatch(m -> m.methodName().equalsString("marrow$currentSubmitIndex")
+                            && m.methodType().equalsString("()J") && m.flags().has(AccessFlag.PUBLIC)
+                            && !m.flags().has(AccessFlag.STATIC)), "public marrow$currentSubmitIndex()J");
+                    }
                     List<VerifyError> errs = ClassFileHooker.verify(patched, resolver);
                     if (hasFullCp) {
                         check(errs.isEmpty(), "ClassFile.verify errors in " + internal + ": " + errs);
