@@ -367,7 +367,7 @@ public final class Mc264StorageAccelHooksTest {
                     "transformer has zero storage accel failures (server=" + dedicatedServer + ")");
 
                 Set<String> wgTargets = Mc264WorldgenAccelHooks.targetClasses(dedicatedServer);
-                check(wgTargets.size() == 3, "exactly 3 worldgen accel targets");
+                check(wgTargets.size() == 7, "exactly 7 worldgen accel targets");
                 check(!Mc264WorldgenAccelHooks.isTargetClass(null, dedicatedServer), "wg null name -> false");
                 check(!Mc264WorldgenAccelHooks.isTargetClass("java/lang/String", dedicatedServer), "wg non-target -> false");
                 check(Mc264WorldgenAccelHooks.patchClass("java/lang/String", new byte[4], dedicatedServer, null) == null,
@@ -405,6 +405,21 @@ public final class Mc264StorageAccelHooksTest {
                         ClassModel pm = verifier.parse(patched);
                         check(hasInterface(pm, Mc264WorldgenAccelHooks.PACK_BRIDGE_INTERNAL),
                             "PalettedContainer implements PackBridge");
+                    }
+
+                    if (internal.contains("Climate$")) {
+                        check(!Mc264Hooks.isTargetClass(internal, dedicatedServer), "disjoint climate target " + internal);
+                        String bridge = switch (internal) {
+                            case Mc264WorldgenAccelHooks.CLS_CLIMATE_RTREE -> "RTreeBridge";
+                            case Mc264WorldgenAccelHooks.CLS_CLIMATE_RTREE_NODE -> "RTreeNodeBridge";
+                            case Mc264WorldgenAccelHooks.CLS_CLIMATE_RTREE_SUBTREE -> "RTreeSubTreeBridge";
+                            case Mc264WorldgenAccelHooks.CLS_CLIMATE_RTREE_LEAF -> "RTreeLeafBridge";
+                            default -> null;
+                        };
+                        if (bridge != null) {
+                            check(hasInterface(verifier.parse(patched),
+                                "com/marrow/hostcore/Mc264WorldgenAccelHooks$" + bridge), internal + " bridge");
+                        }
                     }
 
                     // Verify composed transform (Mc264Hooks + Mc264WorldgenAccelHooks).

@@ -13,7 +13,8 @@ import java.util.concurrent.atomic.LongAdder;
  *
  * <p>Disabled by default on bare Marrow. Enable via {@code -Dmarrow.accel.worldgen=true} or
  * {@code -Dmarrow.accel.force=true}, and ablate individual features via
- * {@code -Dmarrow.accel.disable=worldgen_biome_snapshot,worldgen_palette_pack,worldgen_climate_cache}.
+ * {@code -Dmarrow.accel.disable=worldgen_biome_snapshot,worldgen_palette_pack,worldgen_climate_rtree}.
+ * The legacy {@code worldgen_climate_cache} token also disables flat search.
  * Automatically bypassed when Vessel's master switch is off ({@code vessel.enabled=false}) or when
  * {@code vessel.profile} is {@code off} or {@code vanilla_parity}.
  * Contains zero client-only references so it loads cleanly on dedicated servers.
@@ -30,7 +31,7 @@ public final class WorldgenAccelState {
     /** Static ablation kill-switches parsed once from {@code -Dmarrow.accel.disable=...}. */
     public static final boolean DISABLE_BIOME_SNAPSHOT;
     public static final boolean DISABLE_PALETTE_PACK;
-    public static final boolean DISABLE_CLIMATE_CACHE;
+    public static final boolean DISABLE_CLIMATE_RTREE;
 
     /** Dynamic activation gate; {@code false} by default on bare Marrow. */
     public static volatile boolean worldgenAccel = FORCE;
@@ -44,8 +45,9 @@ public final class WorldgenAccelState {
     public static final LongAdder packIdentityHits = new LongAdder();
     public static final LongAdder packRemapHits = new LongAdder();
     public static final LongAdder packFallbacks = new LongAdder();
-    public static final LongAdder climateHits = new LongAdder();
-    public static final LongAdder climateMisses = new LongAdder();
+    public static final LongAdder climateFlatSearches = new LongAdder();
+    public static final LongAdder climateMinDistHits = new LongAdder();
+    public static final LongAdder climateFallbacks = new LongAdder();
 
     private static final AtomicBoolean STATS_PRINTED = new AtomicBoolean(false);
 
@@ -54,7 +56,8 @@ public final class WorldgenAccelState {
         boolean all = disabled.contains("all") || disabled.contains("worldgen");
         DISABLE_BIOME_SNAPSHOT = all || disabled.contains("worldgen_biome_snapshot");
         DISABLE_PALETTE_PACK = all || disabled.contains("worldgen_palette_pack");
-        DISABLE_CLIMATE_CACHE = all || disabled.contains("worldgen_climate_cache");
+        DISABLE_CLIMATE_RTREE = all || disabled.contains("worldgen_climate_cache")
+            || disabled.contains("worldgen_climate_rtree");
         if (STATS) {
             Thread hook = new Thread(WorldgenAccelState::printStatsOnce, "marrow-worldgen-accel-stats");
             hook.setDaemon(true);
@@ -83,9 +86,9 @@ public final class WorldgenAccelState {
         return !DISABLE_PALETTE_PACK && isActive();
     }
 
-    /** Returns {@code true} when exact-key {@code Climate.RTree} caching is active. */
-    public static boolean isClimateCacheEnabled() {
-        return !DISABLE_CLIMATE_CACHE && isActive();
+    /** Returns {@code true} when flat {@code Climate.RTree} search is active. */
+    public static boolean isClimateRTreeEnabled() {
+        return !DISABLE_CLIMATE_RTREE && isActive();
     }
 
     /** Parses a comma-separated {@code marrow.accel.disable} list into lowercase trimmed tokens. */
@@ -113,8 +116,9 @@ public final class WorldgenAccelState {
         packIdentityHits.reset();
         packRemapHits.reset();
         packFallbacks.reset();
-        climateHits.reset();
-        climateMisses.reset();
+        climateFlatSearches.reset();
+        climateMinDistHits.reset();
+        climateFallbacks.reset();
     }
 
     /** Formats a single-line summary of current activation state and counters. */
@@ -129,8 +133,9 @@ public final class WorldgenAccelState {
             + ",identity=" + packIdentityHits.sum()
             + ",remap=" + packRemapHits.sum()
             + ",fallback=" + packFallbacks.sum() + ")"
-            + " climate(hits=" + climateHits.sum()
-            + ",misses=" + climateMisses.sum() + ")";
+            + " climate(searches=" + climateFlatSearches.sum()
+            + ",minDistHits=" + climateMinDistHits.sum()
+            + ",fallbacks=" + climateFallbacks.sum() + ")";
     }
 
     private static void printStatsOnce() {

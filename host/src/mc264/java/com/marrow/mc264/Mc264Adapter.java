@@ -1452,7 +1452,6 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     @Override
     public void uninstall() {
-        WorldgenAccelRuntime.clearCaches();
         releaseModHolds(this.client, true);
         desiredModHoldMask = 0;
         agentBotActiveLastTick = false;
@@ -15879,7 +15878,6 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
      * blobs before the final save.
      */
     public static void onServerStop(MinecraftServer srv) {
-        WorldgenAccelRuntime.clearCaches();
         Mc264Adapter ad = active;
         if (ad == null || (srv != null && ad.server != null && ad.server != srv)) {
             return;

@@ -42,6 +42,9 @@ import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.Bootstrap;
+import net.minecraft.world.level.biome.Climate;
+import com.marrow.hostcore.Mc264WorldgenAccelHooks;
+import com.marrow.hostcore.PerfAccelConfig;
 import net.minecraft.server.packs.PackLocationInfo;
 import net.minecraft.server.packs.PackResources;
 import net.minecraft.server.packs.PackType;
@@ -152,7 +155,6 @@ public final class Mc264WorldgenAdditionsTest {
                 testBiomeModifierAddSpawnsFailClosedAndBounds();
                 testWorldgenAccelBiomeSnapshotParity();
                 testWorldgenAccelPalettePackParity();
-                testWorldgenAccelClimateRTreeParity();
             } catch (IOException e) {
                 throw new AssertionError("Unexpected IOException", e);
             } finally {
@@ -2224,175 +2226,6 @@ public final class Mc264WorldgenAdditionsTest {
             }
         }
 
-        @SuppressWarnings("rawtypes")
-        private static String searchWithCache(
-            net.minecraft.world.level.biome.Climate.ParameterList<String> list,
-            Object rtree,
-            ThreadLocal lastResult,
-            Object metricToken,
-            net.minecraft.world.level.biome.Climate.TargetPoint target,
-            java.util.concurrent.atomic.AtomicInteger hits
-        ) {
-            boolean captured = false;
-            Object prev = null;
-            if (WorldgenAccelState.worldgenAccel) {
-                prev = lastResult.get();
-                Object hit = WorldgenAccelRuntime.lookupClimate(rtree, target, metricToken, lastResult, prev);
-                if (hit != WorldgenAccelRuntime.CLIMATE_MISS) {
-                    if (hits != null) {
-                        hits.incrementAndGet();
-                    }
-                    return (String) hit;
-                }
-                captured = true;
-            }
-            String val = list.findValue(target);
-            if (captured) {
-                WorldgenAccelRuntime.recordClimate(val, rtree, target, metricToken, prev, lastResult.get());
-            }
-            return val;
-        }
-
-        @SuppressWarnings("rawtypes")
-        private static void testWorldgenAccelClimateRTreeParity() {
-            boolean orig = WorldgenAccelState.worldgenAccel;
-            try {
-                WorldgenAccelRuntime.clearCaches();
-                var entries = List.of(
-                    Pair.of(net.minecraft.world.level.biome.Climate.parameters(-0.5f, 0f, 0f, 0f, 0f, 0f, 0f), "A"),
-                    Pair.of(net.minecraft.world.level.biome.Climate.parameters(0.5f, 0f, 0f, 0f, 0f, 0f, 0f), "B"),
-                    Pair.of(net.minecraft.world.level.biome.Climate.parameters(0f, 0f, 0f, 0f, 0f, 0f, 0.25f), "OFFSET_C"),
-                    Pair.of(net.minecraft.world.level.biome.Climate.parameters(0f, 0.8f, -0.4f, 0.2f, 1.0f, -0.6f, 0f), "DEEP_D")
-                );
-                var cachedList = new net.minecraft.world.level.biome.Climate.ParameterList<>(entries);
-                var refList = new net.minecraft.world.level.biome.Climate.ParameterList<>(entries);
-                Object rtree;
-                ThreadLocal lastResult;
-                try {
-                    java.lang.reflect.Field idxF =
-                        net.minecraft.world.level.biome.Climate.ParameterList.class.getDeclaredField("index");
-                    idxF.setAccessible(true);
-                    rtree = idxF.get(cachedList);
-                    java.lang.reflect.Field lrF = rtree.getClass().getDeclaredField("lastResult");
-                    lrF.setAccessible(true);
-                    lastResult = (ThreadLocal) lrF.get(rtree);
-                } catch (ReflectiveOperationException e) {
-                    throw new AssertionError(e);
-                }
-                Object metric = new Object();
-
-                // Tie-breaking with A vs B equidistant from (0,0,...) under 26.4.1's half-open
-                // Parameter.distance (both have min - 0 == 5000 on one axis, 0 on the rest).
-                var tieEntries = List.of(
-                    Pair.of(net.minecraft.world.level.biome.Climate.parameters(0.5f, 0f, 0f, 0f, 0f, 0f, 0f), "A"),
-                    Pair.of(net.minecraft.world.level.biome.Climate.parameters(0f, 0.5f, 0f, 0f, 0f, 0f, 0f), "B")
-                );
-                var tieCached = new net.minecraft.world.level.biome.Climate.ParameterList<>(tieEntries);
-                var tieRef = new net.minecraft.world.level.biome.Climate.ParameterList<>(tieEntries);
-                Object tieTree;
-                ThreadLocal tieLr;
-                try {
-                    java.lang.reflect.Field idxF =
-                        net.minecraft.world.level.biome.Climate.ParameterList.class.getDeclaredField("index");
-                    idxF.setAccessible(true);
-                    tieTree = idxF.get(tieCached);
-                    java.lang.reflect.Field lrF = tieTree.getClass().getDeclaredField("lastResult");
-                    lrF.setAccessible(true);
-                    tieLr = (ThreadLocal) lrF.get(tieTree);
-                } catch (ReflectiveOperationException e) {
-                    throw new AssertionError(e);
-                }
-                var ptA = net.minecraft.world.level.biome.Climate.target(0.5f, 0f, 0f, 0f, 0f, 0f);
-                var ptB = net.minecraft.world.level.biome.Climate.target(0f, 0.5f, 0f, 0f, 0f, 0f);
-                var ptMid = net.minecraft.world.level.biome.Climate.target(0f, 0f, 0f, 0f, 0f, 0f);
-
-                WorldgenAccelState.worldgenAccel = true;
-                java.util.concurrent.atomic.AtomicInteger hits = new java.util.concurrent.atomic.AtomicInteger();
-                check(searchWithCache(tieCached, tieTree, tieLr, metric, ptA, hits).equals(tieRef.findValue(ptA)), "tie A");
-                String midAfterA = searchWithCache(tieCached, tieTree, tieLr, metric, ptMid, hits);
-                check(midAfterA.equals(tieRef.findValue(ptMid)) && "A".equals(midAfterA), "tie mid after A -> A");
-                int beforeHit = hits.get();
-                check("A".equals(searchWithCache(tieCached, tieTree, tieLr, metric, ptMid, hits)), "tie mid repeat -> A");
-                check(hits.get() == beforeHit + 1, "tie mid repeat hit cache");
-                check("A".equals(tieRef.findValue(ptMid)), "ref mid repeat -> A");
-
-                check(searchWithCache(tieCached, tieTree, tieLr, metric, ptB, hits).equals(tieRef.findValue(ptB)), "tie B");
-                String midAfterB = searchWithCache(tieCached, tieTree, tieLr, metric, ptMid, hits);
-                check(midAfterB.equals(tieRef.findValue(ptMid)) && "B".equals(midAfterB), "tie mid after B -> B");
-
-                // Toggle off, visit A, toggle back on, visit mid -> must miss and return A!
-                WorldgenAccelState.worldgenAccel = false;
-                check(searchWithCache(tieCached, tieTree, tieLr, metric, ptA, hits).equals(tieRef.findValue(ptA)), "toggle off A");
-                WorldgenAccelState.worldgenAccel = true;
-                int beforeToggleMid = hits.get();
-                String midAfterToggle = searchWithCache(tieCached, tieTree, tieLr, metric, ptMid, hits);
-                check(midAfterToggle.equals(tieRef.findValue(ptMid)) && "A".equals(midAfterToggle),
-                    "tie mid after toggle-off A -> A");
-                check(hits.get() == beforeToggleMid, "tie mid after toggle-off missed stale B");
-
-                // Extreme/overflow coordinates + offsets + 4x4 clamped sky/deep column sweep across 4 threads.
-                List<net.minecraft.world.level.biome.Climate.TargetPoint> extreme = List.of(
-                    new net.minecraft.world.level.biome.Climate.TargetPoint(Long.MAX_VALUE / 2, 0, 0, 0, 0, 0),
-                    new net.minecraft.world.level.biome.Climate.TargetPoint(Long.MIN_VALUE / 2, 1L << 40, -1L << 40, 0, 0, 0),
-                    new net.minecraft.world.level.biome.Climate.TargetPoint(0, 0, 0, 0, 0, 0),
-                    new net.minecraft.world.level.biome.Climate.TargetPoint(100, 200, -300, 400, 10000, -500)
-                );
-                AtomicReference<Throwable> err = new AtomicReference<>();
-                java.util.concurrent.atomic.AtomicInteger totalHits = new java.util.concurrent.atomic.AtomicInteger();
-                List<Thread> threads = new ArrayList<>();
-                for (int t = 0; t < 4; t++) {
-                    final int tid = t;
-                    Thread th = new Thread(() -> {
-                        try {
-                            for (int rep = 0; rep < 3; rep++) {
-                                for (var ep : extreme) {
-                                    String got = searchWithCache(cachedList, rtree, lastResult, metric, ep, totalHits);
-                                    String exp = refList.findValue(ep);
-                                    if (!got.equals(exp)) {
-                                        throw new AssertionError("extreme mismatch: " + got + " vs " + exp);
-                                    }
-                                    // Immediate repeat must match identically.
-                                    if (!searchWithCache(cachedList, rtree, lastResult, metric, ep, totalHits)
-                                        .equals(refList.findValue(ep))) {
-                                        throw new AssertionError("extreme repeat mismatch");
-                                    }
-                                }
-                            }
-                            for (int y = 0; y < 128; y++) {
-                                long depth = y < 48 ? 10_000L : (y > 80 ? 0L : (80 - y) * 300L);
-                                for (int col = 0; col < 16; col++) {
-                                    int cIdx = (tid % 2 == 0) ? col : (15 - col);
-                                    var tp = new net.minecraft.world.level.biome.Climate.TargetPoint(
-                                        (cIdx - 8) * 1000L, (cIdx & 3) * 2000L, -1000L, 500L, depth, -2000L);
-                                    String got = searchWithCache(cachedList, rtree, lastResult, metric, tp, totalHits);
-                                    String exp = refList.findValue(tp);
-                                    if (!got.equals(exp)) {
-                                        throw new AssertionError("sweep mismatch y=" + y + " col=" + cIdx);
-                                    }
-                                }
-                            }
-                        } catch (Throwable ex) {
-                            err.compareAndSet(null, ex);
-                        }
-                    });
-                    threads.add(th);
-                    th.start();
-                }
-                for (Thread th : threads) {
-                    try {
-                        th.join(10_000L);
-                    } catch (InterruptedException ie) {
-                        Thread.currentThread().interrupt();
-                        throw new AssertionError(ie);
-                    }
-                }
-                check(err.get() == null, "multi-thread climate RTree parity: " + err.get());
-                check(totalHits.get() > 100, "climate RTree cache recorded hits: " + totalHits.get());
-            } finally {
-                WorldgenAccelRuntime.clearCaches();
-                WorldgenAccelState.worldgenAccel = orig;
-            }
-        }
     }
 
     /** Standalone WorldgenAccel checks that run without Bootstrap or runtime-only JARs. */
@@ -2436,6 +2269,179 @@ public final class Mc264WorldgenAdditionsTest {
             return true;
         }
 
+        private static final class MockLeaf implements Mc264WorldgenAccelHooks.RTreeLeafBridge {
+            private final Climate.Parameter[] space;
+            private final Object value;
+            private int leafIdx = -1;
+
+            MockLeaf(Climate.ParameterPoint pt, Object value) {
+                this.space = new Climate.Parameter[] {
+                    pt.temperature(), pt.humidity(), pt.continentalness(),
+                    pt.erosion(), pt.depth(), pt.weirdness(),
+                    new Climate.Parameter(pt.offset(), pt.offset())
+                };
+                this.value = value;
+            }
+
+            public Object[] marrow$parameterSpace() { return space; }
+            public Object marrow$value() { return value; }
+            public int marrow$getLeafIdx() { return leafIdx; }
+            public void marrow$setLeafIdx(int idx) { this.leafIdx = idx; }
+        }
+
+        private static final class MockSubTree implements Mc264WorldgenAccelHooks.RTreeSubTreeBridge {
+            private final Climate.Parameter[] space;
+            private final Object[] children;
+
+            MockSubTree(Object[] children) {
+                this.children = children;
+                long[] mins = new long[7];
+                long[] maxs = new long[7];
+                Arrays.fill(mins, Long.MAX_VALUE);
+                Arrays.fill(maxs, Long.MIN_VALUE);
+                for (Object c : children) {
+                    Climate.Parameter[] ps = (Climate.Parameter[]) ((Mc264WorldgenAccelHooks.RTreeNodeBridge) c).marrow$parameterSpace();
+                    for (int i = 0; i < 7; i++) {
+                        mins[i] = Math.min(mins[i], ps[i].min());
+                        maxs[i] = Math.max(maxs[i], ps[i].max());
+                    }
+                }
+                this.space = new Climate.Parameter[7];
+                for (int i = 0; i < 7; i++) {
+                    this.space[i] = new Climate.Parameter(mins[i], maxs[i]);
+                }
+            }
+
+            public Object[] marrow$parameterSpace() { return space; }
+            public Object[] marrow$children() { return children; }
+        }
+
+        private static final class MockRTree implements Mc264WorldgenAccelHooks.RTreeBridge {
+            private final Object root;
+            private final ThreadLocal<Object> last = new ThreadLocal<>();
+            private Object flat;
+
+            MockRTree(List<Pair<Climate.ParameterPoint, Integer>> entries) {
+                List<Object> level = new ArrayList<>(entries.size());
+                for (var e : entries) {
+                    level.add(new MockLeaf(e.getFirst(), e.getSecond()));
+                }
+                while (level.size() > 1) {
+                    List<Object> next = new ArrayList<>((level.size() + 5) / 6);
+                    for (int i = 0; i < level.size(); i += 6) {
+                        int end = Math.min(i + 6, level.size());
+                        next.add(new MockSubTree(level.subList(i, end).toArray()));
+                    }
+                    level = next;
+                }
+                this.root = level.getFirst();
+            }
+
+            public Object marrow$root() { return root; }
+            public ThreadLocal<Object> marrow$lastResult() { return last; }
+            public Object marrow$getFlat() { return flat; }
+            public void marrow$setFlat(Object v) { this.flat = v; }
+        }
+
+        private static void compare(Climate.ParameterList<Integer> vanilla, MockRTree flat,
+                                    Climate.TargetPoint target) {
+            Integer expected = vanilla.findValueIndex(target);
+            Object actual = WorldgenAccelRuntime.tryFindClimate(flat, target);
+            check(expected.equals(actual), "climate parity at " + target + " expected=" + expected + " actual=" + actual);
+        }
+
+        private static Climate.Parameter range(java.util.Random random) {
+            long min = random.nextInt(20001) - 10000;
+            return new Climate.Parameter(min, min + 1 + random.nextInt(4000));
+        }
+
+        // A wider offset range exercises the shortcut that vanilla singleton offsets cannot reach.
+        private static final class ZeroDistanceTree implements Mc264WorldgenAccelHooks.RTreeBridge,
+                Mc264WorldgenAccelHooks.RTreeLeafBridge {
+            private final ThreadLocal<Object> last = new ThreadLocal<>();
+            private Object flat;
+            private int index = -1;
+
+            public Object marrow$root() { return this; }
+            public ThreadLocal<Object> marrow$lastResult() { return last; }
+            public Object marrow$getFlat() { return flat; }
+            public void marrow$setFlat(Object value) { flat = value; }
+            public Object marrow$value() { return this; }
+            public int marrow$getLeafIdx() { return index; }
+            public void marrow$setLeafIdx(int value) { index = value; }
+            public Object[] marrow$parameterSpace() {
+                var z = new Climate.Parameter(0, 1);
+                return new Climate.Parameter[] {z, z, z, z, z, z, z};
+            }
+        }
+
+        private static void testClimate() {
+            var random = new java.util.Random(2641);
+            var entries = new ArrayList<Pair<Climate.ParameterPoint, Integer>>();
+            for (int i = 0; i < 640; i++) {
+                entries.add(Pair.of(new Climate.ParameterPoint(range(random), range(random), range(random),
+                    range(random), range(random), range(random), random.nextInt(3000)), i));
+            }
+            var vanilla = new Climate.ParameterList<>(entries);
+            var flat = new MockRTree(entries);
+            long searches = WorldgenAccelState.climateFlatSearches.sum();
+            for (int i = 0; i < 12000; i++) {
+                compare(vanilla, flat, new Climate.TargetPoint(random.nextInt(24000) - 12000,
+                    random.nextInt(24000) - 12000, random.nextInt(24000) - 12000,
+                    random.nextInt(24000) - 12000, random.nextInt(24000) - 12000, random.nextInt(24000) - 12000));
+            }
+            if (WorldgenAccelState.STATS) {
+                check(WorldgenAccelState.climateFlatSearches.sum() == searches + 12000, "all random searches accelerated");
+            }
+            var zero = new Climate.TargetPoint(0, 0, 0, 0, 0, 0);
+            check(WorldgenAccelRuntime.tryFindClimate(flat, new Climate.TargetPoint(Long.MAX_VALUE, Long.MIN_VALUE, 0, 0, 0, 0))
+                == WorldgenAccelRuntime.CLIMATE_MISS, "overflow falls back to CLIMATE_MISS");
+            compare(vanilla, flat, zero);
+
+            var z = new Climate.Parameter(0, 1);
+            var left = new Climate.Parameter(-10, 0);
+            var right = new Climate.Parameter(1, 11);
+            var ties = List.of(Pair.of(new Climate.ParameterPoint(left, z, z, z, z, z, 0), 1),
+                Pair.of(new Climate.ParameterPoint(right, z, z, z, z, z, 0), 2));
+            vanilla = new Climate.ParameterList<>(ties);
+            flat = new MockRTree(ties);
+            for (long v : new long[] {0, -11, -10, -10, -1, 0, 1, 1, 0, 11, 12}) {
+                compare(vanilla, flat, new Climate.TargetPoint(v, 0, 0, 0, 0, 0));
+            }
+            var synthetic = new ZeroDistanceTree();
+            check(WorldgenAccelRuntime.tryFindClimate(synthetic, zero) == synthetic, "seed synthetic leaf");
+            check(WorldgenAccelRuntime.tryFindClimate(synthetic, zero) == synthetic, "reuse true zero-distance hint");
+            var shared = new MockRTree(ties);
+            var threads = new ArrayList<java.util.concurrent.CompletableFuture<Void>>();
+            for (int i = 0; i < 4; i++) {
+                int expected = i % 2 + 1;
+                threads.add(java.util.concurrent.CompletableFuture.runAsync(() -> {
+                    WorldgenAccelRuntime.tryFindClimate(shared, new Climate.TargetPoint(expected == 1 ? -1 : 1, 0, 0, 0, 0, 0));
+                    for (int n = 0; n < 1000; n++) {
+                        if (!Integer.valueOf(expected).equals(WorldgenAccelRuntime.tryFindClimate(shared, zero))) {
+                            throw new AssertionError("lost thread-local tie preference");
+                        }
+                    }
+                }));
+            }
+            threads.forEach(java.util.concurrent.CompletableFuture::join);
+            var single = new MockRTree(List.of(ties.getFirst()));
+            check(Integer.valueOf(1).equals(WorldgenAccelRuntime.tryFindClimate(single, zero)), "single leaf root");
+            var unsafe = new Climate.Parameter(1_000_001, 1_000_002);
+            var extreme = new MockRTree(List.of(
+                Pair.of(new Climate.ParameterPoint(unsafe, z, z, z, z, z, 0), 3)));
+            check(WorldgenAccelRuntime.tryFindClimate(extreme, zero) == WorldgenAccelRuntime.CLIMATE_MISS,
+                "out-of-range tree falls back");
+            WorldgenAccelState.worldgenAccel = false;
+            check(WorldgenAccelRuntime.tryFindClimate(flat, zero) == WorldgenAccelRuntime.CLIMATE_MISS,
+                "disabled returns CLIMATE_MISS");
+            WorldgenAccelState.worldgenAccel = true;
+            PerfAccelConfig.applyConfig("vessel.profile", "vanilla_parity");
+            check(WorldgenAccelRuntime.tryFindClimate(flat, zero) == WorldgenAccelRuntime.CLIMATE_MISS,
+                "Vessel parity returns CLIMATE_MISS");
+            PerfAccelConfig.resetFromSystemProperties();
+        }
+
         static int runAll() {
             checks = 0;
             boolean orig = WorldgenAccelState.worldgenAccel;
@@ -2466,146 +2472,14 @@ public final class Mc264WorldgenAdditionsTest {
                 check(!WorldgenAccelState.isActive(), "bypassed when vessel.profile=off");
                 com.marrow.hostcore.PerfAccelConfig.resetFromSystemProperties();
                 check(WorldgenAccelState.isActive(), "active after reset");
-
-                // Exact-key, instance-identity, null-value, and prev-leaf checks on lookupClimate/recordClimate.
-                WorldgenAccelRuntime.clearCaches();
-                Object tree1 = new Object();
-                Object tree2 = new Object();
-                Object metric1 = new Object();
-                Object metric2 = new Object();
-                Object leafA = new Object();
-                Object leafB = new Object();
-                Object leafC = new Object();
-                Object valB = new Object();
-                ThreadLocal<Object> lr = new ThreadLocal<>();
-                var key = new net.minecraft.world.level.biome.Climate.TargetPoint(1, 2, 3, 4, 5, 6);
-
-                WorldgenAccelState.worldgenAccel = false;
-                WorldgenAccelRuntime.recordClimate(valB, tree1, key, metric1, leafA, leafB);
-                WorldgenAccelState.worldgenAccel = true;
-                check(WorldgenAccelRuntime.lookupClimate(tree1, key, metric1, lr, leafB)
-                    == WorldgenAccelRuntime.CLIMATE_MISS, "record skipped when disabled");
-
-                WorldgenAccelRuntime.recordClimate(valB, tree1, key, metric1, leafA, leafB);
-                check(WorldgenAccelRuntime.lookupClimate(tree1, key, metric1, lr, leafB) == valB,
-                    "hit when currentPrev == foundLeaf");
-                lr.set(leafA);
-                check(WorldgenAccelRuntime.lookupClimate(tree1, key, metric1, lr, leafA) == valB,
-                    "hit when currentPrev == prevLeaf");
-                check(lr.get() == leafB, "lastResult updated to foundLeaf on prevLeaf hit");
-                check(WorldgenAccelRuntime.lookupClimate(tree1, key, metric1, lr, leafC)
-                    == WorldgenAccelRuntime.CLIMATE_MISS, "miss when currentPrev differs");
-                check(WorldgenAccelRuntime.lookupClimate(tree1, key, metric1, lr, null)
-                    == WorldgenAccelRuntime.CLIMATE_MISS, "miss when currentPrev null != leafA");
-                check(WorldgenAccelRuntime.lookupClimate(tree2, key, metric1, lr, leafB)
-                    == WorldgenAccelRuntime.CLIMATE_MISS, "miss on different RTree instance");
-                check(WorldgenAccelRuntime.lookupClimate(tree1, key, metric2, lr, leafB)
-                    == WorldgenAccelRuntime.CLIMATE_MISS, "miss on different DistanceMetric");
-
-                // Changing any single one of the 6 TargetPoint fields misses.
-                var variants = new net.minecraft.world.level.biome.Climate.TargetPoint[] {
-                    new net.minecraft.world.level.biome.Climate.TargetPoint(9, 2, 3, 4, 5, 6),
-                    new net.minecraft.world.level.biome.Climate.TargetPoint(1, 9, 3, 4, 5, 6),
-                    new net.minecraft.world.level.biome.Climate.TargetPoint(1, 2, 9, 4, 5, 6),
-                    new net.minecraft.world.level.biome.Climate.TargetPoint(1, 2, 3, 9, 5, 6),
-                    new net.minecraft.world.level.biome.Climate.TargetPoint(1, 2, 3, 4, 9, 6),
-                    new net.minecraft.world.level.biome.Climate.TargetPoint(1, 2, 3, 4, 5, 9),
-                };
-                for (int i = 0; i < variants.length; i++) {
-                    check(WorldgenAccelRuntime.lookupClimate(tree1, variants[i], metric1, lr, leafB)
-                        == WorldgenAccelRuntime.CLIMATE_MISS, "miss when field " + i + " differs");
+                if (hasRuntimeDeps()) {
+                    testClimate();
                 }
-
-                // Null value is preserved distinctly from CLIMATE_MISS.
-                WorldgenAccelRuntime.recordClimate(null, tree1, key, metric1, null, leafB);
-                check(WorldgenAccelRuntime.lookupClimate(tree1, key, metric1, lr, leafB) == null,
-                    "null value cached distinctly from CLIMATE_MISS");
-
-                // Foreign-thread epoch invalidation AND zero retained strong refs on a parked thread.
-                java.util.concurrent.CountDownLatch recorded = new java.util.concurrent.CountDownLatch(1);
-                java.util.concurrent.CountDownLatch checkEpoch = new java.util.concurrent.CountDownLatch(1);
-                java.util.concurrent.CountDownLatch epochDone = new java.util.concurrent.CountDownLatch(1);
-                java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
-                AtomicReference<java.lang.ref.WeakReference<Object>[]> weakRefs = new AtomicReference<>();
-                java.util.concurrent.atomic.AtomicBoolean foreignMissedAfterClear =
-                    new java.util.concurrent.atomic.AtomicBoolean(false);
-                Thread foreign = new Thread(() -> {
-                    try {
-                        weakRefs.set(populateForeignCache(key));
-                        recorded.countDown();
-                        checkEpoch.await();
-                        // Also verify epoch invalidation with live objects.
-                        Object lt = new Object();
-                        Object lm = new Object();
-                        Object ll = new Object();
-                        Object lv = new Object();
-                        ThreadLocal<Object> flr = new ThreadLocal<>();
-                        WorldgenAccelRuntime.recordClimate(lv, lt, key, lm, null, ll);
-                        WorldgenAccelRuntime.clearCaches();
-                        foreignMissedAfterClear.set(
-                            WorldgenAccelRuntime.lookupClimate(lt, key, lm, flr, ll)
-                                == WorldgenAccelRuntime.CLIMATE_MISS);
-                        epochDone.countDown();
-                        release.await();
-                    } catch (InterruptedException ie) {
-                        Thread.currentThread().interrupt();
-                    }
-                }, "marrow-wg-accel-test-foreign");
-                foreign.setDaemon(true);
-                foreign.start();
-                try {
-                    check(recorded.await(5, java.util.concurrent.TimeUnit.SECONDS), "foreign recorded");
-                    // While foreign thread is still alive and parked (before clearCaches!), all 5
-                    // cached objects must be GC-collectable via WeakReference.
-                    check(awaitCleared(weakRefs.get()),
-                        "parked foreign thread retains zero strong climate refs");
-                    checkEpoch.countDown();
-                    check(epochDone.await(5, java.util.concurrent.TimeUnit.SECONDS), "foreign epoch checked");
-                    check(foreignMissedAfterClear.get(), "clearCaches invalidates foreign thread");
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    throw new AssertionError(ie);
-                } finally {
-                    release.countDown();
-                }
-
-                // Cross-thread epoch invalidation: record on main, clear on helper thread, miss on main.
-                WorldgenAccelRuntime.recordClimate(valB, tree1, key, metric1, null, leafB);
-                Thread clearer = new Thread(WorldgenAccelRuntime::clearCaches);
-                clearer.start();
-                try {
-                    clearer.join(5_000L);
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    throw new AssertionError(ie);
-                }
-                check(WorldgenAccelRuntime.lookupClimate(tree1, key, metric1, lr, leafB)
-                    == WorldgenAccelRuntime.CLIMATE_MISS, "cross-thread clearCaches invalidates main");
             } finally {
-                WorldgenAccelRuntime.clearCaches();
                 com.marrow.hostcore.PerfAccelConfig.resetFromSystemProperties();
                 WorldgenAccelState.worldgenAccel = orig;
             }
             return checks;
-        }
-
-        @SuppressWarnings("unchecked")
-        private static java.lang.ref.WeakReference<Object>[] populateForeignCache(
-            net.minecraft.world.level.biome.Climate.TargetPoint key
-        ) {
-            Object t = new Object();
-            Object m = new Object();
-            Object p = new Object();
-            Object f = new Object();
-            Object v = new Object();
-            WorldgenAccelRuntime.recordClimate(v, t, key, m, p, f);
-            return (java.lang.ref.WeakReference<Object>[]) new java.lang.ref.WeakReference<?>[] {
-                new java.lang.ref.WeakReference<>(t),
-                new java.lang.ref.WeakReference<>(m),
-                new java.lang.ref.WeakReference<>(p),
-                new java.lang.ref.WeakReference<>(f),
-                new java.lang.ref.WeakReference<>(v)
-            };
         }
     }
 }
