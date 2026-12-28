@@ -1,6 +1,7 @@
 package com.marrow.mc264;
 
 import com.marrow.bridge.MarrowBridge;
+import com.marrow.bridge.MarrowBufferBuilderAccess;
 import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.HostCoreAgent;
 import com.marrow.hostcore.HostCoreRuntime;
@@ -22,13 +23,21 @@ import com.mojang.renderpearl.api.pipeline.RenderPassLayout;
 import com.mojang.renderpearl.api.textures.GpuSampler;
 import com.mojang.renderpearl.api.textures.GpuTexture;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
+import com.mojang.blaze3d.vertex.BufferBuilder;
+import com.mojang.blaze3d.vertex.DefaultVertexFormat;
 import com.mojang.blaze3d.vertex.QuadInstance;
+import com.mojang.blaze3d.vertex.VertexConsumer;
+import com.mojang.blaze3d.vertex.VertexFormat;
+import com.mojang.blaze3d.vertex.VertexFormatElement;
 import com.mojang.renderpearl.backend.api.RenderPassBackend;
 import com.mojang.renderpearl.frontend.FrontendRenderPipeline;
 import com.mojang.renderpearl.util.TextureViewAndSampler;
 import it.unimi.dsi.fastutil.objects.Object2IntMap;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
+import java.lang.ref.WeakReference;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -57,6 +66,7 @@ import net.minecraft.world.level.lighting.LightEngine;
 import net.minecraft.client.CloudStatus;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.BindGroupLayouts;
+import net.minecraft.client.renderer.CloudRenderer;
 import net.minecraft.client.renderer.GameRenderer;
 import net.minecraft.client.renderer.GlobalSettingsUniform;
 import net.minecraft.client.renderer.LevelTargetBundle;
@@ -72,6 +82,7 @@ import net.minecraft.client.renderer.state.OptionsRenderState;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
 import net.minecraft.client.renderer.state.level.LevelRenderState;
 import net.minecraft.client.renderer.state.level.PlayerRenderState;
+import net.minecraft.client.renderer.state.level.QuadParticleRenderState;
 import net.minecraft.client.renderer.state.level.SkyRenderState;
 import net.minecraft.util.ARGB;
 import net.minecraft.util.Mth;
@@ -86,6 +97,7 @@ import org.joml.Vector3fc;
 import org.joml.Vector4f;
 import org.joml.Vector4fc;
 import org.lwjgl.sdl.SDL_Event;
+import org.lwjgl.system.MemoryUtil;
 
 /**
  * Backend-agnostic Renderpearl frontend and frame-graph optimizations for Minecraft 26.4.1.
@@ -1318,5 +1330,1095 @@ public final class RenderpearlFrameAccel {
         if (n > 0) {
             Arrays.fill(MB_CAP_QUADS, 0, n, null);
         }
+    }
+
+    // =========================================================================
+    // (j) Fast QuadParticleRenderState vertex emission (basis-axis + bulk write)
+    // =========================================================================
+
+    private static final boolean IS_LITTLE_ENDIAN = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN;
+    private static final VarHandle INT_LE_BYTES =
+        MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.LITTLE_ENDIAN);
+    private static final boolean LWJGL_MEM_OK = probeLwjglMemoryUtil();
+    private static final int PARTICLE_VERTEX_SIZE = 28;
+    private static final int PARTICLE_QUAD_BYTES = 112;
+    private static final int MAX_PARTICLE_QUADS_BULK = 16_777_215 / 4;
+    private static volatile int particleLayoutState; // 0 = unchecked, 1 = fast ok, -1 = mismatch
+
+    private static boolean probeLwjglMemoryUtil() {
+        try {
+            return MemoryUtil.memAddress(ByteBuffer.allocateDirect(8)) != 0L;
+        } catch (LinkageError | RuntimeException e) {
+            return false;
+        }
+    }
+
+    private static boolean isParticleFastLayoutOk() {
+        int s = particleLayoutState;
+        if (s != 0) {
+            return s > 0;
+        }
+        boolean ok = false;
+        if (IS_LITTLE_ENDIAN) {
+            VertexFormat pf = DefaultVertexFormat.PARTICLE;
+            if (pf != null && pf.getVertexSize() == PARTICLE_VERTEX_SIZE) {
+                VertexFormatElement pos = pf.getElement("Position");
+                VertexFormatElement uv0 = pf.getElement("UV0");
+                VertexFormatElement col = pf.getElement("Color");
+                VertexFormatElement uv2 = pf.getElement("UV2");
+                ok = pos != null && pos.offset() == 0
+                    && uv0 != null && uv0.offset() == 12
+                    && col != null && col.offset() == 20
+                    && uv2 != null && uv2.offset() == 24;
+            }
+        }
+        particleLayoutState = ok ? 1 : -1;
+        return ok;
+    }
+
+    /** Guard called at the head of {@code QuadParticleRenderState.buildLayer}. */
+    public static boolean isFastParticlesEnabled() {
+        return RenderAccelState.stateDedup && !RenderAccelState.DISABLE_FAST_PARTICLES;
+    }
+
+    /**
+     * Emits all quads for one {@code QuadParticleRenderState$Storage} layer using once-per-rotation
+     * basis-axis math, consecutive quaternion caching, and a single bulk native reservation when
+     * writing to {@link BufferBuilder} with {@link DefaultVertexFormat#PARTICLE}.
+     */
+    public static boolean buildQuadParticleLayer(
+        QuadParticleRenderState self,
+        VertexConsumer consumer,
+        float[] floats,
+        int[] ints,
+        int count
+    ) {
+        if (!isFastParticlesEnabled() || self == null || consumer == null) {
+            return false;
+        }
+        if (self.getClass() != QuadParticleRenderState.class) {
+            return false;
+        }
+        if (count <= 0) {
+            return true;
+        }
+        if (floats == null || ints == null || (long) count * 12L > floats.length || (long) count * 2L > ints.length) {
+            return false;
+        }
+        if (count <= MAX_PARTICLE_QUADS_BULK
+            && consumer instanceof MarrowBufferBuilderAccess acc
+            && (!(consumer instanceof BufferBuilder) || consumer.getClass() == BufferBuilder.class)
+            && isParticleFastLayoutOk()) {
+            long ptr = acc.marrow$reserveBulkVertices(
+                DefaultVertexFormat.PARTICLE, PARTICLE_VERTEX_SIZE, count << 2);
+            if (ptr != 0L) {
+                emitParticlesDirect(ptr, floats, ints, count);
+                RenderAccelState.particleQuadsFast += count;
+                RenderAccelState.particleQuadsBulk += count;
+                return true;
+            }
+            if (consumer instanceof BufferBuilder) {
+                // Preserve exact vanilla error behavior or custom-format BufferBuilder dispatch.
+                return false;
+            }
+        }
+        emitParticlesConsumer(consumer, floats, ints, count);
+        RenderAccelState.particleQuadsFast += count;
+        return true;
+    }
+
+    static void emitParticlesDirect(long ptr, float[] floats, int[] ints, int count) {
+        int lastQx = 0;
+        int lastQy = 0;
+        int lastQz = 0;
+        int lastQw = 0;
+        boolean hasBasis = false;
+        float b0x = 0.0f;
+        float b0y = 0.0f;
+        float b0z = 0.0f;
+        float b1x = 0.0f;
+        float b1y = 0.0f;
+        float b1z = 0.0f;
+
+        for (int i = 0, fi = 0, ii = 0; i < count; i++, fi += 12, ii += 2) {
+            float px = floats[fi];
+            float py = floats[fi + 1];
+            float pz = floats[fi + 2];
+            float qx = floats[fi + 3];
+            float qy = floats[fi + 4];
+            float qz = floats[fi + 5];
+            float qw = floats[fi + 6];
+            int qxb = Float.floatToRawIntBits(qx);
+            int qyb = Float.floatToRawIntBits(qy);
+            int qzb = Float.floatToRawIntBits(qz);
+            int qwb = Float.floatToRawIntBits(qw);
+            if (!hasBasis || qxb != lastQx || qyb != lastQy || qzb != lastQz || qwb != lastQw) {
+                lastQx = qxb;
+                lastQy = qyb;
+                lastQz = qzb;
+                lastQw = qwb;
+                hasBasis = true;
+                float xx = qx * qx;
+                float yy = qy * qy;
+                float zz = qz * qz;
+                float ww = qw * qw;
+                float xy = qx * qy;
+                float xz = qx * qz;
+                float yz = qy * qz;
+                float xw = qx * qw;
+                float zw = qz * qw;
+                float yw = qy * qw;
+                float k = 1.0f / (xx + yy + zz + ww);
+                float rx = (xx - yy - zz + ww) * k;
+                float ry = 2.0f * (xy + zw) * k;
+                float rz = 2.0f * (xz - yw) * k;
+                float ux = 2.0f * (xy - zw) * k;
+                float uy = (yy - xx - zz + ww) * k;
+                float uz = 2.0f * (yz + xw) * k;
+                b0x = rx - ux;
+                b0y = ry - uy;
+                b0z = rz - uz;
+                b1x = rx + ux;
+                b1y = ry + uy;
+                b1z = rz + uz;
+            }
+            float scale = floats[fi + 7];
+            float u0 = floats[fi + 8];
+            float u1 = floats[fi + 9];
+            float v0 = floats[fi + 10];
+            float v1 = floats[fi + 11];
+            int color = ints[ii];
+            int light = ints[ii + 1];
+            int abgr = (color & 0xFF00FF00) | ((color & 0x00FF0000) >>> 16) | ((color & 0xFF) << 16);
+            long colLight = (abgr & 0xFFFFFFFFL) | ((long) light << 32);
+
+            float d0x = b0x * scale;
+            float d0y = b0y * scale;
+            float d0z = b0z * scale;
+            float d1x = b1x * scale;
+            float d1y = b1y * scale;
+            float d1z = b1z * scale;
+
+            // Vertex 0: (+1, -1) -> (u1, v1)
+            MemoryUtil.memPutFloat(ptr, d0x + px);
+            MemoryUtil.memPutFloat(ptr + 4L, d0y + py);
+            MemoryUtil.memPutFloat(ptr + 8L, d0z + pz);
+            MemoryUtil.memPutFloat(ptr + 12L, u1);
+            MemoryUtil.memPutFloat(ptr + 16L, v1);
+            MemoryUtil.memPutLong(ptr + 20L, colLight);
+
+            // Vertex 1: (+1, +1) -> (u1, v0)
+            MemoryUtil.memPutFloat(ptr + 28L, d1x + px);
+            MemoryUtil.memPutFloat(ptr + 32L, d1y + py);
+            MemoryUtil.memPutFloat(ptr + 36L, d1z + pz);
+            MemoryUtil.memPutFloat(ptr + 40L, u1);
+            MemoryUtil.memPutFloat(ptr + 44L, v0);
+            MemoryUtil.memPutLong(ptr + 48L, colLight);
+
+            // Vertex 2: (-1, +1) -> (u0, v0)
+            MemoryUtil.memPutFloat(ptr + 56L, (-d0x) + px);
+            MemoryUtil.memPutFloat(ptr + 60L, (-d0y) + py);
+            MemoryUtil.memPutFloat(ptr + 64L, (-d0z) + pz);
+            MemoryUtil.memPutFloat(ptr + 68L, u0);
+            MemoryUtil.memPutFloat(ptr + 72L, v0);
+            MemoryUtil.memPutLong(ptr + 76L, colLight);
+
+            // Vertex 3: (-1, -1) -> (u0, v1)
+            MemoryUtil.memPutFloat(ptr + 84L, (-d1x) + px);
+            MemoryUtil.memPutFloat(ptr + 88L, (-d1y) + py);
+            MemoryUtil.memPutFloat(ptr + 92L, (-d1z) + pz);
+            MemoryUtil.memPutFloat(ptr + 96L, u0);
+            MemoryUtil.memPutFloat(ptr + 100L, v1);
+            MemoryUtil.memPutLong(ptr + 104L, colLight);
+
+            ptr += PARTICLE_QUAD_BYTES;
+        }
+    }
+
+    private static void emitParticlesConsumer(VertexConsumer consumer, float[] floats, int[] ints, int count) {
+        int lastQx = 0;
+        int lastQy = 0;
+        int lastQz = 0;
+        int lastQw = 0;
+        boolean hasBasis = false;
+        float b0x = 0.0f;
+        float b0y = 0.0f;
+        float b0z = 0.0f;
+        float b1x = 0.0f;
+        float b1y = 0.0f;
+        float b1z = 0.0f;
+
+        for (int i = 0, fi = 0, ii = 0; i < count; i++, fi += 12, ii += 2) {
+            float px = floats[fi];
+            float py = floats[fi + 1];
+            float pz = floats[fi + 2];
+            float qx = floats[fi + 3];
+            float qy = floats[fi + 4];
+            float qz = floats[fi + 5];
+            float qw = floats[fi + 6];
+            int qxb = Float.floatToRawIntBits(qx);
+            int qyb = Float.floatToRawIntBits(qy);
+            int qzb = Float.floatToRawIntBits(qz);
+            int qwb = Float.floatToRawIntBits(qw);
+            if (!hasBasis || qxb != lastQx || qyb != lastQy || qzb != lastQz || qwb != lastQw) {
+                lastQx = qxb;
+                lastQy = qyb;
+                lastQz = qzb;
+                lastQw = qwb;
+                hasBasis = true;
+                float xx = qx * qx;
+                float yy = qy * qy;
+                float zz = qz * qz;
+                float ww = qw * qw;
+                float xy = qx * qy;
+                float xz = qx * qz;
+                float yz = qy * qz;
+                float xw = qx * qw;
+                float zw = qz * qw;
+                float yw = qy * qw;
+                float k = 1.0f / (xx + yy + zz + ww);
+                float rx = (xx - yy - zz + ww) * k;
+                float ry = 2.0f * (xy + zw) * k;
+                float rz = 2.0f * (xz - yw) * k;
+                float ux = 2.0f * (xy - zw) * k;
+                float uy = (yy - xx - zz + ww) * k;
+                float uz = 2.0f * (yz + xw) * k;
+                b0x = rx - ux;
+                b0y = ry - uy;
+                b0z = rz - uz;
+                b1x = rx + ux;
+                b1y = ry + uy;
+                b1z = rz + uz;
+            }
+            float scale = floats[fi + 7];
+            float u0 = floats[fi + 8];
+            float u1 = floats[fi + 9];
+            float v0 = floats[fi + 10];
+            float v1 = floats[fi + 11];
+            int color = ints[ii];
+            int light = ints[ii + 1];
+
+            float d0x = b0x * scale;
+            float d0y = b0y * scale;
+            float d0z = b0z * scale;
+            float d1x = b1x * scale;
+            float d1y = b1y * scale;
+            float d1z = b1z * scale;
+
+            consumer.addVertex(d0x + px, d0y + py, d0z + pz).setUv(u1, v1).setColor(color).setLight(light);
+            consumer.addVertex(d1x + px, d1y + py, d1z + pz).setUv(u1, v0).setColor(color).setLight(light);
+            consumer.addVertex((-d0x) + px, (-d0y) + py, (-d0z) + pz).setUv(u0, v0).setColor(color).setLight(light);
+            consumer.addVertex((-d1x) + px, (-d1y) + py, (-d1z) + pz).setUv(u0, v1).setColor(color).setLight(light);
+        }
+    }
+
+    /**
+     * {@code HEAD_VETO} on {@code QuadParticleRenderState.renderRotatedQuad} for direct callers
+     * or subclasses delegating via {@code super.renderRotatedQuad}.
+     */
+    public static boolean tryRenderRotatedQuad(
+        VertexConsumer consumer,
+        float px, float py, float pz,
+        float qx, float qy, float qz, float qw,
+        float scale,
+        float u0, float u1, float v0, float v1,
+        int color, int light
+    ) {
+        if (!isFastParticlesEnabled() || consumer == null) {
+            return false;
+        }
+        float xx = qx * qx;
+        float yy = qy * qy;
+        float zz = qz * qz;
+        float ww = qw * qw;
+        float xy = qx * qy;
+        float xz = qx * qz;
+        float yz = qy * qz;
+        float xw = qx * qw;
+        float zw = qz * qw;
+        float yw = qy * qw;
+        float k = 1.0f / (xx + yy + zz + ww);
+        float rx = (xx - yy - zz + ww) * k;
+        float ry = 2.0f * (xy + zw) * k;
+        float rz = 2.0f * (xz - yw) * k;
+        float ux = 2.0f * (xy - zw) * k;
+        float uy = (yy - xx - zz + ww) * k;
+        float uz = 2.0f * (yz + xw) * k;
+        float d0x = (rx - ux) * scale;
+        float d0y = (ry - uy) * scale;
+        float d0z = (rz - uz) * scale;
+        float d1x = (rx + ux) * scale;
+        float d1y = (ry + uy) * scale;
+        float d1z = (rz + uz) * scale;
+
+        if (consumer instanceof MarrowBufferBuilderAccess acc
+            && (!(consumer instanceof BufferBuilder) || consumer.getClass() == BufferBuilder.class)
+            && isParticleFastLayoutOk()) {
+            long ptr = acc.marrow$reserveBulkVertices(DefaultVertexFormat.PARTICLE, PARTICLE_VERTEX_SIZE, 4);
+            if (ptr != 0L) {
+                int abgr = (color & 0xFF00FF00) | ((color & 0x00FF0000) >>> 16) | ((color & 0xFF) << 16);
+                long colLight = (abgr & 0xFFFFFFFFL) | ((long) light << 32);
+
+                MemoryUtil.memPutFloat(ptr, d0x + px);
+                MemoryUtil.memPutFloat(ptr + 4L, d0y + py);
+                MemoryUtil.memPutFloat(ptr + 8L, d0z + pz);
+                MemoryUtil.memPutFloat(ptr + 12L, u1);
+                MemoryUtil.memPutFloat(ptr + 16L, v1);
+                MemoryUtil.memPutLong(ptr + 20L, colLight);
+
+                MemoryUtil.memPutFloat(ptr + 28L, d1x + px);
+                MemoryUtil.memPutFloat(ptr + 32L, d1y + py);
+                MemoryUtil.memPutFloat(ptr + 36L, d1z + pz);
+                MemoryUtil.memPutFloat(ptr + 40L, u1);
+                MemoryUtil.memPutFloat(ptr + 44L, v0);
+                MemoryUtil.memPutLong(ptr + 48L, colLight);
+
+                MemoryUtil.memPutFloat(ptr + 56L, (-d0x) + px);
+                MemoryUtil.memPutFloat(ptr + 60L, (-d0y) + py);
+                MemoryUtil.memPutFloat(ptr + 64L, (-d0z) + pz);
+                MemoryUtil.memPutFloat(ptr + 68L, u0);
+                MemoryUtil.memPutFloat(ptr + 72L, v0);
+                MemoryUtil.memPutLong(ptr + 76L, colLight);
+
+                MemoryUtil.memPutFloat(ptr + 84L, (-d1x) + px);
+                MemoryUtil.memPutFloat(ptr + 88L, (-d1y) + py);
+                MemoryUtil.memPutFloat(ptr + 92L, (-d1z) + pz);
+                MemoryUtil.memPutFloat(ptr + 96L, u0);
+                MemoryUtil.memPutFloat(ptr + 100L, v1);
+                MemoryUtil.memPutLong(ptr + 104L, colLight);
+
+                RenderAccelState.particleQuadsFast++;
+                RenderAccelState.particleQuadsBulk++;
+                return true;
+            }
+            if (consumer instanceof BufferBuilder) {
+                return false;
+            }
+        }
+
+        consumer.addVertex(d0x + px, d0y + py, d0z + pz).setUv(u1, v1).setColor(color).setLight(light);
+        consumer.addVertex(d1x + px, d1y + py, d1z + pz).setUv(u1, v0).setColor(color).setLight(light);
+        consumer.addVertex((-d0x) + px, (-d0y) + py, (-d0z) + pz).setUv(u0, v0).setColor(color).setLight(light);
+        consumer.addVertex((-d1x) + px, (-d1y) + py, (-d1z) + pz).setUv(u0, v1).setColor(color).setLight(light);
+        RenderAccelState.particleQuadsFast++;
+        return true;
+    }
+
+    // =========================================================================
+    // (k) Fast CloudRenderer.buildMesh traversal & direct memory face emission
+    // =========================================================================
+
+    private static final int CLOUD_MAX_CACHED_RADIUS = 512;
+    private static final int CLOUD_REL_ABOVE = 0;
+    private static final int CLOUD_REL_INSIDE = 1;
+    private static final int CLOUD_REL_BELOW = 2;
+
+    // Direction.get3DDataValue() constants verified against Minecraft 26.4.1 Direction.<clinit>:
+    // DOWN=0, UP=1, NORTH=2, SOUTH=3, WEST=4, EAST=5.
+    private static final int CLOUD_FACE_DOWN = 0 << 16;
+    private static final int CLOUD_FACE_UP = 1 << 16;
+    private static final int CLOUD_FACE_FLAT = 32 << 16; // DOWN(0) | FLAG_USE_TOP_COLOR(32)
+    private static final int CLOUD_INSIDE_0 = 16 << 16;
+    private static final int CLOUD_INSIDE_1 = 17 << 16;
+    private static final int CLOUD_INSIDE_2 = 18 << 16;
+    private static final int CLOUD_INSIDE_3 = 19 << 16;
+    private static final int CLOUD_INSIDE_4 = 20 << 16;
+    private static final int CLOUD_INSIDE_5 = 21 << 16;
+
+    private static final class CloudRingTable {
+        final int radius;
+        final long[] entries;
+        final int nearEnd;
+        final int nearMask;
+
+        CloudRingTable(int radius, long[] entries, int nearEnd, int nearMask) {
+            this.radius = radius;
+            this.entries = entries;
+            this.nearEnd = nearEnd;
+            this.nearMask = nearMask;
+        }
+    }
+
+    private static final class CompactCloudCells {
+        final WeakReference<long[]> sourceRef;
+        final int width;
+        final int height;
+        final byte[] compact;
+
+        CompactCloudCells(long[] source, int width, int height, byte[] compact) {
+            this.sourceRef = new WeakReference<>(source);
+            this.width = width;
+            this.height = height;
+            this.compact = compact;
+        }
+    }
+
+    private static final class CloudScratch {
+        int[] uLut = new int[0];
+        int[] vRowLut = new int[0];
+        byte[] outBytes = new byte[0];
+        ByteBuffer directBuf;
+        long directAddr;
+        int directCap;
+
+        void ensureLuts(int span) {
+            if (uLut.length < span) {
+                uLut = new int[span];
+                vRowLut = new int[span];
+            }
+        }
+
+        byte[] ensureOutBytes(int minBytes) {
+            int need = minBytes + 8;
+            if (outBytes.length < need) {
+                int cap = Math.max(need, outBytes.length << 1);
+                outBytes = new byte[cap];
+            }
+            return outBytes;
+        }
+
+        long ensureDirect(int minBytes) {
+            int need = minBytes + 8;
+            if (directCap < need) {
+                int cap = Math.max(need, directCap << 1);
+                ByteBuffer bb = ByteBuffer.allocateDirect(cap);
+                directBuf = bb;
+                directAddr = MemoryUtil.memAddress(bb);
+                directCap = cap;
+            }
+            return directAddr;
+        }
+    }
+
+    private static volatile Enum<?> cloudRelAbove;
+    private static volatile Enum<?> cloudRelInside;
+    private static volatile Enum<?> cloudRelBelow;
+    private static volatile CloudRingTable cachedCloudRingTable;
+    private static volatile CompactCloudCells cachedCloudCells;
+    private static final ThreadLocal<CloudScratch> CLOUD_SCRATCH = ThreadLocal.withInitial(CloudScratch::new);
+
+    /** {@code HEAD} on {@code CloudRenderer.close()}. Releases cached texture mirrors and thread scratch. */
+    public static void onCloudRendererClose() {
+        cachedCloudCells = null;
+        CLOUD_SCRATCH.remove();
+    }
+
+    private static int resolveCloudRelPos(Enum<?> relPos) {
+        if (relPos == cloudRelBelow) {
+            return CLOUD_REL_BELOW;
+        }
+        if (relPos == cloudRelAbove) {
+            return CLOUD_REL_ABOVE;
+        }
+        if (relPos == cloudRelInside) {
+            return CLOUD_REL_INSIDE;
+        }
+        String name = relPos.name();
+        if ("BELOW_CLOUDS".equals(name)) {
+            cloudRelBelow = relPos;
+            return CLOUD_REL_BELOW;
+        }
+        if ("ABOVE_CLOUDS".equals(name)) {
+            cloudRelAbove = relPos;
+            return CLOUD_REL_ABOVE;
+        }
+        if ("INSIDE_CLOUDS".equals(name)) {
+            cloudRelInside = relPos;
+            return CLOUD_REL_INSIDE;
+        }
+        return -1;
+    }
+
+    private static CloudRingTable getCloudRingTable(int radius) {
+        CloudRingTable cur = cachedCloudRingTable;
+        if (cur != null && cur.radius == radius) {
+            return cur;
+        }
+        int r2 = radius * radius;
+        int count = 0;
+        for (int d = 0; d <= 2 * radius; d++) {
+            for (int dx = -d; dx <= d; dx++) {
+                int dz = d - Math.abs(dx);
+                if (dz >= 0 && dz <= radius && dx * dx + dz * dz <= r2) {
+                    count += (dz != 0) ? 2 : 1;
+                }
+            }
+        }
+        long[] entries = new long[count];
+        int idx = 0;
+        int nearEnd = 0;
+        int nearMask = 0;
+        for (int d = 0; d <= 2 * radius; d++) {
+            for (int dx = -d; dx <= d; dx++) {
+                int dz = d - Math.abs(dx);
+                if (dz >= 0 && dz <= radius && dx * dx + dz * dz <= r2) {
+                    if (dz != 0) {
+                        int ndz = -dz;
+                        entries[idx] = packCloudRingEntry(dx, ndz, radius);
+                        if (Math.abs(dx) <= 1 && Math.abs(ndz) <= 1) {
+                            nearMask |= (1 << idx);
+                            nearEnd = idx + 1;
+                        }
+                        idx++;
+                    }
+                    entries[idx] = packCloudRingEntry(dx, dz, radius);
+                    if (Math.abs(dx) <= 1 && Math.abs(dz) <= 1) {
+                        nearMask |= (1 << idx);
+                        nearEnd = idx + 1;
+                    }
+                    idx++;
+                }
+            }
+        }
+        CloudRingTable built = new CloudRingTable(radius, entries, nearEnd, nearMask);
+        cachedCloudRingTable = built;
+        return built;
+    }
+
+    private static long packCloudRingEntry(int dx, int dz, int radius) {
+        int b0 = (dx >> 1) & 0xFF;
+        int b1 = (dz >> 1) & 0xFF;
+        int parity = ((dx & 1) << 7) | ((dz & 1) << 6);
+        int qMask = (dz > 0 ? 1 : 0) | (dz < 0 ? 2 : 0) | (dx > 0 ? 4 : 0) | (dx < 0 ? 8 : 0);
+        int low32 = b0 | (b1 << 8) | (parity << 16) | (qMask << 24);
+        // Signed 16-bit dx in bits 32..47 and signed 16-bit dz in bits 48..63.
+        return (low32 & 0xFFFFFFFFL) | (((long) (dx & 0xFFFF)) << 32) | (((long) dz) << 48);
+    }
+
+    private static byte[] getCompactCloudCells(long[] rawCells, int width, int height) {
+        CompactCloudCells cur = cachedCloudCells;
+        if (cur != null && cur.sourceRef.get() == rawCells && cur.width == width && cur.height == height) {
+            return cur.compact;
+        }
+        int total = width * height;
+        byte[] compact = new byte[total];
+        for (int i = 0; i < total; i++) {
+            long cell = rawCells[i];
+            if (cell != 0L) {
+                // Vanilla bits: bit3=NORTH, bit2=EAST, bit1=SOUTH, bit0=WEST.
+                // Remapped: bit0=NORTH, bit1=SOUTH, bit2=WEST, bit3=EAST, bit4=NON_EMPTY.
+                int m = 0x10;
+                if ((cell & 8L) != 0L) m |= 1;
+                if ((cell & 2L) != 0L) m |= 2;
+                if ((cell & 1L) != 0L) m |= 4;
+                if ((cell & 4L) != 0L) m |= 8;
+                compact[i] = (byte) m;
+            }
+        }
+        cachedCloudCells = new CompactCloudCells(rawCells, width, height, compact);
+        return compact;
+    }
+
+    /**
+     * {@code HEAD_VETO} on {@code CloudRenderer.buildMesh}. Replaces the quadratic Manhattan-ring
+     * filter and per-cell {@code Math.floorMod} + {@code ByteBuffer.put} loop with a precomputed
+     * ring table, wrapped coordinate LUTs, compact L2-resident cell flags, and 32-bit direct
+     * memory face emission flushed in one contiguous copy. Preserves byte-for-byte output parity.
+     */
+    public static boolean tryBuildCloudMesh(
+        CloudRenderer.TextureData texture,
+        Enum<?> relPos,
+        ByteBuffer buf,
+        int originX,
+        int originZ,
+        boolean fancy,
+        int radius
+    ) {
+        if (!RenderAccelState.stateDedup || RenderAccelState.DISABLE_FAST_CLOUDS || !IS_LITTLE_ENDIAN) {
+            return false;
+        }
+        if (texture == null) {
+            return true;
+        }
+        if (relPos == null || buf == null || buf.isReadOnly()) {
+            return false;
+        }
+        if (radius < 0) {
+            RenderAccelState.cloudMeshesFast++;
+            return true;
+        }
+        if (radius > CLOUD_MAX_CACHED_RADIUS) {
+            return false;
+        }
+        if ((long) originX - radius < Integer.MIN_VALUE
+            || (long) originX + radius > Integer.MAX_VALUE
+            || (long) originZ - radius < Integer.MIN_VALUE
+            || (long) originZ + radius > Integer.MAX_VALUE) {
+            return false;
+        }
+        int width = texture.width();
+        int height = texture.height();
+        long[] rawCells = texture.cells();
+        if (width <= 0 || height <= 0 || rawCells == null || (long) width * (long) height > rawCells.length) {
+            return false;
+        }
+        int relMode = resolveCloudRelPos(relPos);
+        if (relMode < 0) {
+            return false;
+        }
+
+        CloudRingTable table = getCloudRingTable(radius);
+        byte[] compact = getCompactCloudCells(rawCells, width, height);
+        long[] entries = table.entries;
+        int n = entries.length;
+        int maxBytes = (fancy ? (n * 4 + 54) : n) * 3;
+
+        CloudScratch sc = CLOUD_SCRATCH.get();
+        boolean pow2 = (width & (width - 1)) == 0 && (height & (height - 1)) == 0;
+        int wMask = width - 1;
+        int hMask = height - 1;
+        int wShift = Integer.numberOfTrailingZeros(width);
+        int[] uLut = null;
+        int[] vRowLut = null;
+        if (!pow2) {
+            int span = (radius << 1) + 1;
+            sc.ensureLuts(span);
+            uLut = sc.uLut;
+            vRowLut = sc.vRowLut;
+            int u = Math.floorMod(originX - radius, width);
+            for (int i = 0; i < span; i++) {
+                uLut[i] = u;
+                if (++u == width) {
+                    u = 0;
+                }
+            }
+            int v = Math.floorMod(originZ - radius, height);
+            int vRow = v * width;
+            int totalCells = height * width;
+            for (int i = 0; i < span; i++) {
+                vRowLut[i] = vRow;
+                vRow += width;
+                if (vRow == totalCells) {
+                    vRow = 0;
+                }
+            }
+        }
+
+        if (LWJGL_MEM_OK) {
+            long baseAddr = sc.ensureDirect(maxBytes);
+            long out;
+            if (pow2) {
+                if (!fancy) {
+                    out = emitCloudPow2FlatDirect(entries, n, compact, wMask, hMask, wShift, originX, originZ, baseAddr);
+                } else {
+                    int nearEnd = table.nearEnd;
+                    int nearMask = table.nearMask;
+                    if (relMode == CLOUD_REL_BELOW) {
+                        out = emitCloudPow2ExtrudedDirect(
+                            entries, n, nearEnd, nearMask, compact, wMask, hMask, wShift,
+                            originX, originZ, CLOUD_FACE_DOWN, false, baseAddr);
+                    } else if (relMode == CLOUD_REL_ABOVE) {
+                        out = emitCloudPow2ExtrudedDirect(
+                            entries, n, nearEnd, nearMask, compact, wMask, hMask, wShift,
+                            originX, originZ, CLOUD_FACE_UP, false, baseAddr);
+                    } else {
+                        out = emitCloudPow2ExtrudedDirect(
+                            entries, n, nearEnd, nearMask, compact, wMask, hMask, wShift,
+                            originX, originZ, CLOUD_FACE_UP, true, baseAddr);
+                    }
+                }
+            } else {
+                if (!fancy) {
+                    out = emitCloudLutFlatDirect(entries, n, radius, compact, uLut, vRowLut, baseAddr);
+                } else {
+                    int nearEnd = table.nearEnd;
+                    int nearMask = table.nearMask;
+                    if (relMode == CLOUD_REL_BELOW) {
+                        out = emitCloudLutExtrudedDirect(
+                            entries, n, radius, nearEnd, nearMask, compact, uLut, vRowLut,
+                            CLOUD_FACE_DOWN, false, baseAddr);
+                    } else if (relMode == CLOUD_REL_ABOVE) {
+                        out = emitCloudLutExtrudedDirect(
+                            entries, n, radius, nearEnd, nearMask, compact, uLut, vRowLut,
+                            CLOUD_FACE_UP, false, baseAddr);
+                    } else {
+                        out = emitCloudLutExtrudedDirect(
+                            entries, n, radius, nearEnd, nearMask, compact, uLut, vRowLut,
+                            CLOUD_FACE_UP, true, baseAddr);
+                    }
+                }
+            }
+            int bytesWritten = (int) (out - baseAddr);
+            if (bytesWritten > buf.remaining()) {
+                return false;
+            }
+            if (bytesWritten > 0) {
+                if (buf.isDirect()) {
+                    long dst = MemoryUtil.memAddress(buf);
+                    MemoryUtil.memCopy(baseAddr, dst, bytesWritten);
+                    buf.position(buf.position() + bytesWritten);
+                } else {
+                    buf.put(sc.directBuf.slice(0, bytesWritten));
+                }
+            }
+            RenderAccelState.cloudMeshesFast++;
+            return true;
+        }
+
+        // Pure-JVM fallback (used when LWJGL native library is not loaded, e.g. slim 18-JAR CI).
+        byte[] outBuf = sc.ensureOutBytes(maxBytes);
+        int bytesWritten;
+        if (pow2) {
+            if (!fancy) {
+                bytesWritten = emitCloudPow2FlatBytes(entries, n, compact, wMask, hMask, wShift, originX, originZ, outBuf);
+            } else {
+                int nearEnd = table.nearEnd;
+                int nearMask = table.nearMask;
+                int mainFace = (relMode == CLOUD_REL_BELOW) ? CLOUD_FACE_DOWN : CLOUD_FACE_UP;
+                boolean bothCaps = (relMode == CLOUD_REL_INSIDE);
+                bytesWritten = emitCloudPow2ExtrudedBytes(
+                    entries, n, nearEnd, nearMask, compact, wMask, hMask, wShift,
+                    originX, originZ, mainFace, bothCaps, outBuf);
+            }
+        } else {
+            if (!fancy) {
+                bytesWritten = emitCloudLutFlatBytes(entries, n, radius, compact, uLut, vRowLut, outBuf);
+            } else {
+                int nearEnd = table.nearEnd;
+                int nearMask = table.nearMask;
+                int mainFace = (relMode == CLOUD_REL_BELOW) ? CLOUD_FACE_DOWN : CLOUD_FACE_UP;
+                boolean bothCaps = (relMode == CLOUD_REL_INSIDE);
+                bytesWritten = emitCloudLutExtrudedBytes(
+                    entries, n, radius, nearEnd, nearMask, compact, uLut, vRowLut,
+                    mainFace, bothCaps, outBuf);
+            }
+        }
+
+        if (bytesWritten > buf.remaining()) {
+            return false;
+        }
+        if (bytesWritten > 0) {
+            buf.put(outBuf, 0, bytesWritten);
+        }
+        RenderAccelState.cloudMeshesFast++;
+        return true;
+    }
+
+    // ---- Direct MemoryUtil cloud emitters (zero bounds checks; live Minecraft path) ----
+
+    private static long emitCloudNearInsideDirect(int base, long out) {
+        MemoryUtil.memPutInt(out, base | CLOUD_INSIDE_0);
+        MemoryUtil.memPutInt(out + 3L, base | CLOUD_INSIDE_1);
+        MemoryUtil.memPutInt(out + 6L, base | CLOUD_INSIDE_2);
+        MemoryUtil.memPutInt(out + 9L, base | CLOUD_INSIDE_3);
+        MemoryUtil.memPutInt(out + 12L, base | CLOUD_INSIDE_4);
+        MemoryUtil.memPutInt(out + 15L, base | CLOUD_INSIDE_5);
+        return out + 18L;
+    }
+
+    private static long emitCloudPow2FlatDirect(
+        long[] entries, int n, byte[] compact, int wMask, int hMask, int wShift, int ox, int oz, long out
+    ) {
+        for (int i = 0; i < n; i++) {
+            long e = entries[i];
+            int c = compact[((ox + (short) (e >>> 32)) & wMask) | (((oz + (int) (e >> 48)) & hMask) << wShift)];
+            MemoryUtil.memPutInt(out, ((int) e) | CLOUD_FACE_FLAT);
+            out += (c != 0) ? 3L : 0L;
+        }
+        return out;
+    }
+
+    private static long emitCloudPow2ExtrudedDirect(
+        long[] entries, int n, int nearEnd, int nearMask, byte[] compact,
+        int wMask, int hMask, int wShift, int ox, int oz,
+        int mainFace, boolean bothCaps, long out
+    ) {
+        for (int i = 0; i < nearEnd; i++) {
+            long e = entries[i];
+            int c = compact[((ox + (short) (e >>> 32)) & wMask) | (((oz + (int) (e >> 48)) & hMask) << wShift)];
+            if (c == 0) {
+                continue;
+            }
+            int base = (int) e;
+            MemoryUtil.memPutInt(out, base | mainFace);
+            if (bothCaps) {
+                MemoryUtil.memPutInt(out + 3L, base | CLOUD_FACE_DOWN);
+                out += 6L;
+            } else {
+                out += 3L;
+            }
+            int sm = c & (base >>> 24);
+            if (sm != 0) {
+                int ns = sm & 3;
+                MemoryUtil.memPutInt(out, base | ((ns + 1) << 16));
+                out += (ns != 0) ? 3L : 0L;
+                int we = sm >>> 2;
+                MemoryUtil.memPutInt(out, base | ((we + 3) << 16));
+                out += (we != 0) ? 3L : 0L;
+            }
+            if ((nearMask & (1 << i)) != 0) {
+                out = emitCloudNearInsideDirect(base, out);
+            }
+        }
+        if (bothCaps) {
+            for (int i = nearEnd; i < n; i++) {
+                long e = entries[i];
+                int c = compact[((ox + (short) (e >>> 32)) & wMask) | (((oz + (int) (e >> 48)) & hMask) << wShift)];
+                if (c == 0) {
+                    continue;
+                }
+                int base = (int) e;
+                MemoryUtil.memPutInt(out, base | CLOUD_FACE_UP);
+                MemoryUtil.memPutInt(out + 3L, base | CLOUD_FACE_DOWN);
+                out += 6L;
+                int sm = c & (base >>> 24);
+                if (sm != 0) {
+                    int ns = sm & 3;
+                    MemoryUtil.memPutInt(out, base | ((ns + 1) << 16));
+                    out += (ns != 0) ? 3L : 0L;
+                    int we = sm >>> 2;
+                    MemoryUtil.memPutInt(out, base | ((we + 3) << 16));
+                    out += (we != 0) ? 3L : 0L;
+                }
+            }
+        } else {
+            for (int i = nearEnd; i < n; i++) {
+                long e = entries[i];
+                int c = compact[((ox + (short) (e >>> 32)) & wMask) | (((oz + (int) (e >> 48)) & hMask) << wShift)];
+                if (c == 0) {
+                    continue;
+                }
+                int base = (int) e;
+                MemoryUtil.memPutInt(out, base | mainFace);
+                out += 3L;
+                int sm = c & (base >>> 24);
+                if (sm != 0) {
+                    int ns = sm & 3;
+                    MemoryUtil.memPutInt(out, base | ((ns + 1) << 16));
+                    out += (ns != 0) ? 3L : 0L;
+                    int we = sm >>> 2;
+                    MemoryUtil.memPutInt(out, base | ((we + 3) << 16));
+                    out += (we != 0) ? 3L : 0L;
+                }
+            }
+        }
+        return out;
+    }
+
+    private static long emitCloudLutFlatDirect(
+        long[] entries, int n, int radius, byte[] compact, int[] uLut, int[] vRowLut, long out
+    ) {
+        for (int i = 0; i < n; i++) {
+            long e = entries[i];
+            int c = compact[uLut[(short) (e >>> 32) + radius] + vRowLut[(int) (e >> 48) + radius]];
+            MemoryUtil.memPutInt(out, ((int) e) | CLOUD_FACE_FLAT);
+            out += (c != 0) ? 3L : 0L;
+        }
+        return out;
+    }
+
+    private static long emitCloudLutExtrudedDirect(
+        long[] entries, int n, int radius, int nearEnd, int nearMask, byte[] compact,
+        int[] uLut, int[] vRowLut, int mainFace, boolean bothCaps, long out
+    ) {
+        for (int i = 0; i < nearEnd; i++) {
+            long e = entries[i];
+            int c = compact[uLut[(short) (e >>> 32) + radius] + vRowLut[(int) (e >> 48) + radius]];
+            if (c == 0) {
+                continue;
+            }
+            int base = (int) e;
+            MemoryUtil.memPutInt(out, base | mainFace);
+            if (bothCaps) {
+                MemoryUtil.memPutInt(out + 3L, base | CLOUD_FACE_DOWN);
+                out += 6L;
+            } else {
+                out += 3L;
+            }
+            int sm = c & (base >>> 24);
+            if (sm != 0) {
+                int ns = sm & 3;
+                MemoryUtil.memPutInt(out, base | ((ns + 1) << 16));
+                out += (ns != 0) ? 3L : 0L;
+                int we = sm >>> 2;
+                MemoryUtil.memPutInt(out, base | ((we + 3) << 16));
+                out += (we != 0) ? 3L : 0L;
+            }
+            if ((nearMask & (1 << i)) != 0) {
+                out = emitCloudNearInsideDirect(base, out);
+            }
+        }
+        for (int i = nearEnd; i < n; i++) {
+            long e = entries[i];
+            int c = compact[uLut[(short) (e >>> 32) + radius] + vRowLut[(int) (e >> 48) + radius]];
+            if (c == 0) {
+                continue;
+            }
+            int base = (int) e;
+            MemoryUtil.memPutInt(out, base | mainFace);
+            if (bothCaps) {
+                MemoryUtil.memPutInt(out + 3L, base | CLOUD_FACE_DOWN);
+                out += 6L;
+            } else {
+                out += 3L;
+            }
+            int sm = c & (base >>> 24);
+            if (sm != 0) {
+                int ns = sm & 3;
+                MemoryUtil.memPutInt(out, base | ((ns + 1) << 16));
+                out += (ns != 0) ? 3L : 0L;
+                int we = sm >>> 2;
+                MemoryUtil.memPutInt(out, base | ((we + 3) << 16));
+                out += (we != 0) ? 3L : 0L;
+            }
+        }
+        return out;
+    }
+
+    // ---- Pure-JVM VarHandle cloud emitters (used when LWJGL natives are absent) ----
+
+    private static int emitCloudNearInsideBytes(int base, byte[] outBuf, int out) {
+        INT_LE_BYTES.set(outBuf, out, base | CLOUD_INSIDE_0);
+        INT_LE_BYTES.set(outBuf, out + 3, base | CLOUD_INSIDE_1);
+        INT_LE_BYTES.set(outBuf, out + 6, base | CLOUD_INSIDE_2);
+        INT_LE_BYTES.set(outBuf, out + 9, base | CLOUD_INSIDE_3);
+        INT_LE_BYTES.set(outBuf, out + 12, base | CLOUD_INSIDE_4);
+        INT_LE_BYTES.set(outBuf, out + 15, base | CLOUD_INSIDE_5);
+        return out + 18;
+    }
+
+    private static int emitCloudPow2FlatBytes(
+        long[] entries, int n, byte[] compact, int wMask, int hMask, int wShift, int ox, int oz, byte[] outBuf
+    ) {
+        int out = 0;
+        for (int i = 0; i < n; i++) {
+            long e = entries[i];
+            int c = compact[((ox + (short) (e >>> 32)) & wMask) | (((oz + (int) (e >> 48)) & hMask) << wShift)];
+            INT_LE_BYTES.set(outBuf, out, ((int) e) | CLOUD_FACE_FLAT);
+            out += (c != 0) ? 3 : 0;
+        }
+        return out;
+    }
+
+    private static int emitCloudPow2ExtrudedBytes(
+        long[] entries, int n, int nearEnd, int nearMask, byte[] compact,
+        int wMask, int hMask, int wShift, int ox, int oz,
+        int mainFace, boolean bothCaps, byte[] outBuf
+    ) {
+        int out = 0;
+        for (int i = 0; i < nearEnd; i++) {
+            long e = entries[i];
+            int c = compact[((ox + (short) (e >>> 32)) & wMask) | (((oz + (int) (e >> 48)) & hMask) << wShift)];
+            if (c == 0) {
+                continue;
+            }
+            int base = (int) e;
+            INT_LE_BYTES.set(outBuf, out, base | mainFace);
+            if (bothCaps) {
+                INT_LE_BYTES.set(outBuf, out + 3, base | CLOUD_FACE_DOWN);
+                out += 6;
+            } else {
+                out += 3;
+            }
+            int sm = c & (base >>> 24);
+            if (sm != 0) {
+                int ns = sm & 3;
+                INT_LE_BYTES.set(outBuf, out, base | ((ns + 1) << 16));
+                out += (ns != 0) ? 3 : 0;
+                int we = sm >>> 2;
+                INT_LE_BYTES.set(outBuf, out, base | ((we + 3) << 16));
+                out += (we != 0) ? 3 : 0;
+            }
+            if ((nearMask & (1 << i)) != 0) {
+                out = emitCloudNearInsideBytes(base, outBuf, out);
+            }
+        }
+        for (int i = nearEnd; i < n; i++) {
+            long e = entries[i];
+            int c = compact[((ox + (short) (e >>> 32)) & wMask) | (((oz + (int) (e >> 48)) & hMask) << wShift)];
+            if (c == 0) {
+                continue;
+            }
+            int base = (int) e;
+            INT_LE_BYTES.set(outBuf, out, base | mainFace);
+            if (bothCaps) {
+                INT_LE_BYTES.set(outBuf, out + 3, base | CLOUD_FACE_DOWN);
+                out += 6;
+            } else {
+                out += 3;
+            }
+            int sm = c & (base >>> 24);
+            if (sm != 0) {
+                int ns = sm & 3;
+                INT_LE_BYTES.set(outBuf, out, base | ((ns + 1) << 16));
+                out += (ns != 0) ? 3 : 0;
+                int we = sm >>> 2;
+                INT_LE_BYTES.set(outBuf, out, base | ((we + 3) << 16));
+                out += (we != 0) ? 3 : 0;
+            }
+        }
+        return out;
+    }
+
+    private static int emitCloudLutFlatBytes(
+        long[] entries, int n, int radius, byte[] compact, int[] uLut, int[] vRowLut, byte[] outBuf
+    ) {
+        int out = 0;
+        for (int i = 0; i < n; i++) {
+            long e = entries[i];
+            int c = compact[uLut[(short) (e >>> 32) + radius] + vRowLut[(int) (e >> 48) + radius]];
+            INT_LE_BYTES.set(outBuf, out, ((int) e) | CLOUD_FACE_FLAT);
+            out += (c != 0) ? 3 : 0;
+        }
+        return out;
+    }
+
+    private static int emitCloudLutExtrudedBytes(
+        long[] entries, int n, int radius, int nearEnd, int nearMask, byte[] compact,
+        int[] uLut, int[] vRowLut, int mainFace, boolean bothCaps, byte[] outBuf
+    ) {
+        int out = 0;
+        for (int i = 0; i < nearEnd; i++) {
+            long e = entries[i];
+            int c = compact[uLut[(short) (e >>> 32) + radius] + vRowLut[(int) (e >> 48) + radius]];
+            if (c == 0) {
+                continue;
+            }
+            int base = (int) e;
+            INT_LE_BYTES.set(outBuf, out, base | mainFace);
+            if (bothCaps) {
+                INT_LE_BYTES.set(outBuf, out + 3, base | CLOUD_FACE_DOWN);
+                out += 6;
+            } else {
+                out += 3;
+            }
+            int sm = c & (base >>> 24);
+            if (sm != 0) {
+                int ns = sm & 3;
+                INT_LE_BYTES.set(outBuf, out, base | ((ns + 1) << 16));
+                out += (ns != 0) ? 3 : 0;
+                int we = sm >>> 2;
+                INT_LE_BYTES.set(outBuf, out, base | ((we + 3) << 16));
+                out += (we != 0) ? 3 : 0;
+            }
+            if ((nearMask & (1 << i)) != 0) {
+                out = emitCloudNearInsideBytes(base, outBuf, out);
+            }
+        }
+        for (int i = nearEnd; i < n; i++) {
+            long e = entries[i];
+            int c = compact[uLut[(short) (e >>> 32) + radius] + vRowLut[(int) (e >> 48) + radius]];
+            if (c == 0) {
+                continue;
+            }
+            int base = (int) e;
+            INT_LE_BYTES.set(outBuf, out, base | mainFace);
+            if (bothCaps) {
+                INT_LE_BYTES.set(outBuf, out + 3, base | CLOUD_FACE_DOWN);
+                out += 6;
+            } else {
+                out += 3;
+            }
+            int sm = c & (base >>> 24);
+            if (sm != 0) {
+                int ns = sm & 3;
+                INT_LE_BYTES.set(outBuf, out, base | ((ns + 1) << 16));
+                out += (ns != 0) ? 3 : 0;
+                int we = sm >>> 2;
+                INT_LE_BYTES.set(outBuf, out, base | ((we + 3) << 16));
+                out += (we != 0) ? 3 : 0;
+            }
+        }
+        return out;
     }
 }

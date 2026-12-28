@@ -66,6 +66,8 @@ public final class RenderAccelState {
     public static final boolean DISABLE_MOVING_BLOCK;
     public static final boolean DISABLE_DEBUG_OVERLAY;
     public static final boolean DISABLE_MAIN_LOAD_STORE;
+    public static final boolean DISABLE_FAST_PARTICLES;
+    public static final boolean DISABLE_FAST_CLOUDS;
     /** Spin-wait iterations for async-present worker threads (0 on <= 2 CPUs). */
     public static final int ASYNC_PRESENT_WORKER_SPINS;
     /** Spin-wait iterations when draining an async present (0 on <= 2 CPUs). */
@@ -137,6 +139,9 @@ public final class RenderAccelState {
     public static long movingBlockMisses;
     public static long debugOverlaySkipped;
     public static long sdlEventReuses;
+    public static long particleQuadsFast;
+    public static long particleQuadsBulk;
+    public static long cloudMeshesFast;
 
     private static volatile long lastBridgeMask;
     private static volatile int earlyClotCheck = -1; // -1 unchecked, 0 false, 1 true
@@ -183,6 +188,8 @@ public final class RenderAccelState {
         DISABLE_MOVING_BLOCK = all || disabled.contains("moving_block");
         DISABLE_DEBUG_OVERLAY = all || disabled.contains("debug_overlay");
         DISABLE_MAIN_LOAD_STORE = all || disabled.contains("main_load_store");
+        DISABLE_FAST_PARTICLES = all || disabled.contains("fast_particles");
+        DISABLE_FAST_CLOUDS = all || disabled.contains("fast_clouds");
 
         if (STATS) {
             Thread hook = new Thread(RenderAccelState::printStatsOnce, "marrow-accel-stats");
@@ -382,6 +389,8 @@ public final class RenderAccelState {
             + " dbgSkip=" + debugCallsSkipped
             + " feRepush=" + feUniformRepushFast
             + " movBlk(hit=" + movingBlockHits + ",miss=" + movingBlockMisses + ")"
+            + " particles(fast=" + particleQuadsFast + ",bulk=" + particleQuadsBulk + ")"
+            + " cloudMeshFast=" + cloudMeshesFast
             + " dbgOvSkip=" + debugOverlaySkipped
             + " fencePoll(n=" + fastFencePolls + ",hit=" + fastFencePollHits + ")"
             + " sdlReuse=" + sdlEventReuses

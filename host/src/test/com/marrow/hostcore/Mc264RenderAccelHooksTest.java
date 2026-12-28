@@ -227,6 +227,21 @@ public final class Mc264RenderAccelHooksTest {
         check(exports.get(Mc264RenderAccelHooks.FRAME_ACCEL).contains(
             "extractAttachmentTextures(Ljava/util/List;)Ljava/util/List;"),
             "exports extractAttachmentTextures");
+        check(exports.get(Mc264RenderAccelHooks.FRAME_ACCEL).contains("isFastParticlesEnabled()Z"),
+            "exports isFastParticlesEnabled");
+        check(exports.get(Mc264RenderAccelHooks.FRAME_ACCEL).contains(
+            "buildQuadParticleLayer(Lnet/minecraft/client/renderer/state/level/QuadParticleRenderState;"
+                + "Lcom/mojang/blaze3d/vertex/VertexConsumer;[F[II)Z"),
+            "exports buildQuadParticleLayer");
+        check(exports.get(Mc264RenderAccelHooks.FRAME_ACCEL).contains(
+            "tryRenderRotatedQuad(Lcom/mojang/blaze3d/vertex/VertexConsumer;FFFFFFFFFFFFII)Z"),
+            "exports tryRenderRotatedQuad");
+        check(exports.get(Mc264RenderAccelHooks.FRAME_ACCEL).contains(
+            "tryBuildCloudMesh(Lnet/minecraft/client/renderer/CloudRenderer$TextureData;"
+                + "Ljava/lang/Enum;Ljava/nio/ByteBuffer;IIZI)Z"),
+            "exports tryBuildCloudMesh");
+        check(exports.get(Mc264RenderAccelHooks.FRAME_ACCEL).contains("onCloudRendererClose()V"),
+            "exports onCloudRendererClose");
 
         // Ensure RenderpearlFrameAccel has zero Vulkan backend or LWJGL Vulkan references.
         String frBytesAscii = new String(Files.readAllBytes(frCls), StandardCharsets.ISO_8859_1);
@@ -276,7 +291,8 @@ public final class Mc264RenderAccelHooksTest {
 
         Method summary = ras.getMethod("statsSummary");
         String s = (String) summary.invoke(null);
-        check(s != null && s.contains("barriers(") && s.contains("asyncPresent("),
+        check(s != null && s.contains("barriers(") && s.contains("asyncPresent(")
+            && s.contains("particles(") && s.contains("cloudMeshFast="),
             "statsSummary contains expected fields: " + s);
 
         // Vessel #17: PerfAccelConfig suppresses disabled Vessel perf hook bits (40..44) while
@@ -431,6 +447,35 @@ public final class Mc264RenderAccelHooksTest {
                         check(model.methods().stream().anyMatch(m -> m.methodName().equalsString("marrow$currentSubmitIndex")
                             && m.methodType().equalsString("()J") && m.flags().has(AccessFlag.PUBLIC)
                             && !m.flags().has(AccessFlag.STATIC)), "public marrow$currentSubmitIndex()J");
+                    }
+                    if (Mc264RenderAccelHooks.CLS_BUFFER_BUILDER.equals(internal)) {
+                        ClassModel bbModel = ClassFile.of().parse(patched);
+                        boolean hasIface = bbModel.interfaces().stream()
+                            .anyMatch(ce -> Mc264RenderAccelHooks.IFACE_BUFFER_BUILDER_ACCESS.equals(ce.asInternalName()));
+                        check(hasIface, "patched BufferBuilder implements MarrowBufferBuilderAccess");
+                        long reserveCount = bbModel.methods().stream()
+                            .filter(mm -> "marrow$reserveBulkVertices".equals(mm.methodName().stringValue())
+                                && "(Ljava/lang/Object;II)J".equals(mm.methodType().stringValue()))
+                            .count();
+                        check(reserveCount == 1, "patched BufferBuilder defines marrow$reserveBulkVertices once");
+                        byte[] repatched = Mc264RenderAccelHooks.patchClass(internal, patched, false, resolver);
+                        check(repatched != null, "repatching BufferBuilder succeeds");
+                        long reserveCount2 = ClassFile.of().parse(repatched).methods().stream()
+                            .filter(mm -> "marrow$reserveBulkVertices".equals(mm.methodName().stringValue())
+                                && "(Ljava/lang/Object;II)J".equals(mm.methodType().stringValue()))
+                            .count();
+                        check(reserveCount2 == 1, "repatched BufferBuilder stays idempotent");
+                    }
+                    if (Mc264RenderAccelHooks.CLS_QUAD_PARTICLE_STATE.equals(internal)) {
+                        byte[] repatched = Mc264RenderAccelHooks.patchClass(internal, patched, false, resolver);
+                        check(repatched != null, "repatching QuadParticleRenderState succeeds");
+                        long buildLayerHooks = ClassFile.of().parse(repatched).methods().stream()
+                            .filter(mm -> "buildLayer".equals(mm.methodName().stringValue()) && mm.code().isPresent())
+                            .flatMap(mm -> mm.code().get().elementList().stream())
+                            .filter(ce -> ce instanceof java.lang.classfile.instruction.InvokeInstruction inv
+                                && "buildQuadParticleLayer".equals(inv.name().stringValue()))
+                            .count();
+                        check(buildLayerHooks == 1, "repatched QuadParticleRenderState.buildLayer stays idempotent");
                     }
                     List<VerifyError> errs = ClassFileHooker.verify(patched, resolver);
                     if (hasFullCp) {

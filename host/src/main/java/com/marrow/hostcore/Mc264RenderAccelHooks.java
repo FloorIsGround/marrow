@@ -91,6 +91,10 @@ public final class Mc264RenderAccelHooks {
     public static final String CLS_PROJ_MAT_BUF = "net/minecraft/client/renderer/ProjectionMatrixBuffer";
     public static final String CLS_GLOBAL_SETTINGS = "net/minecraft/client/renderer/GlobalSettingsUniform";
     public static final String CLS_CLOUD_RENDERER = "net/minecraft/client/renderer/CloudRenderer";
+    public static final String CLS_QUAD_PARTICLE_STATE =
+        "net/minecraft/client/renderer/state/level/QuadParticleRenderState";
+    public static final String CLS_BUFFER_BUILDER = "com/mojang/blaze3d/vertex/BufferBuilder";
+    public static final String IFACE_BUFFER_BUILDER_ACCESS = "com/marrow/bridge/MarrowBufferBuilderAccess";
     public static final String CLS_MOVING_BLOCK_RENDERER =
         "net/minecraft/client/renderer/feature/MovingBlockFeatureRenderer";
     public static final String CLS_LIGHTMAP = "net/minecraft/client/renderer/Lightmap";
@@ -548,7 +552,26 @@ public final class Mc264RenderAccelHooks {
             Hook.head("render", "(Lnet/minecraft/client/CloudStatus;Lcom/mojang/renderpearl/api/commands/RenderPass;)V",
                 FRAME_ACCEL, "onCloudUboUsed", "()V"),
             Hook.headVeto("endFrame", "()V",
-                FRAME_ACCEL, "shouldSkipCloudEndFrame", "()Z")
+                FRAME_ACCEL, "shouldSkipCloudEndFrame", "()Z"),
+            Hook.headVeto("buildMesh",
+                "(Lnet/minecraft/client/renderer/CloudRenderer$RelativeCameraPos;Ljava/nio/ByteBuffer;IIZI)V",
+                FRAME_ACCEL, "tryBuildCloudMesh",
+                "(Lnet/minecraft/client/renderer/CloudRenderer$TextureData;Ljava/lang/Enum;Ljava/nio/ByteBuffer;IIZI)Z",
+                Arg.field(CLS_CLOUD_RENDERER, "texture",
+                    "Lnet/minecraft/client/renderer/CloudRenderer$TextureData;"),
+                Arg.aload(1), Arg.aload(2), Arg.iload(3), Arg.iload(4), Arg.iload(5), Arg.iload(6)),
+            Hook.head("close", "()V",
+                FRAME_ACCEL, "onCloudRendererClose", "()V")
+        )),
+        Map.entry(CLS_QUAD_PARTICLE_STATE, List.of(
+            Hook.headVeto("renderRotatedQuad",
+                "(Lcom/mojang/blaze3d/vertex/VertexConsumer;FFFFFFFFFFFFII)V",
+                FRAME_ACCEL, "tryRenderRotatedQuad",
+                "(Lcom/mojang/blaze3d/vertex/VertexConsumer;FFFFFFFFFFFFII)Z",
+                Arg.aload(1), Arg.fload(2), Arg.fload(3), Arg.fload(4),
+                Arg.fload(5), Arg.fload(6), Arg.fload(7), Arg.fload(8),
+                Arg.fload(9), Arg.fload(10), Arg.fload(11), Arg.fload(12), Arg.fload(13),
+                Arg.iload(14), Arg.iload(15))
         )),
         Map.entry(CLS_LIGHTMAP, List.of(
             Hook.headVeto("render", "(Lnet/minecraft/client/renderer/state/LightmapRenderState;)V",
@@ -598,6 +621,7 @@ public final class Mc264RenderAccelHooks {
     static {
         Set<String> cli = new LinkedHashSet<>(CLIENT_HOOKS.keySet());
         cli.add(CLS_VK_TRANSIENT_MEM);
+        cli.add(CLS_BUFFER_BUILDER);
         CLIENT_TARGETS = Set.copyOf(cli);
     }
 
@@ -692,6 +716,12 @@ public final class Mc264RenderAccelHooks {
                 cur = p;
                 changed = true;
             }
+        } else if (CLS_BUFFER_BUILDER.equals(internalName)) {
+            cur = patchBufferBuilder(cur, eff);
+            changed = true;
+        } else if (CLS_QUAD_PARTICLE_STATE.equals(internalName)) {
+            cur = patchQuadParticleRenderState(cur, eff);
+            changed = true;
         }
         return changed ? cur : null;
     }
@@ -1272,5 +1302,243 @@ public final class Mc264RenderAccelHooks {
                     .equals(mm.methodType().stringValue()),
             rewrite));
         return replaced[0] ? out : null;
+    }
+
+    private static boolean hasInstanceField(ClassModel model, String name, String desc) {
+        for (FieldModel fm : model.fields()) {
+            if (name.equals(fm.fieldName().stringValue())
+                && desc.equals(fm.fieldType().stringValue())
+                && (fm.flags().flagsMask() & ClassFile.ACC_STATIC) == 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void requireInstanceField(ClassModel model, String owner, String name, String desc) {
+        if (!hasInstanceField(model, name, desc)) {
+            throw new IllegalArgumentException(
+                "Required instance field " + owner + "." + name + ":" + desc + " missing");
+        }
+    }
+
+    /**
+     * Injects {@code MarrowBufferBuilderAccess} onto {@code com/mojang/blaze3d/vertex/BufferBuilder}
+     * so particle and scene fast paths can bulk-reserve contiguous vertices with zero reflection.
+     */
+    private static byte[] patchBufferBuilder(byte[] classBytes, ClassHierarchyResolver resolver) {
+        ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolver));
+        ClassModel model = cf.parse(classBytes);
+        for (MethodModel mm : model.methods()) {
+            if ("marrow$reserveBulkVertices".equals(mm.methodName().stringValue())
+                && "(Ljava/lang/Object;II)J".equals(mm.methodType().stringValue())) {
+                return classBytes;
+            }
+        }
+        requireInstanceField(model, CLS_BUFFER_BUILDER, "building", "Z");
+        requireInstanceField(model, CLS_BUFFER_BUILDER, "format", "Lcom/mojang/blaze3d/vertex/VertexFormat;");
+        requireInstanceField(model, CLS_BUFFER_BUILDER, "vertexSize", "I");
+        requireInstanceField(model, CLS_BUFFER_BUILDER, "primitiveTopology",
+            "Lcom/mojang/renderpearl/api/pipeline/PrimitiveTopology;");
+        requireInstanceField(model, CLS_BUFFER_BUILDER, "vertices", "I");
+        requireInstanceField(model, CLS_BUFFER_BUILDER, "elementsToFill", "I");
+        requireInstanceField(model, CLS_BUFFER_BUILDER, "vertexPointer", "J");
+        requireInstanceField(model, CLS_BUFFER_BUILDER, "buffer", "Lcom/mojang/blaze3d/vertex/ByteBufferBuilder;");
+
+        ClassDesc cdSelf = ClassDesc.ofInternalName(CLS_BUFFER_BUILDER);
+        ClassDesc cdFormat = ClassDesc.ofInternalName("com/mojang/blaze3d/vertex/VertexFormat");
+        ClassDesc cdTopo = ClassDesc.ofInternalName("com/mojang/renderpearl/api/pipeline/PrimitiveTopology");
+        ClassDesc cdByteBuf = ClassDesc.ofInternalName("com/mojang/blaze3d/vertex/ByteBufferBuilder");
+        MethodTypeDesc mtdReserve = MethodTypeDesc.ofDescriptor("(I)J");
+        int accPublicSynthetic = ClassFile.ACC_PUBLIC | ClassFile.ACC_SYNTHETIC;
+
+        List<ClassFileHooker.MethodSpec> methods = List.of(
+            new ClassFileHooker.MethodSpec(
+                accPublicSynthetic,
+                "marrow$reserveBulkVertices",
+                "(Ljava/lang/Object;II)J",
+                cb -> {
+                    Label retZero = cb.newLabel();
+                    Label okElem = cb.newLabel();
+                    // if (vertexCount <= 0 || expectedVertexSize <= 0) return 0L;
+                    cb.iload(3);
+                    cb.ifle(retZero);
+                    cb.iload(2);
+                    cb.ifle(retZero);
+                    // if (!this.building) return 0L;
+                    cb.aload(0);
+                    cb.getfield(cdSelf, "building", ConstantDescs.CD_boolean);
+                    cb.ifeq(retZero);
+                    // if (this.format != expectedFormat) return 0L;
+                    cb.aload(0);
+                    cb.getfield(cdSelf, "format", cdFormat);
+                    cb.aload(1);
+                    cb.if_acmpne(retZero);
+                    // if (this.vertexSize != expectedVertexSize) return 0L;
+                    cb.aload(0);
+                    cb.getfield(cdSelf, "vertexSize", ConstantDescs.CD_int);
+                    cb.iload(2);
+                    cb.if_icmpne(retZero);
+                    // if (this.primitiveTopology == PrimitiveTopology.LINES) return 0L;
+                    cb.aload(0);
+                    cb.getfield(cdSelf, "primitiveTopology", cdTopo);
+                    cb.getstatic(cdTopo, "LINES", cdTopo);
+                    cb.if_acmpeq(retZero);
+                    // if (this.vertices != 0 && this.elementsToFill != 0) return 0L;
+                    cb.aload(0);
+                    cb.getfield(cdSelf, "vertices", ConstantDescs.CD_int);
+                    cb.ifeq(okElem);
+                    cb.aload(0);
+                    cb.getfield(cdSelf, "elementsToFill", ConstantDescs.CD_int);
+                    cb.ifne(retZero);
+                    cb.labelBinding(okElem);
+                    // if (16777215 - this.vertices < vertexCount) return 0L;
+                    cb.loadConstant(16777215);
+                    cb.aload(0);
+                    cb.getfield(cdSelf, "vertices", ConstantDescs.CD_int);
+                    cb.isub();
+                    cb.iload(3);
+                    cb.if_icmplt(retZero);
+                    // long totalBytes = (long) vertexCount * (long) expectedVertexSize;
+                    // if (totalBytes > Integer.MAX_VALUE) return 0L;
+                    cb.iload(3);
+                    cb.i2l();
+                    cb.iload(2);
+                    cb.i2l();
+                    cb.lmul();
+                    cb.lstore(4);
+                    cb.lload(4);
+                    cb.loadConstant((long) Integer.MAX_VALUE);
+                    cb.lcmp();
+                    cb.ifgt(retZero);
+                    // long ptr = this.buffer.reserve((int) totalBytes);
+                    cb.aload(0);
+                    cb.getfield(cdSelf, "buffer", cdByteBuf);
+                    cb.lload(4);
+                    cb.l2i();
+                    cb.invokevirtual(cdByteBuf, "reserve", mtdReserve);
+                    cb.lstore(6);
+                    // this.vertices += vertexCount;
+                    cb.aload(0);
+                    cb.aload(0);
+                    cb.getfield(cdSelf, "vertices", ConstantDescs.CD_int);
+                    cb.iload(3);
+                    cb.iadd();
+                    cb.putfield(cdSelf, "vertices", ConstantDescs.CD_int);
+                    // this.vertexPointer = ptr + (long) (vertexCount - 1) * (long) expectedVertexSize;
+                    cb.aload(0);
+                    cb.lload(6);
+                    cb.iload(3);
+                    cb.iconst_1();
+                    cb.isub();
+                    cb.i2l();
+                    cb.iload(2);
+                    cb.i2l();
+                    cb.lmul();
+                    cb.ladd();
+                    cb.putfield(cdSelf, "vertexPointer", ConstantDescs.CD_long);
+                    // this.elementsToFill = 0;
+                    cb.aload(0);
+                    cb.iconst_0();
+                    cb.putfield(cdSelf, "elementsToFill", ConstantDescs.CD_int);
+                    // return ptr;
+                    cb.lload(6);
+                    cb.lreturn();
+                    cb.labelBinding(retZero);
+                    cb.lconst_0();
+                    cb.lreturn();
+                }
+            )
+        );
+        return ClassFileHooker.apply(
+            classBytes, List.of(), List.of(), List.of(IFACE_BUFFER_BUILDER_ACCESS), methods, resolver);
+    }
+
+    /**
+     * Prepends a nestmate-access fast path to {@code QuadParticleRenderState.buildLayer} that
+     * hands {@code Storage}'s backing arrays directly to {@code RenderpearlFrameAccel} without
+     * allocating a {@code ParticleConsumer} lambda or calling {@code renderRotatedQuad} per quad.
+     */
+    private static byte[] patchQuadParticleRenderState(byte[] classBytes, ClassHierarchyResolver resolver) {
+        ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolver));
+        ClassModel model = cf.parse(classBytes);
+        requireInstanceField(model, CLS_QUAD_PARTICLE_STATE, "particles", "Ljava/util/Map;");
+
+        String buildLayerDesc =
+            "(Lnet/minecraft/client/particle/SingleQuadParticle$Layer;Lcom/mojang/blaze3d/vertex/VertexConsumer;)V";
+        for (MethodModel mm : model.methods()) {
+            if ("buildLayer".equals(mm.methodName().stringValue())
+                && buildLayerDesc.equals(mm.methodType().stringValue())
+                && mm.code().isPresent()) {
+                for (CodeElement ce : mm.code().get()) {
+                    if (ce instanceof InvokeInstruction inv
+                        && FRAME_ACCEL.equals(inv.owner().asInternalName())
+                        && "buildQuadParticleLayer".equals(inv.name().stringValue())) {
+                        return classBytes;
+                    }
+                }
+            }
+        }
+
+        ClassDesc cdSelf = ClassDesc.ofInternalName(CLS_QUAD_PARTICLE_STATE);
+        ClassDesc cdStorage = ClassDesc.ofInternalName(CLS_QUAD_PARTICLE_STATE + "$Storage");
+        ClassDesc cdMap = ClassDesc.ofInternalName("java/util/Map");
+        ClassDesc cdFrame = ClassDesc.ofInternalName(FRAME_ACCEL);
+        ClassDesc cdFloatArr = ClassDesc.ofDescriptor("[F");
+        ClassDesc cdIntArr = ClassDesc.ofDescriptor("[I");
+        MethodTypeDesc mtdEnabled = MethodTypeDesc.ofDescriptor("()Z");
+        MethodTypeDesc mtdMapGet = MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;)Ljava/lang/Object;");
+        MethodTypeDesc mtdBuildLayer = MethodTypeDesc.ofDescriptor(
+            "(L" + CLS_QUAD_PARTICLE_STATE + ";Lcom/mojang/blaze3d/vertex/VertexConsumer;[F[II)Z");
+        boolean[] matched = new boolean[1];
+
+        CodeTransform prepend = new CodeTransform() {
+            @Override
+            public void atStart(CodeBuilder b) {
+                matched[0] = true;
+                int sSlot = b.allocateLocal(TypeKind.REFERENCE);
+                Label runVanilla = b.newLabel();
+                Label hasStorage = b.newLabel();
+                b.invokestatic(cdFrame, "isFastParticlesEnabled", mtdEnabled);
+                b.ifeq(runVanilla);
+                b.aload(0);
+                b.getfield(cdSelf, "particles", cdMap);
+                b.aload(1);
+                b.invokeinterface(cdMap, "get", mtdMapGet);
+                b.checkcast(cdStorage);
+                b.astore(sSlot);
+                b.aload(sSlot);
+                b.ifnonnull(hasStorage);
+                b.return_();
+                b.labelBinding(hasStorage);
+                b.aload(0);
+                b.aload(2);
+                b.aload(sSlot);
+                b.getfield(cdStorage, "floatValues", cdFloatArr);
+                b.aload(sSlot);
+                b.getfield(cdStorage, "intValues", cdIntArr);
+                b.aload(sSlot);
+                b.getfield(cdStorage, "currentParticleIndex", ConstantDescs.CD_int);
+                b.invokestatic(cdFrame, "buildQuadParticleLayer", mtdBuildLayer);
+                b.ifeq(runVanilla);
+                b.return_();
+                b.labelBinding(runVanilla);
+            }
+
+            @Override
+            public void accept(CodeBuilder b, CodeElement el) {
+                b.with(el);
+            }
+        };
+        byte[] out = cf.transformClass(model, ClassTransform.transformingMethodBodies(
+            mm -> "buildLayer".equals(mm.methodName().stringValue())
+                && "(Lnet/minecraft/client/particle/SingleQuadParticle$Layer;Lcom/mojang/blaze3d/vertex/VertexConsumer;)V"
+                    .equals(mm.methodType().stringValue()),
+            prepend));
+        if (!matched[0]) {
+            throw new IllegalArgumentException(
+                "Required method " + CLS_QUAD_PARTICLE_STATE + ".buildLayer did not match");
+        }
+        return out;
     }
 }
