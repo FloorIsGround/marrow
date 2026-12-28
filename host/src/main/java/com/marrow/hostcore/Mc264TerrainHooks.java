@@ -139,10 +139,22 @@ public final class Mc264TerrainHooks {
         Object marrow$weightedList();
     }
 
+    /**
+     * Backing-array accessor interface injected onto {@code CompactVectorArray} so
+     * {@code TranslucentSortAccel} reads and writes quad centroids without reflection or
+     * per-element {@code Vector3f} copies.
+     */
+    public interface CompactVectorAccess {
+        /** Returns the packed {@code [x0, y0, z0, ...]} backing float array. */
+        float[] marrow$contents();
+    }
+
     /** Internal name of the runtime terrain accelerator. */
     public static final String ACCEL = "com/marrow/mc264/RenderpearlTerrainAccel";
     /** Internal name of the runtime client arrival-latency accelerator. */
     public static final String ARRIVAL_ACCEL = "com/marrow/mc264/ClientArrivalAccel";
+    /** Internal name of the runtime translucent quad sorting accelerator. */
+    public static final String TRANSLUCENT_SORT = "com/marrow/mc264/TranslucentSortAccel";
     /** Internal name of the runtime terrain shader accelerator. */
     public static final String SHADER_ACCEL = "com/marrow/mc264/TerrainShaderAccel";
     /** Internal name of the composable terrain shader hook planner/composer. */
@@ -167,6 +179,12 @@ public final class Mc264TerrainHooks {
     public static final String CLS_SECTION_BUILDER = "com/mojang/blaze3d/vertex/SectionBufferBuilder";
     /** Target class: {@code MeshData}. */
     public static final String CLS_MESH_DATA = "com/mojang/blaze3d/vertex/MeshData";
+    /** Target class: {@code MeshData$SortState}. */
+    public static final String CLS_MESH_DATA_SORT_STATE = "com/mojang/blaze3d/vertex/MeshData$SortState";
+    /** Target class: {@code VertexSorting}. */
+    public static final String CLS_VERTEX_SORTING = "com/mojang/blaze3d/vertex/VertexSorting";
+    /** Target class: {@code CompactVectorArray}. */
+    public static final String CLS_COMPACT_VECTOR_ARRAY = "com/mojang/blaze3d/vertex/CompactVectorArray";
     /** Target class: {@code SectionCompiler}. */
     public static final String CLS_SECTION_COMPILER = "net/minecraft/client/renderer/chunk/SectionCompiler";
     /** Target class: {@code RenderSectionRegion}. */
@@ -209,6 +227,7 @@ public final class Mc264TerrainHooks {
 
     private static final ClassDesc CD_ACCEL = ClassDesc.ofInternalName(ACCEL);
     private static final ClassDesc CD_ARRIVAL_ACCEL = ClassDesc.ofInternalName(ARRIVAL_ACCEL);
+    private static final ClassDesc CD_TRANSLUCENT_SORT = ClassDesc.ofInternalName(TRANSLUCENT_SORT);
     private static final ClassDesc CD_SHADER_ACCEL = ClassDesc.ofInternalName(SHADER_ACCEL);
     private static final ClassDesc CD_SHADER_HOOKS = ClassDesc.ofInternalName(SHADER_HOOKS);
     private static final ClassDesc CD_POSED_SCENES = ClassDesc.ofInternalName(POSED_SCENES);
@@ -226,6 +245,8 @@ public final class Mc264TerrainHooks {
         ClassDesc.ofInternalName("com/marrow/hostcore/Mc264TerrainHooks$SectionCopyAccess");
     private static final ClassDesc CD_WEIGHTED_VARIANTS_ACCESS =
         ClassDesc.ofInternalName("com/marrow/hostcore/Mc264TerrainHooks$WeightedVariantsAccess");
+    private static final ClassDesc CD_COMPACT_VECTOR_ACCESS =
+        ClassDesc.ofInternalName("com/marrow/hostcore/Mc264TerrainHooks$CompactVectorAccess");
 
     private static final Set<String> CLIENT_TARGETS = Set.of(
         CLS_LEVEL_RENDERER,
@@ -236,6 +257,9 @@ public final class Mc264TerrainHooks {
         CLS_UBER_BUFFER,
         CLS_SECTION_BUILDER,
         CLS_MESH_DATA,
+        CLS_MESH_DATA_SORT_STATE,
+        CLS_VERTEX_SORTING,
+        CLS_COMPACT_VECTOR_ARRAY,
         CLS_SECTION_COMPILER,
         CLS_RENDER_SECTION_REGION,
         CLS_SECTION_COPY,
@@ -294,6 +318,9 @@ public final class Mc264TerrainHooks {
             case CLS_UBER_BUFFER -> patchUberBuffer(cf, model);
             case CLS_SECTION_BUILDER -> patchSectionBufferBuilder(cf, model);
             case CLS_MESH_DATA -> patchMeshData(cf, model);
+            case CLS_MESH_DATA_SORT_STATE -> patchMeshDataSortState(cf, model);
+            case CLS_VERTEX_SORTING -> patchVertexSorting(cf, model);
+            case CLS_COMPACT_VECTOR_ARRAY -> patchCompactVectorArray(cf, model);
             case CLS_SECTION_COMPILER -> patchSectionCompiler(cf, model);
             case CLS_RENDER_SECTION_REGION -> patchRenderSectionRegion(cf, model);
             case CLS_SECTION_COPY -> patchSectionCopy(cf, model);
@@ -1262,43 +1289,82 @@ public final class Mc264TerrainHooks {
     }
 
     private static byte[] patchMeshData(ClassFile cf, ClassModel model) {
-        String decodeDesc = "(Ljava/nio/ByteBuffer;ILnet/minecraft/client/renderer/chunk/ChunkSectionLayer;"
+        String decodePerFaceDesc = "(Ljava/nio/ByteBuffer;ILnet/minecraft/client/renderer/chunk/ChunkSectionLayer;"
             + "Lcom/mojang/blaze3d/vertex/CompactVectorArray;I)V";
-        MethodTypeDesc hookDesc = MethodTypeDesc.ofDescriptor(
+        MethodTypeDesc perFaceHookDesc = MethodTypeDesc.ofDescriptor(
             "(Ljava/nio/ByteBuffer;ILnet/minecraft/client/renderer/chunk/ChunkSectionLayer;"
                 + "Lcom/mojang/blaze3d/vertex/CompactVectorArray;I)Z"
         );
-        boolean[] matched = { false };
+        String decodeCentroidsDesc = "(Ljava/nio/ByteBuffer;ILcom/mojang/blaze3d/vertex/VertexFormat;"
+            + "Lcom/mojang/blaze3d/vertex/CompactVectorArray;I)V";
+        if (hasMethodInvoke(model, "decodeQuadCentroidsFromPerFaceData", decodePerFaceDesc,
+                ACCEL, "tryDecodeCompactQuadCentroids")
+            && hasMethodInvoke(model, "decodeQuadCentroids", decodeCentroidsDesc,
+                TRANSLUCENT_SORT, "tryDecodeQuadCentroids")) {
+            return null;
+        }
+        MethodTypeDesc centroidsHookDesc = MethodTypeDesc.ofDescriptor(
+            "(Ljava/nio/ByteBuffer;ILcom/mojang/blaze3d/vertex/VertexFormat;"
+                + "Lcom/mojang/blaze3d/vertex/CompactVectorArray;I)Z"
+        );
+        boolean[] matched = new boolean[2];
         byte[] out = cf.transformClass(model, (cb, ce) -> {
-            if (ce instanceof MethodModel mm && mm.code().isPresent()
-                && "decodeQuadCentroidsFromPerFaceData".equals(mm.methodName().stringValue())
-                && decodeDesc.equals(mm.methodType().stringValue())) {
-                matched[0] = true;
-                cb.transformMethod(mm, MethodTransform.transformingCode(new CodeTransform() {
-                    @Override
-                    public void atStart(CodeBuilder code) {
-                        Label fallback = code.newLabel();
-                        code.aload(0);
-                        code.iload(1);
-                        code.aload(2);
-                        code.aload(3);
-                        code.iload(4);
-                        code.invokestatic(CD_ACCEL, "tryDecodeCompactQuadCentroids", hookDesc);
-                        code.ifeq(fallback);
-                        code.return_();
-                        code.labelBinding(fallback);
-                    }
+            if (ce instanceof MethodModel mm && mm.code().isPresent()) {
+                String name = mm.methodName().stringValue();
+                String desc = mm.methodType().stringValue();
+                if ("decodeQuadCentroidsFromPerFaceData".equals(name) && decodePerFaceDesc.equals(desc)) {
+                    matched[0] = true;
+                    cb.transformMethod(mm, MethodTransform.transformingCode(new CodeTransform() {
+                        @Override
+                        public void atStart(CodeBuilder code) {
+                            Label fallback = code.newLabel();
+                            code.aload(0);
+                            code.iload(1);
+                            code.aload(2);
+                            code.aload(3);
+                            code.iload(4);
+                            code.invokestatic(CD_ACCEL, "tryDecodeCompactQuadCentroids", perFaceHookDesc);
+                            code.ifeq(fallback);
+                            code.return_();
+                            code.labelBinding(fallback);
+                        }
 
-                    @Override
-                    public void accept(CodeBuilder code, CodeElement el) {
-                        code.with(el);
-                    }
-                }));
-                return;
+                        @Override
+                        public void accept(CodeBuilder code, CodeElement el) {
+                            code.with(el);
+                        }
+                    }));
+                    return;
+                }
+                if ("decodeQuadCentroids".equals(name) && decodeCentroidsDesc.equals(desc)) {
+                    matched[1] = true;
+                    cb.transformMethod(mm, MethodTransform.transformingCode(new CodeTransform() {
+                        @Override
+                        public void atStart(CodeBuilder code) {
+                            Label fallback = code.newLabel();
+                            code.aload(0);
+                            code.iload(1);
+                            code.aload(2);
+                            code.aload(3);
+                            code.iload(4);
+                            code.invokestatic(CD_TRANSLUCENT_SORT, "tryDecodeQuadCentroids", centroidsHookDesc);
+                            code.ifeq(fallback);
+                            code.return_();
+                            code.labelBinding(fallback);
+                        }
+
+                        @Override
+                        public void accept(CodeBuilder code, CodeElement el) {
+                            code.with(el);
+                        }
+                    }));
+                    return;
+                }
             }
             cb.with(ce);
         });
         require(matched[0], CLS_MESH_DATA, "decodeQuadCentroidsFromPerFaceData");
+        require(matched[1], CLS_MESH_DATA, "decodeQuadCentroids");
         return out;
     }
 
@@ -1324,6 +1390,235 @@ public final class Mc264TerrainHooks {
             }
         }
         return false;
+    }
+
+    private static byte[] patchMeshDataSortState(ClassFile cf, ClassModel model) {
+        ClassDesc cdSelf = ClassDesc.ofInternalName(CLS_MESH_DATA_SORT_STATE);
+        ClassDesc cdCentroids = ClassDesc.ofInternalName(CLS_COMPACT_VECTOR_ARRAY);
+        ClassDesc cdIndexType = ClassDesc.ofInternalName("com/mojang/renderpearl/api/pipeline/IndexType");
+        require(hasInstanceField(model, "centroids", "Lcom/mojang/blaze3d/vertex/CompactVectorArray;"),
+            CLS_MESH_DATA_SORT_STATE, "field centroids");
+        require(hasInstanceField(model, "indexType", "Lcom/mojang/renderpearl/api/pipeline/IndexType;"),
+            CLS_MESH_DATA_SORT_STATE, "field indexType");
+
+        ClassDesc cdResult = ClassDesc.ofInternalName("com/mojang/blaze3d/vertex/ByteBufferBuilder$Result");
+        String buildDesc = "(Lcom/mojang/blaze3d/vertex/ByteBufferBuilder;"
+            + "Lcom/mojang/blaze3d/vertex/VertexSorting;)"
+            + "Lcom/mojang/blaze3d/vertex/ByteBufferBuilder$Result;";
+        if (hasMethodInvoke(model, "buildSortedIndexBuffer", buildDesc, TRANSLUCENT_SORT, "tryBuildSortedIndexBuffer")) {
+            return null;
+        }
+        MethodTypeDesc buildHookDesc = MethodTypeDesc.ofDescriptor(
+            "(Lcom/mojang/blaze3d/vertex/CompactVectorArray;"
+                + "Lcom/mojang/renderpearl/api/pipeline/IndexType;"
+                + "Lcom/mojang/blaze3d/vertex/ByteBufferBuilder;"
+                + "Lcom/mojang/blaze3d/vertex/VertexSorting;)"
+                + "Ljava/lang/Object;"
+        );
+        String writeDesc = "(Ljava/nio/ByteBuffer;Lcom/mojang/blaze3d/vertex/VertexSorting;)V";
+        MethodTypeDesc writeHookDesc = MethodTypeDesc.ofDescriptor(
+            "(Lcom/mojang/blaze3d/vertex/CompactVectorArray;"
+                + "Lcom/mojang/renderpearl/api/pipeline/IndexType;"
+                + "Ljava/nio/ByteBuffer;"
+                + "Lcom/mojang/blaze3d/vertex/VertexSorting;)Z"
+        );
+        boolean[] matched = new boolean[2];
+        byte[] out = cf.transformClass(model, (cb, ce) -> {
+            if (ce instanceof MethodModel mm && mm.code().isPresent()) {
+                String name = mm.methodName().stringValue();
+                String desc = mm.methodType().stringValue();
+                if ("buildSortedIndexBuffer".equals(name) && buildDesc.equals(desc)) {
+                    matched[0] = true;
+                    cb.transformMethod(mm, MethodTransform.transformingCode(new CodeTransform() {
+                        @Override
+                        public void atStart(CodeBuilder code) {
+                            Label fallback = code.newLabel();
+                            code.aload(0);
+                            code.getfield(cdSelf, "centroids", cdCentroids);
+                            code.aload(0);
+                            code.getfield(cdSelf, "indexType", cdIndexType);
+                            code.aload(1);
+                            code.aload(2);
+                            code.invokestatic(CD_TRANSLUCENT_SORT, "tryBuildSortedIndexBuffer", buildHookDesc);
+                            code.dup();
+                            code.getstatic(CD_TRANSLUCENT_SORT, "UNHANDLED", ConstantDescs.CD_Object);
+                            code.if_acmpeq(fallback);
+                            code.checkcast(cdResult);
+                            code.areturn();
+                            code.labelBinding(fallback);
+                            code.pop();
+                        }
+
+                        @Override
+                        public void accept(CodeBuilder code, CodeElement el) {
+                            code.with(el);
+                        }
+                    }));
+                    return;
+                }
+                if ("writeSortedIndexBuffer".equals(name) && writeDesc.equals(desc)) {
+                    matched[1] = true;
+                    cb.transformMethod(mm, MethodTransform.transformingCode(new CodeTransform() {
+                        @Override
+                        public void atStart(CodeBuilder code) {
+                            Label fallback = code.newLabel();
+                            code.aload(0);
+                            code.getfield(cdSelf, "centroids", cdCentroids);
+                            code.aload(0);
+                            code.getfield(cdSelf, "indexType", cdIndexType);
+                            code.aload(1);
+                            code.aload(2);
+                            code.invokestatic(CD_TRANSLUCENT_SORT, "tryWriteSortedIndexBuffer", writeHookDesc);
+                            code.ifeq(fallback);
+                            code.return_();
+                            code.labelBinding(fallback);
+                        }
+
+                        @Override
+                        public void accept(CodeBuilder code, CodeElement el) {
+                            code.with(el);
+                        }
+                    }));
+                    return;
+                }
+            }
+            cb.with(ce);
+        });
+        require(matched[0], CLS_MESH_DATA_SORT_STATE, "buildSortedIndexBuffer");
+        require(matched[1], CLS_MESH_DATA_SORT_STATE, "writeSortedIndexBuffer");
+        return out;
+    }
+
+    private static byte[] patchVertexSorting(ClassFile cf, ClassModel model) {
+        String fffDesc = "(FFF)Lcom/mojang/blaze3d/vertex/VertexSorting;";
+        if (hasMethodInvoke(model, "byDistance", fffDesc, TRANSLUCENT_SORT, "tryCreateByDistance")) {
+            return null;
+        }
+        String vecDesc = "(Lorg/joml/Vector3fc;)Lcom/mojang/blaze3d/vertex/VertexSorting;";
+        String fnDesc = "(Lcom/mojang/blaze3d/vertex/VertexSorting$DistanceFunction;)"
+            + "Lcom/mojang/blaze3d/vertex/VertexSorting;";
+        MethodTypeDesc fffHookDesc = MethodTypeDesc.ofDescriptor(fffDesc);
+        MethodTypeDesc vecHookDesc = MethodTypeDesc.ofDescriptor(vecDesc);
+        MethodTypeDesc fnHookDesc = MethodTypeDesc.ofDescriptor(fnDesc);
+        boolean[] matched = new boolean[3];
+        byte[] out = cf.transformClass(model, (cb, ce) -> {
+            if (ce instanceof MethodModel mm && mm.code().isPresent()
+                && "byDistance".equals(mm.methodName().stringValue())) {
+                String desc = mm.methodType().stringValue();
+                if (fffDesc.equals(desc)) {
+                    matched[0] = true;
+                    cb.transformMethod(mm, MethodTransform.transformingCode(new CodeTransform() {
+                        @Override
+                        public void atStart(CodeBuilder code) {
+                            Label fallback = code.newLabel();
+                            code.fload(0);
+                            code.fload(1);
+                            code.fload(2);
+                            code.invokestatic(CD_TRANSLUCENT_SORT, "tryCreateByDistance", fffHookDesc);
+                            code.dup();
+                            code.ifnull(fallback);
+                            code.areturn();
+                            code.labelBinding(fallback);
+                            code.pop();
+                        }
+
+                        @Override
+                        public void accept(CodeBuilder code, CodeElement el) {
+                            code.with(el);
+                        }
+                    }));
+                    return;
+                }
+                if (vecDesc.equals(desc)) {
+                    matched[1] = true;
+                    cb.transformMethod(mm, MethodTransform.transformingCode(new CodeTransform() {
+                        @Override
+                        public void atStart(CodeBuilder code) {
+                            Label fallback = code.newLabel();
+                            code.aload(0);
+                            code.invokestatic(CD_TRANSLUCENT_SORT, "tryCreateByDistance", vecHookDesc);
+                            code.dup();
+                            code.ifnull(fallback);
+                            code.areturn();
+                            code.labelBinding(fallback);
+                            code.pop();
+                        }
+
+                        @Override
+                        public void accept(CodeBuilder code, CodeElement el) {
+                            code.with(el);
+                        }
+                    }));
+                    return;
+                }
+                if (fnDesc.equals(desc)) {
+                    matched[2] = true;
+                    cb.transformMethod(mm, MethodTransform.transformingCode(new CodeTransform() {
+                        @Override
+                        public void atStart(CodeBuilder code) {
+                            Label fallback = code.newLabel();
+                            code.aload(0);
+                            code.invokestatic(CD_TRANSLUCENT_SORT, "tryCreateByFunction", fnHookDesc);
+                            code.dup();
+                            code.ifnull(fallback);
+                            code.areturn();
+                            code.labelBinding(fallback);
+                            code.pop();
+                        }
+
+                        @Override
+                        public void accept(CodeBuilder code, CodeElement el) {
+                            code.with(el);
+                        }
+                    }));
+                    return;
+                }
+            }
+            cb.with(ce);
+        });
+        require(matched[0], CLS_VERTEX_SORTING, "byDistance(FFF)");
+        require(matched[1], CLS_VERTEX_SORTING, "byDistance(Vector3fc)");
+        require(matched[2], CLS_VERTEX_SORTING, "byDistance(DistanceFunction)");
+        return out;
+    }
+
+    private static byte[] patchCompactVectorArray(ClassFile cf, ClassModel model) {
+        require(hasInstanceField(model, "contents", "[F"),
+            CLS_COMPACT_VECTOR_ARRAY, "field contents");
+        if (hasInterface(model, "com/marrow/hostcore/Mc264TerrainHooks$CompactVectorAccess")) {
+            return null;
+        }
+        ClassDesc cdSelf = ClassDesc.ofInternalName(CLS_COMPACT_VECTOR_ARRAY);
+        ClassDesc cdFloatArr = ClassDesc.ofDescriptor("[F");
+        boolean[] sawIfaces = { false };
+        return cf.transformClass(model, new ClassTransform() {
+            @Override
+            public void accept(ClassBuilder cb, ClassElement ce) {
+                if (ce instanceof Interfaces inf) {
+                    sawIfaces[0] = true;
+                    emitInterfacesWith(cb, inf, CD_COMPACT_VECTOR_ACCESS);
+                    return;
+                }
+                cb.with(ce);
+            }
+
+            @Override
+            public void atEnd(ClassBuilder cb) {
+                if (!sawIfaces[0]) {
+                    cb.withInterfaceSymbols(CD_COMPACT_VECTOR_ACCESS);
+                }
+                cb.withMethodBody(
+                    "marrow$contents",
+                    MethodTypeDesc.of(cdFloatArr),
+                    ClassFile.ACC_PUBLIC,
+                    code -> {
+                        code.aload(0);
+                        code.getfield(cdSelf, "contents", cdFloatArr);
+                        code.areturn();
+                    }
+                );
+            }
+        });
     }
 
     private static byte[] patchSectionCompiler(ClassFile cf, ClassModel model) {

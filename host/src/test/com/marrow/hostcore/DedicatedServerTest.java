@@ -50,6 +50,7 @@ public final class DedicatedServerTest {
     private static final Set<String> CLIENT_ONLY_ADAPTER_CLASSES = Set.of(
         "AnimatedSpriteAccel",
         "ClientArrivalAccel",
+        "TranslucentSortAccel",
         "CreativeTabPages",
         "EntityCullBridge",
         "HudCacheBridge",

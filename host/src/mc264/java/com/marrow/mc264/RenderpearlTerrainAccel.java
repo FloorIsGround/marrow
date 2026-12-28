@@ -254,6 +254,9 @@ public final class RenderpearlTerrainAccel {
     public static final boolean DISABLE_SW_OCC_GATE = DISABLED.contains("sw_occ_gate") || DISABLED.contains("all");
     /** Ablation flag: {@code mapped_staging}. */
     public static final boolean DISABLE_MAPPED_STAGING = DISABLED.contains("mapped_staging") || DISABLED.contains("all");
+    /** Ablation flag: {@code fast_translucent_sort}. */
+    public static final boolean DISABLE_FAST_TRANSLUCENT_SORT =
+        DISABLED.contains("fast_translucent_sort") || DISABLED.contains("all");
 
     /** Monotonic epoch bumped whenever {@code LevelRenderer.visibleSections} is modified. */
     public static volatile long visibleSectionsEpoch = 1L;
@@ -677,7 +680,7 @@ public final class RenderpearlTerrainAccel {
             STAT_COMPACT_QUADS_WRITTEN.get(), STAT_COMPACT_QUADS_CLAMPED.get(), lightHitPct,
             statLastVertexHeapBytes >>> 20, statLastIndexHeapBytes >>> 20, statLastStagingBytes >>> 20,
             Math.max(visibleAnimatedSprites.length, statPeakAnimSprites), DISABLED
-        ) + mappedStagingStatsSummary() + ClientArrivalAccel.statsSummary();
+        ) + mappedStagingStatsSummary() + ClientArrivalAccel.statsSummary() + TranslucentSortAccel.statsSummary();
     }
 
     private static String mappedStagingStatsSummary() {
@@ -4582,7 +4585,8 @@ public final class RenderpearlTerrainAccel {
 
     /**
      * Hook at the head of {@code MeshData.decodeQuadCentroidsFromPerFaceData} so translucent
-     * quad sorting reads 64-byte compact {@link BakedQuad} records when active.
+     * quad sorting reads 64-byte compact {@link BakedQuad} records when active, and uses the
+     * fast direct-memory LUT path for vanilla layouts when {@code fast_translucent_sort} is enabled.
      */
     public static boolean tryDecodeCompactQuadCentroids(
         ByteBuffer buf,
@@ -4601,30 +4605,9 @@ public final class RenderpearlTerrainAccel {
             ctx.hasLastBuiltCompact = false;
         }
         if (!compact) {
-            return false;
+            return TranslucentSortAccel.tryDecodeVanillaQuadCentroids(buf, vertexCount, layer, out, outOffset);
         }
-        int faceCount = vertexCount >>> 2;
-        int faceSize = layer.vertexBufferFaceSize();
-        long faceBase = MemoryUtil.memAddress(buf);
-        long bakedBase = faceBase + (long) faceCount * faceSize;
-        for (int i = 0; i < faceCount; i++) {
-            long fp = faceBase + (long) i * faceSize;
-            int posPacked = MemoryUtil.memGetInt(fp);
-            int bqIdx = MemoryUtil.memGetInt(fp + 20L);
-            float ox = SectionBufferBuilder.unpackPositionChannel(posPacked);
-            float oy = SectionBufferBuilder.unpackPositionChannel(posPacked >> 8);
-            float oz = SectionBufferBuilder.unpackPositionChannel(posPacked >> 16);
-            long qp = bakedBase + (long) bqIdx * COMPACT_BAKED_QUAD_BYTES;
-            long c0 = MemoryUtil.memGetLong(qp);
-            long c2 = MemoryUtil.memGetLong(qp + 32L);
-            float x0 = unpackCompactCoord((int) c0) + ox;
-            float y0 = unpackCompactCoord((int) (c0 >>> 21)) + oy;
-            float z0 = unpackCompactCoord((int) (c0 >>> 42)) + oz;
-            float x2 = unpackCompactCoord((int) c2) + ox;
-            float y2 = unpackCompactCoord((int) (c2 >>> 21)) + oy;
-            float z2 = unpackCompactCoord((int) (c2 >>> 42)) + oz;
-            out.set(outOffset + i, (x0 + x2) * 0.5f, (y0 + y2) * 0.5f, (z0 + z2) * 0.5f);
-        }
+        TranslucentSortAccel.decodeCompactQuadCentroids(buf, vertexCount, layer, out, outOffset);
         return true;
     }
 
