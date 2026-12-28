@@ -41,6 +41,7 @@ public final class RenderAccelState {
 
     // Per-feature ablation kill-switches, parsed once from -Dmarrow.accel.disable=...
     public static final boolean DISABLE_BARRIERS;
+    public static final boolean DISABLE_COPY_SRC_TRACK;
     public static final boolean DISABLE_FB_CACHE;
     public static final boolean DISABLE_BV_CACHE;
     public static final boolean DISABLE_PERSIST_MAP;
@@ -94,6 +95,17 @@ public final class RenderAccelState {
     // Lightweight counters (updated on the single Render thread).
     public static long barriersSkipped;
     public static long barriersEmitted;
+    public static long copyReadBarriersSkipped;
+    // Per-site barrier counts (updated only when STATS is true).
+    public static long barriersEmitEnd;
+    public static long barriersEmitGfx;
+    public static long barriersEmitBufWrite;
+    public static long barriersEmitBufCopy;
+    public static long barriersEmitClear;
+    public static long barriersEmitTexWrite;
+    public static long barriersEmitBufToTex;
+    public static long barriersEmitTexToBuf;
+    public static long barriersEmitTexToTex;
     public static long fbCacheHits;
     public static long fbCacheMisses;
     public static long bvCacheHits;
@@ -136,6 +148,7 @@ public final class RenderAccelState {
         Set<String> disabled = parseDisableSet(System.getProperty("marrow.accel.disable", ""));
         boolean all = disabled.contains("all");
         DISABLE_BARRIERS = all || disabled.contains("barriers");
+        DISABLE_COPY_SRC_TRACK = all || disabled.contains("copy_src_track");
         DISABLE_FB_CACHE = all || disabled.contains("fb_cache");
         DISABLE_BV_CACHE = all || disabled.contains("bv_cache");
         DISABLE_PERSIST_MAP = all || disabled.contains("persist_map");
@@ -339,7 +352,19 @@ public final class RenderAccelState {
             + " unifiedLayouts=" + unifiedLayoutsActive
             + " pipeCache=" + pipelineCacheActive
             + "(" + pipelineCacheLoadedBytes + "->" + pipelineCacheSavedBytes + "B)"
-            + " barriers(skip=" + barriersSkipped + ",emit=" + barriersEmitted + ")"
+            + " barriers(skip=" + barriersSkipped + ",emit=" + barriersEmitted
+            + ",copyReadSkip=" + copyReadBarriersSkipped + ")"
+            + (STATS
+                ? " barrierSites(end=" + barriersEmitEnd
+                    + ",gfx=" + barriersEmitGfx
+                    + ",bufW=" + barriersEmitBufWrite
+                    + ",bufC=" + barriersEmitBufCopy
+                    + ",clr=" + barriersEmitClear
+                    + ",texW=" + barriersEmitTexWrite
+                    + ",b2t=" + barriersEmitBufToTex
+                    + ",t2b=" + barriersEmitTexToBuf
+                    + ",t2t=" + barriersEmitTexToTex + ")"
+                : "")
             + " fb(hit=" + fbCacheHits + ",miss=" + fbCacheMisses + ")"
             + " bv(hit=" + bvCacheHits + ",miss=" + bvCacheMisses + ")"
             + " map(hit=" + persistMapHits + ",miss=" + persistMapMisses + ")"

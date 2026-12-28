@@ -162,6 +162,23 @@ public final class RenderpearlVulkanAccel {
     private static int dirtyBufCount;
     private static boolean dirtyBufOverflow;
 
+    // Disjoint-range tracking for pending copy-source reads (P_BUF_COPY_R WAR checks).
+    private static final int MAX_DIRTY_COPY_SRC = 64;
+    private static final long[] dirtyCopySrcBuf = new long[MAX_DIRTY_COPY_SRC];
+    private static final long[] dirtyCopySrcStart = new long[MAX_DIRTY_COPY_SRC];
+    private static final long[] dirtyCopySrcEnd = new long[MAX_DIRTY_COPY_SRC];
+    private static int dirtyCopySrcCount;
+    private static boolean dirtyCopySrcOverflow;
+
+    // Package-private test hooks (always null / false in production).
+    @FunctionalInterface
+    interface BarrierSink {
+        void onBarrier(long srcStage, long srcAccess, long dstStage, long dstAccess);
+    }
+
+    static BarrierSink testBarrierSink;
+    static boolean testDisableCopySrcTrack;
+
     // Distinct-image tracking (separate for COPY and CLEAR) for coalescing consecutive ops.
     private static final int MAX_DIRTY_IMGS = 32;
     private static final long[] dirtyCopyImgHandle = new long[MAX_DIRTY_IMGS];
@@ -175,6 +192,21 @@ public final class RenderpearlVulkanAccel {
         return RenderAccelState.stateDedup && !RenderAccelState.DISABLE_BARRIERS;
     }
 
+    private static boolean copySrcTrackEnabled() {
+        return !RenderAccelState.DISABLE_COPY_SRC_TRACK && !testDisableCopySrcTrack;
+    }
+
+    private static void clearDirtyCopySrc() {
+        dirtyCopySrcCount = 0;
+        dirtyCopySrcOverflow = false;
+    }
+
+    static void resetBarrierStateForTest() {
+        resetBarrierState();
+        activePassHasColor = true;
+        activePassHasDepth = true;
+    }
+
     private static void resetBarrierState() {
         needCopy = 0;
         needClear = 0;
@@ -183,6 +215,7 @@ public final class RenderpearlVulkanAccel {
         needHostRead = false;
         dirtyBufCount = 0;
         dirtyBufOverflow = false;
+        clearDirtyCopySrc();
         dirtyCopyImgCount = 0;
         dirtyCopyImgOverflow = false;
         dirtyClearImgCount = 0;
@@ -229,7 +262,16 @@ public final class RenderpearlVulkanAccel {
     private static void emitBarrier(
         VkCommandBuffer cmdBuf, long srcStage, long srcAccess, long dstStage, long dstAccess
     ) {
-        if (cmdBuf == null || srcStage == 0L || dstStage == 0L) {
+        if (srcStage == 0L || dstStage == 0L) {
+            return;
+        }
+        BarrierSink sink = testBarrierSink;
+        if (sink != null) {
+            sink.onBarrier(srcStage, srcAccess, dstStage, dstAccess);
+            RenderAccelState.barriersEmitted++;
+            return;
+        }
+        if (cmdBuf == null) {
             return;
         }
         try (MemoryStack stack = MemoryStack.stackPush()) {
@@ -269,6 +311,32 @@ public final class RenderpearlVulkanAccel {
         dirtyBufHandle[idx] = handle;
         dirtyBufStart[idx] = start;
         dirtyBufEnd[idx] = end;
+    }
+
+    private static boolean overlapsDirtyCopySrc(long handle, long start, long end) {
+        if (dirtyCopySrcOverflow) {
+            return true;
+        }
+        for (int i = 0; i < dirtyCopySrcCount; i++) {
+            if (dirtyCopySrcBuf[i] == handle && start < dirtyCopySrcEnd[i] && end > dirtyCopySrcStart[i]) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void recordDirtyCopySrc(long handle, long start, long end) {
+        if (dirtyCopySrcOverflow) {
+            return;
+        }
+        if (handle == 0L || dirtyCopySrcCount >= MAX_DIRTY_COPY_SRC) {
+            dirtyCopySrcOverflow = true;
+            return;
+        }
+        int idx = dirtyCopySrcCount++;
+        dirtyCopySrcBuf[idx] = handle;
+        dirtyCopySrcStart[idx] = start;
+        dirtyCopySrcEnd[idx] = end;
     }
 
     private static boolean containsImg(long[] arr, int count, boolean overflow, long handle) {
@@ -339,10 +407,16 @@ public final class RenderpearlVulkanAccel {
 
     /** {@code HEAD} on {@code VulkanCommandEncoder.endCommandBuffer()}. */
     public static void onBeforeEndCommandBuffer(VkCommandBuffer cmdBuf, VulkanRenderPass currentPass) {
+        onBeforeEndCommandBufferInternal(cmdBuf, cmdBuf != null, currentPass);
+    }
+
+    static void onBeforeEndCommandBufferInternal(
+        VkCommandBuffer cmdBuf, boolean hasCmdBuf, VulkanRenderPass currentPass
+    ) {
         if (currentPass != null) {
             return;
         }
-        if (cmdBuf != null && needEnd != 0) {
+        if (hasCmdBuf && needEnd != 0) {
             long srcStage = srcStageFor(needEnd);
             long srcAccess = srcAccessFor(needEnd);
             long dstStage = KHRSynchronization2.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT_KHR;
@@ -353,6 +427,9 @@ public final class RenderpearlVulkanAccel {
                 dstAccess |= KHRSynchronization2.VK_ACCESS_2_HOST_READ_BIT_KHR;
             }
             emitBarrier(cmdBuf, srcStage, srcAccess, dstStage, dstAccess);
+            if (RenderAccelState.STATS) {
+                RenderAccelState.barriersEmitEnd++;
+            }
         }
         if (needEnd != 0 || needGfx != 0 || needCopy != 0 || needClear != 0 || needHostRead) {
             resetBarrierState();
@@ -427,16 +504,22 @@ public final class RenderpearlVulkanAccel {
 
     /** {@code HEAD} on {@code VulkanCommandEncoder.createRenderPass(RenderPassDescriptor)}. */
     public static void onBeforeCreateRenderPass(VkCommandBuffer cmdBuf, RenderPassDescriptor desc) {
+        onBeforeCreateRenderPassInternal(cmdBuf, cmdBuf != null, desc);
+    }
+
+    static void onBeforeCreateRenderPassInternal(
+        VkCommandBuffer cmdBuf, boolean hasCmdBuf, RenderPassDescriptor desc
+    ) {
         if (!barriersEnabled()) {
             activePassHasColor = true;
             activePassHasDepth = true;
             return;
         }
-        if (cmdBuf == null && needEnd != 0) {
+        if (!hasCmdBuf && needEnd != 0) {
             resetBarrierState();
         }
         int mask = needGfx;
-        if (mask != 0 && cmdBuf != null) {
+        if (mask != 0 && hasCmdBuf) {
             long srcStage = srcStageFor(mask);
             long srcAccess = srcAccessFor(mask);
             long dstStage = 0L;
@@ -451,8 +534,16 @@ public final class RenderpearlVulkanAccel {
             }
             if (dstStage != 0L) {
                 emitBarrier(cmdBuf, srcStage, srcAccess, dstStage, dstAccess);
+                if (RenderAccelState.STATS) {
+                    RenderAccelState.barriersEmitGfx++;
+                }
             }
             needGfx = 0;
+        }
+        if (desc == null) {
+            activePassHasColor = true;
+            activePassHasDepth = true;
+            return;
         }
         boolean hasColor = false;
         boolean hasDepth = false;
@@ -496,31 +587,57 @@ public final class RenderpearlVulkanAccel {
 
     /** {@code HEAD} on {@code VulkanCommandEncoder.writeToBuffer}. */
     public static void onBeforeWriteToBuffer(VkCommandBuffer cmdBuf, GpuBufferSlice dst, ByteBuffer data) {
+        onBeforeWriteToBufferInternal(cmdBuf, cmdBuf != null, dst, data);
+    }
+
+    static void onBeforeWriteToBufferInternal(
+        VkCommandBuffer cmdBuf, boolean hasCmdBuf, GpuBufferSlice dst, ByteBuffer data
+    ) {
         if (!barriersEnabled() || dst == null || data == null) {
             return;
         }
-        if (cmdBuf == null && needEnd != 0) {
+        if (!hasCmdBuf && needEnd != 0) {
             resetBarrierState();
         }
         long dstBuf = vkBufOf(dst.buffer());
         long dstStart = dst.offset();
         long dstEnd = safeEnd(dstStart, data.remaining());
-        int flushMask = needCopy & (P_RP_BUF_R | P_BUF_COPY_R);
+        int flushMask = needCopy & P_RP_BUF_R;
+        boolean skippedCopyRead = false;
+        if ((needCopy & P_BUF_COPY_R) != 0) {
+            if (!copySrcTrackEnabled() || dstBuf == 0L || overlapsDirtyCopySrc(dstBuf, dstStart, dstEnd)) {
+                flushMask |= P_BUF_COPY_R;
+            } else {
+                skippedCopyRead = true;
+            }
+        }
         if ((needCopy & P_BUF_COPY_W) != 0 && (dstBuf == 0L || overlapsDirtyBuf(dstBuf, dstStart, dstEnd))) {
             flushMask |= P_BUF_COPY_W;
         }
-        if (flushMask != 0 && cmdBuf != null) {
+        if ((flushMask & P_BUF_COPY_W) != 0 && (needCopy & P_BUF_COPY_R) != 0) {
+            // Emitting COPY -> COPY already satisfies prior copy-read WAR dependencies.
+            flushMask |= P_BUF_COPY_R;
+        }
+        if (flushMask != 0 && hasCmdBuf) {
             emitBarrier(
                 cmdBuf,
                 srcStageFor(flushMask),
                 srcAccessFor(flushMask),
                 KHRSynchronization2.VK_PIPELINE_STAGE_2_COPY_BIT_KHR,
                 KHRSynchronization2.VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR);
+            if (RenderAccelState.STATS) {
+                RenderAccelState.barriersEmitBufWrite++;
+            }
             needCopy &= ~flushMask;
             if ((flushMask & P_BUF_COPY_W) != 0) {
                 dirtyBufCount = 0;
                 dirtyBufOverflow = false;
             }
+            if ((flushMask & P_BUF_COPY_R) != 0) {
+                clearDirtyCopySrc();
+            }
+        } else if (skippedCopyRead && flushMask == 0 && hasCmdBuf) {
+            RenderAccelState.copyReadBarriersSkipped++;
         }
         if (dstBuf == 0L) {
             dirtyBufOverflow = true;
@@ -534,10 +651,16 @@ public final class RenderpearlVulkanAccel {
 
     /** {@code HEAD} on {@code VulkanCommandEncoder.copyToBuffer}. */
     public static void onBeforeCopyToBuffer(VkCommandBuffer cmdBuf, GpuBufferSlice src, GpuBufferSlice dst) {
+        onBeforeCopyToBufferInternal(cmdBuf, cmdBuf != null, src, dst);
+    }
+
+    static void onBeforeCopyToBufferInternal(
+        VkCommandBuffer cmdBuf, boolean hasCmdBuf, GpuBufferSlice src, GpuBufferSlice dst
+    ) {
         if (!barriersEnabled() || src == null || dst == null) {
             return;
         }
-        if (cmdBuf == null && needEnd != 0) {
+        if (!hasCmdBuf && needEnd != 0) {
             resetBarrierState();
         }
         long srcBuf = vkBufOf(src.buffer());
@@ -547,14 +670,26 @@ public final class RenderpearlVulkanAccel {
         long dstStart = dst.offset();
         long dstEnd = safeEnd(dstStart, src.length());
 
-        int flushMask = needCopy & (P_RP_BUF_R | P_BUF_COPY_R);
+        int flushMask = needCopy & P_RP_BUF_R;
+        boolean skippedCopyRead = false;
+        if ((needCopy & P_BUF_COPY_R) != 0) {
+            if (!copySrcTrackEnabled() || dstBuf == 0L || overlapsDirtyCopySrc(dstBuf, dstStart, dstEnd)) {
+                flushMask |= P_BUF_COPY_R;
+            } else {
+                skippedCopyRead = true;
+            }
+        }
         if ((needCopy & P_BUF_COPY_W) != 0
             && (srcBuf == 0L || dstBuf == 0L
                 || overlapsDirtyBuf(srcBuf, srcStart, srcEnd)
                 || overlapsDirtyBuf(dstBuf, dstStart, dstEnd))) {
             flushMask |= P_BUF_COPY_W;
         }
-        if (flushMask != 0 && cmdBuf != null) {
+        if ((flushMask & P_BUF_COPY_W) != 0 && (needCopy & P_BUF_COPY_R) != 0) {
+            // Emitting COPY -> COPY already satisfies prior copy-read WAR dependencies.
+            flushMask |= P_BUF_COPY_R;
+        }
+        if (flushMask != 0 && hasCmdBuf) {
             emitBarrier(
                 cmdBuf,
                 srcStageFor(flushMask),
@@ -562,16 +697,29 @@ public final class RenderpearlVulkanAccel {
                 KHRSynchronization2.VK_PIPELINE_STAGE_2_COPY_BIT_KHR,
                 KHRSynchronization2.VK_ACCESS_2_TRANSFER_READ_BIT_KHR
                     | KHRSynchronization2.VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR);
+            if (RenderAccelState.STATS) {
+                RenderAccelState.barriersEmitBufCopy++;
+            }
             needCopy &= ~flushMask;
             if ((flushMask & P_BUF_COPY_W) != 0) {
                 dirtyBufCount = 0;
                 dirtyBufOverflow = false;
             }
+            if ((flushMask & P_BUF_COPY_R) != 0) {
+                clearDirtyCopySrc();
+            }
+        } else if (skippedCopyRead && flushMask == 0 && hasCmdBuf) {
+            RenderAccelState.copyReadBarriersSkipped++;
         }
         if (dstBuf == 0L) {
             dirtyBufOverflow = true;
         } else {
             recordDirtyBuf(dstBuf, dstStart, dstEnd);
+        }
+        if (srcBuf == 0L) {
+            dirtyCopySrcOverflow = true;
+        } else {
+            recordDirtyCopySrc(srcBuf, srcStart, srcEnd);
         }
         needCopy |= (P_BUF_COPY_W | P_BUF_COPY_R);
         needGfx |= P_BUF_COPY_W;
@@ -609,6 +757,9 @@ public final class RenderpearlVulkanAccel {
                 srcAccessFor(flushMask),
                 KHRSynchronization2.VK_PIPELINE_STAGE_2_CLEAR_BIT_KHR,
                 KHRSynchronization2.VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR);
+            if (RenderAccelState.STATS) {
+                RenderAccelState.barriersEmitClear++;
+            }
             needClear &= ~flushMask;
             if ((flushMask & P_IMG_CLEAR_W) != 0) {
                 dirtyClearImgCount = 0;
@@ -648,6 +799,9 @@ public final class RenderpearlVulkanAccel {
                 srcAccessFor(flushMask),
                 KHRSynchronization2.VK_PIPELINE_STAGE_2_COPY_BIT_KHR,
                 KHRSynchronization2.VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR);
+            if (RenderAccelState.STATS) {
+                RenderAccelState.barriersEmitTexWrite++;
+            }
             needCopy &= ~flushMask;
             if ((flushMask & P_IMG_COPY_W) != 0) {
                 dirtyCopyImgCount = 0;
@@ -663,10 +817,16 @@ public final class RenderpearlVulkanAccel {
 
     /** {@code HEAD} on {@code copyBufferToTexture}. */
     public static void onBeforeCopyBufferToTexture(VkCommandBuffer cmdBuf, GpuBufferSlice src, GpuTexture dst) {
+        onBeforeCopyBufferToTextureInternal(cmdBuf, cmdBuf != null, src, dst);
+    }
+
+    static void onBeforeCopyBufferToTextureInternal(
+        VkCommandBuffer cmdBuf, boolean hasCmdBuf, GpuBufferSlice src, GpuTexture dst
+    ) {
         if (!barriersEnabled()) {
             return;
         }
-        if (cmdBuf == null && needEnd != 0) {
+        if (!hasCmdBuf && needEnd != 0) {
             resetBarrierState();
         }
         long srcBuf = src != null ? vkBufOf(src.buffer()) : 0L;
@@ -681,7 +841,7 @@ public final class RenderpearlVulkanAccel {
         if ((needCopy & P_BUF_COPY_W) != 0 && (srcBuf == 0L || overlapsDirtyBuf(srcBuf, srcStart, srcEnd))) {
             flushMask |= P_BUF_COPY_W;
         }
-        if (flushMask != 0 && cmdBuf != null) {
+        if (flushMask != 0 && hasCmdBuf) {
             emitBarrier(
                 cmdBuf,
                 srcStageFor(flushMask),
@@ -689,6 +849,9 @@ public final class RenderpearlVulkanAccel {
                 KHRSynchronization2.VK_PIPELINE_STAGE_2_COPY_BIT_KHR,
                 KHRSynchronization2.VK_ACCESS_2_TRANSFER_READ_BIT_KHR
                     | KHRSynchronization2.VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR);
+            if (RenderAccelState.STATS) {
+                RenderAccelState.barriersEmitBufToTex++;
+            }
             needCopy &= ~flushMask;
             if ((flushMask & P_BUF_COPY_W) != 0) {
                 dirtyBufCount = 0;
@@ -700,6 +863,11 @@ public final class RenderpearlVulkanAccel {
             }
         }
         if (dstImg == 0L) dirtyCopyImgOverflow = true; else recordDirtyCopyImg(dstImg);
+        if (srcBuf == 0L) {
+            dirtyCopySrcOverflow = true;
+        } else {
+            recordDirtyCopySrc(srcBuf, srcStart, srcEnd);
+        }
         needCopy |= (P_IMG_COPY_W | P_BUF_COPY_R);
         needClear |= P_IMG_COPY_W;
         needGfx |= P_IMG_COPY_W;
@@ -708,14 +876,20 @@ public final class RenderpearlVulkanAccel {
 
     /** {@code HEAD} on {@code copyTextureToBuffer}. */
     public static void onBeforeCopyTextureToBuffer(VkCommandBuffer cmdBuf, GpuTexture src, GpuBuffer dst) {
+        onBeforeCopyTextureToBufferInternal(cmdBuf, cmdBuf != null, src, dst);
+    }
+
+    static void onBeforeCopyTextureToBufferInternal(
+        VkCommandBuffer cmdBuf, boolean hasCmdBuf, GpuTexture src, GpuBuffer dst
+    ) {
         if (!barriersEnabled()) {
             return;
         }
-        if (cmdBuf == null && needEnd != 0) {
+        if (!hasCmdBuf && needEnd != 0) {
             resetBarrierState();
         }
         int flushMask = needCopy & (P_IMG_ALL | P_BUF_ALL);
-        if (flushMask != 0 && cmdBuf != null) {
+        if (flushMask != 0 && hasCmdBuf) {
             emitBarrier(
                 cmdBuf,
                 srcStageFor(flushMask),
@@ -723,9 +897,13 @@ public final class RenderpearlVulkanAccel {
                 KHRSynchronization2.VK_PIPELINE_STAGE_2_COPY_BIT_KHR,
                 KHRSynchronization2.VK_ACCESS_2_TRANSFER_READ_BIT_KHR
                     | KHRSynchronization2.VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR);
+            if (RenderAccelState.STATS) {
+                RenderAccelState.barriersEmitTexToBuf++;
+            }
             needCopy &= ~flushMask;
             dirtyBufCount = 0;
             dirtyBufOverflow = false;
+            clearDirtyCopySrc();
             dirtyCopyImgCount = 0;
             dirtyCopyImgOverflow = false;
         }
@@ -759,6 +937,9 @@ public final class RenderpearlVulkanAccel {
                 KHRSynchronization2.VK_PIPELINE_STAGE_2_COPY_BIT_KHR,
                 KHRSynchronization2.VK_ACCESS_2_TRANSFER_READ_BIT_KHR
                     | KHRSynchronization2.VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR);
+            if (RenderAccelState.STATS) {
+                RenderAccelState.barriersEmitTexToTex++;
+            }
             needCopy &= ~flushMask;
             dirtyCopyImgCount = 0;
             dirtyCopyImgOverflow = false;
