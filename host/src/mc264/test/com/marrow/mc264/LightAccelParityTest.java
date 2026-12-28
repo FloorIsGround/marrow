@@ -23,6 +23,10 @@ import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.lang.reflect.Field;
+import com.marrow.hostcore.Mc264WorldgenAccelHooks.PackBridge;
+import net.minecraft.util.BitStorage;
+import net.minecraft.util.SimpleBitStorage;
+import net.minecraft.world.level.chunk.PalettedContainer;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -371,6 +375,8 @@ public final class LightAccelParityTest {
 
             boolean prevEnabled = LightAccelState.lightAccel;
             try {
+                testSkyFillFromParity(factory);
+                testFaceOcclusionCacheParity();
                 BlockPos.MutableBlockPos mp = new BlockPos.MutableBlockPos();
                 int[] probeYs = { 320, 319, 251, 240, 128, 65, 64, 17, 16, 0, -48, -63, -64 };
                 for (int x = 0; x < 16; x++) {
@@ -420,6 +426,146 @@ public final class LightAccelParityTest {
                 return agentAttached;
             } finally {
                 LightAccelState.lightAccel = prevEnabled;
+            }
+        }
+
+        private record TestPack(Object palette, BitStorage storage) implements PackBridge {
+            @Override public void marrow$readPackData(Object[] out) {
+                out[0] = palette;
+                out[1] = storage;
+            }
+            @Override public int marrow$bitsInStorage(Object strategy, int size) {
+                throw new AssertionError();
+            }
+        }
+
+        private static Object readField(Object obj, String name) throws ReflectiveOperationException {
+            Field field = obj.getClass().getDeclaredField(name);
+            field.setAccessible(true);
+            return field.get(obj);
+        }
+
+        private static void compareSkyFill(ProtoChunk chunk, int expectedBits) throws ReflectiveOperationException {
+            LightAccelState.lightAccel = false;
+            ChunkSkyLightSources sources = new ChunkSkyLightSources(OVERWORLD_HEIGHT);
+            sources.fillFrom(chunk);
+            BitStorage vanilla = (BitStorage) readField(sources, "heightmap");
+            int highest = chunk.getHighestFilledSectionIndex();
+            PackBridge[] packed = new PackBridge[chunk.getSections().length];
+            for (int i = 0; i <= highest; i++) {
+                Object data = readField(chunk.getSection(i).getStates(), "data");
+                BitStorage storage = (BitStorage) readField(data, "storage");
+                packed[i] = new TestPack(readField(data, "palette"), storage);
+                if (i == highest) check(storage.getBits() == expectedBits,
+                    "expected " + expectedBits + " bits, got " + storage.getBits());
+            }
+            SimpleBitStorage actual = new SimpleBitStorage(vanilla.getBits(), 256);
+            check(!LightAccelRuntime.fillSkyLightSources(MIN_Y - 1, actual, chunk), "disabled fill declines");
+            LightAccelState.lightAccel = true;
+            for (int mode = 0; mode < 3; mode++) {
+                for (int col = 0; col < 256; col++) actual.set(col, 511);
+                boolean handled = mode == 0 ? LightAccelRuntime.fillSkyLightSources(MIN_Y - 1, actual, chunk)
+                    : LightAccelRuntime.fillSkyLightSources(MIN_Y - 1, actual, chunk,
+                        mode == 1 ? packed : new PackBridge[packed.length]);
+                Field local = LightAccelRuntime.class.getDeclaredField("SKY_FILL");
+                local.setAccessible(true);
+                Object scratch = ((ThreadLocal<?>) local.get(null)).get();
+                for (String name : new String[] {"prevComplex", "packPair", "down", "up"}) {
+                    Object[] slots = (Object[]) readField(scratch, name);
+                    check(java.util.Arrays.stream(slots).allMatch(v -> v == null), "retained sky fill " + name);
+                }
+                check(handled, "sky fill handled mode " + mode);
+                for (int col = 0; col < 256; col++) {
+                    check(actual.get(col) == vanilla.get(col), "sky fill mode " + mode + " col " + col
+                        + " expected " + vanilla.get(col) + " got " + actual.get(col));
+                }
+            }
+        }
+
+        private static void testSkyFillFromParity(PalettedContainerFactory factory) throws Exception {
+            ProtoChunk chunk = new ProtoChunk(new ChunkPos(0, 0), UpgradeData.EMPTY, OVERWORLD_HEIGHT, factory, null);
+            compareSkyFill(chunk, -1);
+            BlockState air = Blocks.AIR.defaultBlockState();
+            BlockState glass = Blocks.GLASS.defaultBlockState();
+            BlockState stone = Blocks.STONE.defaultBlockState();
+            BlockState slab = Blocks.STONE_SLAB.defaultBlockState().setValue(SlabBlock.TYPE, SlabType.BOTTOM);
+            BlockState stair = Blocks.STONE_STAIRS.defaultBlockState();
+            Strategy<BlockState> strategy = Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY);
+            for (BlockState state : new BlockState[] {stone, glass, slab, slab.setValue(SlabBlock.TYPE, SlabType.TOP)}) {
+                chunk.getSections()[3] = new LevelChunkSection(new PalettedContainer<>(state, strategy),
+                    chunk.getSection(3).getBiomes());
+                compareSkyFill(chunk, 0);
+            }
+            chunk.getSections()[3] = new LevelChunkSection(factory);
+            chunk.getSection(3).setBlockState(15, 0, 15, slab);
+            compareSkyFill(chunk, 4); // An all-air section below discards the slab's down face.
+            chunk.getSection(2).setBlockState(0, 0, 0, glass);
+            compareSkyFill(chunk, 4); // Transparent non-air section must test that same edge.
+            BlockState[] pool = {
+                air, glass, stone, Blocks.WATER.defaultBlockState(), Blocks.OAK_LEAVES.defaultBlockState(),
+                slab, slab.setValue(SlabBlock.TYPE, SlabType.TOP), stair.setValue(StairBlock.HALF, Half.TOP),
+                stair.setValue(StairBlock.HALF, Half.BOTTOM), Blocks.CARPET.white().defaultBlockState(),
+                Blocks.OAK_TRAPDOOR.defaultBlockState(), Blocks.TORCH.defaultBlockState(),
+                Blocks.DANDELION.defaultBlockState(), Blocks.SHORT_GRASS.defaultBlockState(),
+                Blocks.STAINED_GLASS.red().defaultBlockState(), Blocks.STAINED_GLASS.blue().defaultBlockState(),
+                Blocks.STAINED_GLASS.green().defaultBlockState(), Blocks.STAINED_GLASS.yellow().defaultBlockState(),
+                Blocks.OAK_SLAB.defaultBlockState(), Blocks.BIRCH_STAIRS.defaultBlockState()
+            };
+            Random rng = new Random(2641);
+            for (int trial = 0; trial < 24; trial++) {
+                int top = 4 + rng.nextInt(20);
+                chunk = new ProtoChunk(new ChunkPos(0, 0), UpgradeData.EMPTY, OVERWORLD_HEIGHT, factory, null);
+                for (int idx = top; idx >= 0; idx--) {
+                    if (idx != top && rng.nextInt(4) == 0) continue;
+                    LevelChunkSection sec = chunk.getSection(idx);
+                    int size = ((trial + top - idx) & 1) == 0 ? 11 : pool.length;
+                    for (int j = 0; j < size; j++) sec.setBlockState(j & 15, 0, j >> 4, pool[j]);
+                    for (int j = 0; j < 400; j++) {
+                        sec.setBlockState(rng.nextInt(16), rng.nextInt(16), rng.nextInt(16), pool[rng.nextInt(size)]);
+                    }
+                }
+                compareSkyFill(chunk, trial % 2 == 0 ? 4 : 5);
+            }
+        }
+
+        private static void testFaceOcclusionCacheParity() {
+            LightAccelRuntime.EngineScratch sc = new LightAccelRuntime.EngineScratch();
+            check(sc.occA == null && sc.occB == null && sc.occVal == null,
+                "EngineScratch occlusion cache is lazily allocated");
+            net.minecraft.world.phys.shapes.VoxelShape empty = net.minecraft.world.phys.shapes.Shapes.empty();
+            net.minecraft.world.phys.shapes.VoxelShape block = net.minecraft.world.phys.shapes.Shapes.block();
+            check(sc.faceShapeOccludes(block, empty), "block occludes empty");
+            check(!sc.faceShapeOccludes(empty, empty), "empty does not occlude empty");
+            check(sc.occA == null, "trivial block/empty checks do not allocate cache");
+
+            BlockState botSlab = Blocks.OAK_SLAB.defaultBlockState().setValue(SlabBlock.TYPE, SlabType.BOTTOM);
+            BlockState topSlab = Blocks.OAK_SLAB.defaultBlockState().setValue(SlabBlock.TYPE, SlabType.TOP);
+            BlockState botStair = Blocks.OAK_STAIRS.defaultBlockState().setValue(StairBlock.HALF, Half.BOTTOM);
+            BlockState topStair = Blocks.OAK_STAIRS.defaultBlockState().setValue(StairBlock.HALF, Half.TOP);
+            BlockState[] states = { Blocks.AIR.defaultBlockState(), Blocks.STONE.defaultBlockState(),
+                botSlab, topSlab, botStair, topStair };
+            net.minecraft.world.phys.shapes.VoxelShape[] shapes = new net.minecraft.world.phys.shapes.VoxelShape[states.length * 6];
+            int k = 0;
+            for (BlockState st : states) {
+                for (net.minecraft.core.Direction d : net.minecraft.core.Direction.values()) {
+                    shapes[k++] = net.minecraft.world.level.lighting.LightEngine.getOcclusionShape(st, d);
+                }
+            }
+            for (int pass = 0; pass < 2; pass++) {
+                for (int i = 0; i < shapes.length; i++) {
+                    for (int j = 0; j < shapes.length; j++) {
+                        boolean exp = net.minecraft.world.phys.shapes.Shapes.faceShapeOccludes(shapes[i], shapes[j]);
+                        boolean got = sc.faceShapeOccludes(shapes[i], shapes[j]);
+                        check(got == exp, "faceShapeOccludes parity pass=" + pass + " i=" + i + " j=" + j);
+                    }
+                }
+            }
+            check(sc.occA != null && sc.occUsedMask != 0L, "non-trivial pairs populated occlusion cache");
+            sc.clearCaches();
+            check(sc.occUsedMask == 0L, "clearCaches resets occUsedMask");
+            for (int i = 0; i < sc.occA.length; i++) {
+                check(sc.occA[i] == null && sc.occB[i] == null && sc.occVal[i] == 0,
+                    "clearCaches clears occlusion cache slot " + i);
             }
         }
 
