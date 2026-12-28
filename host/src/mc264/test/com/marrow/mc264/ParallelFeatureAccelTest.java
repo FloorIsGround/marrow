@@ -102,16 +102,34 @@ public final class ParallelFeatureAccelTest {
                 check(started.await(5, TimeUnit.SECONDS), "worker start");
                 var queued = lock.submit(1, 1, () -> 2);
                 check(!lock.awaitIdle(1), "serial fallback entered a busy region");
-                var closing = pool.submit(lock::closeAndDrain);
+                var closing = pool.submit(() -> lock.closeAndDrain());
                 queued.handle((value, error) -> error).get(5, TimeUnit.SECONDS);
                 check(queued.isCancelled() && !closing.isDone(), "shutdown must drain active work");
                 check(lock.submit(10, 10, () -> 3).isCancelled(), "closed lock accepted work");
                 finish.complete(1);
-                closing.get(5, TimeUnit.SECONDS);
+                check(Boolean.TRUE.equals(closing.get(5, TimeUnit.SECONDS)), "shutdown drain result");
                 check(active.get(5, TimeUnit.SECONDS) == 1 && !lock.hasActiveOrWaiting(), "shutdown drain");
             } finally {
                 finish.complete(1);
             }
+        }
+
+        var dropped = new FeatureAccelRuntime.RegionLock(task -> {});
+        var hung = dropped.submit(0, 0, () -> 1);
+        var queuedHung = dropped.submit(1, 1, () -> 2);
+        check(!dropped.closeAndDrain(TimeUnit.MILLISECONDS.toNanos(50)), "bounded closeAndDrain must time out");
+        check(queuedHung.isCancelled() && !hung.isDone(), "bounded closeAndDrain cancelled waiters");
+        check(dropped.submit(10, 10, () -> 3).isCancelled(), "timed-out closed lock accepted work");
+    }
+
+    private static void singleWorkerForkJoinDrain() throws Exception {
+        try (var pool = new ForkJoinPool(1)) {
+            var lock = new FeatureAccelRuntime.RegionLock(pool);
+            pool.submit(() -> {
+                var queued = lock.submit(0, 0, () -> 7);
+                check(lock.awaitIdle(TimeUnit.SECONDS.toNanos(5)), "1-worker FJP drain must compensate");
+                check(queued.isDone() && queued.join() == 7 && !lock.hasActiveOrWaiting(), "1-worker FJP task completed");
+            }).get(5, TimeUnit.SECONDS);
         }
     }
 
@@ -139,6 +157,7 @@ public final class ParallelFeatureAccelTest {
         stress();
         fairness();
         shutdown();
+        singleWorkerForkJoinDrain();
         System.out.println("[ParallelFeatureAccelTest] PASS");
     }
 }
