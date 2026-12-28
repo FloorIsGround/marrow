@@ -2932,7 +2932,6 @@ pub fn validate_chunk_biome_batch_payload(payload: [u8]) -> Option<u32> {
 }
 
 /// Encodes a full `OP_WW_WRITE_CHUNK_BIOMES_BATCH` wire request (`12` B prefix + validated `payload`) into `dst`.
-///
 @budget(max_heap_allocs: 0)
 pub fn encode_write_chunk_biomes_batch_req(
     mut dst: [u8],
@@ -2960,35 +2959,55 @@ pub struct ChunkBiomeBatch {
 }
 
 /// Preallocates room for typical full-height batches.
-pub fn chunk_biome_batch_new() -> ChunkBiomeBatch {
+pub fn ChunkBiomeBatch.new() -> ChunkBiomeBatch {
+    ChunkBiomeBatch.with_capacity(4096u64)
+}
+
+/// Reserves initial payload capacity in bytes.
+pub fn ChunkBiomeBatch.with_capacity(cap_bytes: u64) -> ChunkBiomeBatch {
     let b: ChunkBiomeBatch = ChunkBiomeBatch {
-        buf: Vec.with_capacity<u8>(4096u64), count: 0u16, seen_y: [0i32; 256],
+        buf: Vec.with_capacity<u8>(cap_bytes), count: 0u16, seen_y: [0i32; 256],
     }
-    chunk_biome_batch_clear(mut b)
+    ChunkBiomeBatch.clear(mut b)
     b
 }
 
 /// Keeps the allocated capacity for the next chunk.
-pub fn chunk_biome_batch_clear(mut b: ChunkBiomeBatch) {
+pub fn ChunkBiomeBatch.clear(mut b: ChunkBiomeBatch) {
     b.buf.clear()
     csb_push_u32_le(mut b.buf, 0u32)
     b.count = 0u16
 }
 
+/// Returns the number of encoded sections.
+pub fn ChunkBiomeBatch.len(b: ChunkBiomeBatch) -> u64 {
+    b.count.to_u64()
+}
+
+/// Returns true when no sections have been appended.
+pub fn ChunkBiomeBatch.is_empty(b: ChunkBiomeBatch) -> bool {
+    b.count == 0u16
+}
+
+/// Returns the payload size including the count header.
+pub fn ChunkBiomeBatch.byte_len(b: ChunkBiomeBatch) -> u64 {
+    b.buf.len()
+}
+
 /// Borrows the complete payload without its coordinate prefix.
-pub fn chunk_biome_batch_bytes(b: ChunkBiomeBatch) -> [u8] {
+pub fn ChunkBiomeBatch.bytes(b: ChunkBiomeBatch) -> [u8] {
     b.buf.view_of()
 }
 
 /// Appends a single hash without any index bytes.
-pub fn chunk_biome_batch_push_uniform(mut b: ChunkBiomeBatch, sec_y: i32, biome_hash: u64) -> bool {
+pub fn ChunkBiomeBatch.push_uniform(mut b: ChunkBiomeBatch, sec_y: i32, biome_hash: u64) -> bool {
     let pal: [u64; 1] = [biome_hash]
     let empty: [u8; 0] = []
-    chunk_biome_batch_push(mut b, sec_y, pal, empty)
+    ChunkBiomeBatch.push_section(mut b, sec_y, pal, empty)
 }
 
 /// Appends 64 YZX quart indices or an empty slice for a uniform section.
-pub fn chunk_biome_batch_push(mut b: ChunkBiomeBatch, sec_y: i32, palette: [u64], indices: [u8]) -> bool {
+pub fn ChunkBiomeBatch.push_section(mut b: ChunkBiomeBatch, sec_y: i32, palette: [u64], indices: [u8]) -> bool {
     let n: u64 = b.count.to_u64()
     let uniform: bool = indices.len() == 0u64 && palette.len() == 1u64
     if n >= 256u64 || palette.len() == 0u64 || palette.len() > 64u64

@@ -558,8 +558,8 @@ pub fn rt_tw_dispatch_worker_svc(
         {
             return abi_vtable.SVC_ERR_BAD_ARG
         }
-        // Single copy from `in_ptr` (stack buffer up to 4 KiB covers up to 256 uniform sections with zero heap alloc;
-        // larger paletted batches do one allocation per chunk instead of one per section, preserving no-TOCTOU).
+        // The 4 KiB stack buffer fits 255 uniform sections (16 B header + 16 B each).
+        // A 254-section -2032..2032 world needs 4,080 B. Larger requests allocate once.
         if il <= 4096u64 {
             let sreq: [u8; 4096] = [0u8; 4096]
             sys.SysC.msys_mem_copy(in_ptr, mut sreq[0u64..il])

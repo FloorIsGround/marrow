@@ -156,22 +156,27 @@ public final class Mc264StagedChunkGen {
         ChunkGenerator generator, RandomState randomState, Blender blender, ProtoChunk chunk,
         PalettedContainerFactory factory, WorldGenContext context
     ) {
+        if (generator == null) return null;
+        ServerLevel level = context == null ? null : context.level();
         Mc264Adapter ad = Mc264Adapter.active();
         HostCoreRuntime rt = ad == null ? null : ad.runtime();
-        if (rt == null || !rt.isInitialized() || rt.isShutdown()
+        if (chunk == null || level == null || rt == null || !rt.isInitialized() || rt.isShutdown()
                 || (rt.activeHooksMask() & HostAbi.HOOK_CHUNK_NOISE_BIOMES) == 0
                 || SharedConstants.debugVoidTerrain(chunk.getPos())) {
             return generator.createNoiseBiomes(randomState, blender, chunk, factory);
         }
         return CompletableFuture.supplyAsync(() -> {
-            ServerLevel level = context.level();
+            if (ACTIVE_STAGE.get() != null) return false;
+            MinecraftServer srv = level.getServer();
+            boolean onServerThread = srv != null && srv.isSameThread();
+            if (onServerThread) ad.ensureWorldGenMetaPublished(srv, level);
             int dim = Mc264Adapter.dimensionId(level);
             ChunkPos pos = chunk.getPos();
             ActiveStage stage = new ActiveStage(level, dim, null, chunk, WorldGenCodec.CHUNK_STAGE_NOISE_BIOMES);
             ACTIVE_STAGE.set(stage);
             int flags;
             try {
-                flags = rt.dispatchChunkNoiseBiomes(dim, pos.x(), pos.z(), level.getSeed(), false);
+                flags = rt.dispatchChunkNoiseBiomes(dim, pos.x(), pos.z(), level.getSeed(), onServerThread);
             } catch (RuntimeException failure) {
                 return false;
             } finally {
@@ -1872,7 +1877,6 @@ public final class Mc264StagedChunkGen {
         int dim = PlayerOpsCodec.le32(in, 0);
         int cx = PlayerOpsCodec.le32(in, 4);
         int cz = PlayerOpsCodec.le32(in, 8);
-        int secY = PlayerOpsCodec.le32(in, 12);
         int palLen = PlayerOpsCodec.le32(in, 16);
         if (palLen < 0 || palLen > WorldGenCodec.CHUNK_BIOME_MAX_PALETTE
             || minLen + palLen * 8 != inLen) {

@@ -755,28 +755,32 @@ test "issue_1695_chunk_biomes_and_dim_worldgen_codec_and_sim_host" {
         // Unknown biome hash fails closed.
         let unk: [u64; 1] = [std.hash.xxh64("minecraft:does_not_exist", 0u64)]
         assert !WorldWrite.write_chunk_biomes(0i32, 0i32, 0i32, 4i32, unk, [0u8; 64])
-        let batch: ChunkBiomeBatch = chunk_biome_batch_new()
-        assert chunk_biome_batch_push_uniform(mut batch, 4i32, pal[1u64])
-        assert !chunk_biome_batch_push_uniform(mut batch, 4i32, pal[0u64])
-        assert chunk_biome_batch_push(mut batch, 5i32, pal, idxs)
+        let batch: ChunkBiomeBatch = ChunkBiomeBatch.new()
+        assert ChunkBiomeBatch.push_uniform(mut batch, 4i32, pal[1u64])
+        assert !ChunkBiomeBatch.push_uniform(mut batch, 4i32, pal[0u64])
+        assert ChunkBiomeBatch.push_section(mut batch, 5i32, pal, idxs)
         let req: [u8; 4096] = [0u8; 4096]
-        assert encode_write_chunk_biomes_batch_req(mut req, 0i32, 0i32, 0i32, chunk_biome_batch_bytes(batch)) == 120u64
-        assert WorldWrite.write_chunk_biomes_batch(0i32, 0i32, 0i32, chunk_biome_batch_bytes(batch))
+        assert encode_write_chunk_biomes_batch_req(mut req, 0i32, 0i32, 0i32, ChunkBiomeBatch.bytes(batch)) == 120u64
+        assert WorldWrite.write_chunk_biomes_batch(0i32, 0i32, 0i32, ChunkBiomeBatch.bytes(batch))
         assert WorldRead.biome_at(0i32, 0i32, 64i32, 0i32) == 1u32
         assert WorldRead.biome_at(0i32, 12i32, 92i32, 12i32) == 1u32
-        chunk_biome_batch_clear(mut batch)
-        assert chunk_biome_batch_push_uniform(mut batch, 4i32, pal[0u64])
-        assert chunk_biome_batch_push_uniform(mut batch, 5i32, unk[0u64])
-        assert !WorldWrite.write_chunk_biomes_batch(0i32, 0i32, 0i32, chunk_biome_batch_bytes(batch))
+        ChunkBiomeBatch.clear(mut batch)
+        assert ChunkBiomeBatch.push_uniform(mut batch, 4i32, pal[0u64])
+        assert ChunkBiomeBatch.push_uniform(mut batch, 5i32, unk[0u64])
+        assert !WorldWrite.write_chunk_biomes_batch(0i32, 0i32, 0i32, ChunkBiomeBatch.bytes(batch))
         assert WorldRead.biome_at(0i32, 0i32, 64i32, 0i32) == 1u32
-        chunk_biome_batch_clear(mut batch)
+        ChunkBiomeBatch.clear(mut batch)
         let sy: i32 = -4i32
         while sy < 20i32 {
-            assert chunk_biome_batch_push_uniform(mut batch, sy, pal[0u64])
+            assert ChunkBiomeBatch.push_uniform(mut batch, sy, pal[0u64])
             sy += 1i32
         }
-        assert chunk_biome_batch_bytes(batch).len() == 388u64
-        assert validate_chunk_biome_batch_payload(chunk_biome_batch_bytes(batch)) == .Some(24u32)
+        assert ChunkBiomeBatch.bytes(batch).len() == 388u64
+        assert validate_chunk_biome_batch_payload(ChunkBiomeBatch.bytes(batch)) == .Some(24u32)
+        provide { SimTerrainWorker } {
+            assert TerrainWorker.write_chunk_biomes_batch(0i32, 0i32, 0i32, ChunkBiomeBatch.bytes(batch))
+        }
+        assert WorldRead.biome_at(0i32, 0i32, 64i32, 0i32) == 0u32
 
     }
     sim_clear_dimension_worldgen(sh)
@@ -938,4 +942,22 @@ test "issue_2231_uniform_and_batch_chunk_sections" {
         assert st.worldgen.poi_synced.len() == 1u64
         assert st.worldgen.sections_written == 3u64 + 3u64 + 1u64 + 24u64 + 254u64
     })
+}
+
+test "biome batch section limits" {
+    let b: ChunkBiomeBatch = ChunkBiomeBatch.with_capacity(4100u64)
+    assert ChunkBiomeBatch.is_empty(b)
+    let y: i32 = -127i32
+    while y < 129i32 {
+        assert ChunkBiomeBatch.push_uniform(mut b, y, 1u64)
+        y += 1i32
+        if y == 127i32 || y == 129i32 {
+            let count: u64 = (y + 127i32).to_u64()
+            assert ChunkBiomeBatch.len(b) == count
+            assert ChunkBiomeBatch.byte_len(b) == 4u64 + count * 16u64
+            assert validate_chunk_biome_batch_payload(ChunkBiomeBatch.bytes(b)) == .Some(count.to_u32())
+        }
+    }
+    assert !ChunkBiomeBatch.push_uniform(mut b, 129i32, 1u64)
+    assert ChunkBiomeBatch.len(b) == 256u64
 }

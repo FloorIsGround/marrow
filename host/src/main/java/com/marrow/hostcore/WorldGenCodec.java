@@ -85,6 +85,7 @@ public final class WorldGenCodec {
     public static final int SYNC_OP_RESERVED_GENERATION_CELLS = 724;
     /** Atomically write up to 256 uniform/paletted 16x16x16 block sections of one chunk (mutating, server-only). */
     public static final int SYNC_OP_WRITE_CHUNK_SECTIONS_BATCH = 725;
+    /** Write uniform or paletted quart biomes for one chunk (mutating, server-only). */
     public static final int SYNC_OP_WRITE_CHUNK_BIOMES_BATCH = 726;
     /** Number of {@code u64} words per 16x16x16 section reservation mask ({@code 4,096} bits, YZX order). */
     public static final int GEN_CELL_MASK_WORDS = 64;
@@ -410,11 +411,15 @@ public final class WorldGenCodec {
     public static final int BIOME_REC_FLAG_UNIFORM = 1;
     public static final int WRITE_CHUNK_BIOMES_BATCH_REQ_HDR_BYTES = 16;
 
+    public static final int CHUNK_BIOME_BATCH_MAX_SECTIONS = 256;
+    public static final int CHUNK_BIOME_BATCH_MAX_REQ_BYTES = 149520;
+
     /** Returns the count after checking the entire request, or -1 on malformed input. */
     public static int validateChunkBiomesBatchRequest(byte[] in, int len) {
-        if (in == null || len < 16 || len > in.length) return -1;
+        if (in == null || len < WRITE_CHUNK_BIOMES_BATCH_REQ_HDR_BYTES
+                || len > CHUNK_BIOME_BATCH_MAX_REQ_BYTES || len > in.length) return -1;
         int count = PlayerOpsCodec.le32(in, 12);
-        if (count < 1 || count > 256) return -1;
+        if (count < 1 || count > CHUNK_BIOME_BATCH_MAX_SECTIONS) return -1;
         int[] seen = new int[count];
         int off = WRITE_CHUNK_BIOMES_BATCH_REQ_HDR_BYTES;
         for (int i = 0; i < count; i++) {
@@ -426,8 +431,11 @@ public final class WorldGenCodec {
             int flags = in[off + 5] & 255;
             if (n < 1 || n > 64 || flags > BIOME_REC_FLAG_UNIFORM || (flags == 1 && n != 1)
                     || in[off + 6] != 0 || in[off + 7] != 0) return -1;
-            off += 8 + n * 8;
-            if (off > len) return -1;
+            off += 8;
+            if (len - off < n * 8) return -1;
+            for (int p = 0; p < n; p++, off += 8) {
+                if (PlayerOpsCodec.le64(in, off) == 0L) return -1;
+            }
             if (flags == 0) {
                 if (len - off < 64) return -1;
                 for (int q = 0; q < 64; q++) {

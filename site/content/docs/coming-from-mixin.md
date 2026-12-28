@@ -22,7 +22,7 @@ Mixin lets any mod rewrite any Minecraft method at launch. That power comes with
 
 ## 1. The 57 typed engine hooks {#typed-hooks}
 
-Marrow reserves a 64-bit `active_hooks_mask` in the shared 4,096-byte `HostFrame`, with **57 canonical hooks** assigned today (bits `0..56`) and 7 slots open for future canonical hooks. When no mod subscribes to a bit, Java does not even cross the native boundary. Hooks not yet wired on the live `26.4.1` host run in `SimHost` only; `marrow check` and `marrow fuse` warn when a manifest declares an unwired hook.
+Marrow reserves a 64-bit `active_hooks_mask` in the shared 4,096-byte `HostFrame`, with **57 canonical hooks** assigned today (bits `0..56`) and 5 slots open for future canonical hooks (`57..61`). Bits `62..63` are reserved for `EXT_HOOK_ACTIVE_BIT` and `BMOD_DISPATCH_SLOT_TAG`. When no mod subscribes to a bit, Java does not even cross the native boundary. Hooks not yet wired on the live `26.4.1` host run in `SimHost` only; `marrow check` and `marrow fuse` warn when a manifest declares an unwired hook.
 
 | Category | Manifest hook variants (marrow.blood) | Live host status |
 |---|---|---|
@@ -206,4 +206,4 @@ When a Mixin throws inside a tick or render loop, the whole JVM crashes and stac
 ## 7. What if the hook you need does not exist yet? {#missing-hook}
 
 > [!WARNING] Add one canonical hook instead of monkey-patching
-> If your mod genuinely needs a Minecraft touchpoint outside the 57 existing hooks, do not bolt on an ad-hoc bytecode patch or third-party Mixin loader. Add **one** canonical hook to unified `host-core` under `host/src/` (`marrow-agent-core.jar`), assign the next free bit (`56..63`) in `packages/core/wire` and `packages/core/manifest`, and expose any payload through the 17-service capability-split SDK v3 (1015 opcodes). Every mod gets the same conflict-free contract, and `host/` absorbs future Minecraft update churn once for everyone.
+> If your mod genuinely needs a Minecraft touchpoint outside the 57 existing hooks, do not bolt on an ad-hoc bytecode patch or third-party Mixin loader. Add **one** canonical hook to unified `host-core` under `host/src/` (`marrow-agent-core.jar`), assign the next free bit (`57..61`, with `62..63` reserved) in `packages/core/wire` and `packages/core/manifest`, and expose any payload through the 17-service capability-split SDK v3 (1015 opcodes). Every mod gets the same conflict-free contract, and `host/` absorbs future Minecraft update churn once for everyone.

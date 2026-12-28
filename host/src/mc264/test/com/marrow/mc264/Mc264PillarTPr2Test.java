@@ -61,6 +61,44 @@ public final class Mc264PillarTPr2Test {
         }
     }
 
+    private static void testBiomeBatchCodec() {
+        var batch = java.nio.ByteBuffer.allocate(120).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        batch.position(12);
+        batch.putInt(2).putInt(-4).putInt(257).putLong(1L);
+        batch.putInt(19).putInt(2).putLong(1L).putLong(2L).put(new byte[64]);
+        batch.put(119, (byte) 255);
+        check(WorldGenCodec.validateChunkBiomesBatchRequest(batch.array(), 120) == 2, "uniform and mixed");
+        for (int len = 0; len < 120; len++) {
+            check(WorldGenCodec.validateChunkBiomesBatchRequest(batch.array(), len) < 0, "reject truncated batch");
+        }
+        batch.put(119, (byte) 2);
+        check(WorldGenCodec.validateChunkBiomesBatchRequest(batch.array(), 120) < 0, "reject invalid index");
+        batch.put(119, (byte) 1).putInt(32, -4);
+        check(WorldGenCodec.validateChunkBiomesBatchRequest(batch.array(), 120) < 0, "reject duplicate Y");
+        batch.putInt(32, 19).putLong(48, 0L);
+        check(WorldGenCodec.validateChunkBiomesBatchRequest(batch.array(), 120) < 0, "reject zero mixed hash");
+        batch.putLong(48, 2L).putLong(24, 0L);
+        check(WorldGenCodec.validateChunkBiomesBatchRequest(batch.array(), 120) < 0, "reject zero uniform hash");
+
+        int max = WorldGenCodec.CHUNK_BIOME_BATCH_MAX_SECTIONS;
+        int bytes = WorldGenCodec.CHUNK_BIOME_BATCH_MAX_REQ_BYTES;
+        check(max == 256 && bytes == 149520, "biome batch wire limits");
+        var full = java.nio.ByteBuffer.allocate(bytes + 1).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        full.position(12);
+        full.putInt(max);
+        for (int y = 0; y < max; y++) {
+            full.putInt(y).putInt(64);
+            for (int h = 1; h <= 64; h++) full.putLong(h);
+            full.put(new byte[64]);
+        }
+        check(WorldGenCodec.validateChunkBiomesBatchRequest(full.array(), bytes) == max, "maximum batch");
+        check(WorldGenCodec.validateChunkBiomesBatchRequest(full.array(), bytes + 1) < 0, "oversized batch");
+        full.position(12);
+        full.putInt(max + 1);
+        for (int y = 0; y <= max; y++) full.putInt(y).putInt(257).putLong(1L);
+        check(WorldGenCodec.validateChunkBiomesBatchRequest(full.array(), full.position()) < 0, "257 sections");
+    }
+
     private static boolean hasRuntimeCp() {
         try {
             Class.forName("io.netty.handler.codec.DecoderException");
@@ -4236,19 +4274,6 @@ public final class Mc264PillarTPr2Test {
                 && proto.getNoiseBiomeChunk().getSection(19).get(3, 3, 3) == dRef
                 && proto.getNoiseBiomeChunk().getSection(-4).get(0, 0, 0) == pRef
                 && proto.getSection(23).getBiome(15, 15, 15) == pRef, "commit publishes only noise quarts");
-            var batch = java.nio.ByteBuffer.allocate(120).order(java.nio.ByteOrder.LITTLE_ENDIAN);
-            batch.position(12);
-            batch.putInt(2).putInt(-4).putInt(257).putLong(1L);
-            batch.putInt(19).putInt(2).putLong(1L).putLong(2L).put(new byte[64]);
-            batch.put(119, (byte) 255);
-            check(WorldGenCodec.validateChunkBiomesBatchRequest(batch.array(), 120) == 2, "uniform and mixed");
-            for (int len = 0; len < 120; len++) {
-                check(WorldGenCodec.validateChunkBiomesBatchRequest(batch.array(), len) < 0, "reject truncated batch");
-            }
-            batch.put(119, (byte) 2);
-            check(WorldGenCodec.validateChunkBiomesBatchRequest(batch.array(), 120) < 0, "reject invalid index");
-            batch.put(119, (byte) 1).putInt(32, -4);
-            check(WorldGenCodec.validateChunkBiomesBatchRequest(batch.array(), 120) < 0, "reject duplicate Y");
             proto.fillNoiseBiomesFromNoise(factory, (qx, qy, qz) -> pRef);
             var sec = proto.getSection(proto.getSectionIndexFromSectionY(4));
             byte[] idxs = new byte[WorldGenCodec.CHUNK_BIOME_QUART_VOL];
@@ -4636,6 +4661,7 @@ public final class Mc264PillarTPr2Test {
         testIssue1874BlockOutlineBoxesCodec();
         testIssue2159GenCellReservations();
         testIssue2231UniformAndBatchChunkSections();
+        testBiomeBatchCodec();
         boolean rt = hasRuntimeCp();
         if (rt) {
             testRuntimeBehavior();
