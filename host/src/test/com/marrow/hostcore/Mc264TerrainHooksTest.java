@@ -45,7 +45,7 @@ public final class Mc264TerrainHooksTest {
     private static void testTargetSetInvariants() {
         check(Mc264TerrainHooks.targetClasses(true).isEmpty(), "dedicated server targets empty");
         Set<String> client = Mc264TerrainHooks.targetClasses(false);
-        check(client.size() == 18, "expected 18 client targets, got " + client.size());
+        check(client.size() == 21, "expected 21 client targets, got " + client.size());
         for (String cls : client) {
             check(Mc264TerrainHooks.isTargetClass(cls, false), "isTargetClass client: " + cls);
             check(!Mc264TerrainHooks.isTargetClass(cls, true), "isTargetClass server false: " + cls);
@@ -63,6 +63,7 @@ public final class Mc264TerrainHooksTest {
     private static void testSourceHygiene() throws Exception {
         Path[] files = {
             Path.of("host", "src", "main", "java", "com", "marrow", "hostcore", "Mc264TerrainHooks.java"),
+            Path.of("host", "src", "mc264", "java", "com", "marrow", "mc264", "ClientArrivalAccel.java"),
             Path.of("host", "src", "mc264", "java", "com", "marrow", "mc264", "RenderpearlTerrainAccel.java"),
             Path.of("host", "src", "mc264", "java", "com", "marrow", "mc264", "TerrainMaterialClassifier.java"),
             Path.of("host", "src", "mc264", "java", "com", "marrow", "mc264", "TerrainStrandSubdivider.java"),
@@ -99,7 +100,8 @@ public final class Mc264TerrainHooksTest {
         Map<String, Set<String>> out = new HashMap<>();
         ClassLoader cl = Mc264TerrainHooksTest.class.getClassLoader();
         for (String internal : new String[] {
-            Mc264TerrainHooks.ACCEL, Mc264TerrainHooks.SHADER_ACCEL,
+            Mc264TerrainHooks.ACCEL, Mc264TerrainHooks.ARRIVAL_ACCEL,
+            Mc264TerrainHooks.SHADER_ACCEL,
             Mc264TerrainHooks.SHADER_HOOKS, Mc264TerrainHooks.POSED_SCENES
         }) {
             try (InputStream in = cl.getResourceAsStream(internal + ".class")) {
@@ -230,10 +232,19 @@ public final class Mc264TerrainHooksTest {
                 // 4. Verify injected interfaces & disjoint method ownership.
                 if (Mc264TerrainHooks.CLS_COMPILED_MESH.equals(internal)
                     || Mc264TerrainHooks.CLS_DISPATCHER.equals(internal)
+                    || Mc264TerrainHooks.CLS_RENDER_SECTION.equals(internal)
                     || Mc264TerrainHooks.CLS_SECTION_BUILDER.equals(internal)
                     || Mc264TerrainHooks.CLS_LIGHT_CACHE.equals(internal)) {
                     check(hasInterface(pm, "com/marrow/hostcore/Mc264TerrainHooks$MetaHolder"),
                         internal + " implements MetaHolder");
+                }
+                if (Mc264TerrainHooks.CLS_TASK_QUEUE.equals(internal)) {
+                    check(hasInterface(pm, "com/marrow/hostcore/Mc264TerrainHooks$TaskQueueAccess"),
+                        internal + " implements TaskQueueAccess");
+                }
+                if (Mc264TerrainHooks.CLS_SECTION_TASK.equals(internal)) {
+                    check(hasInterface(pm, "com/marrow/hostcore/Mc264TerrainHooks$TaskStateAccess"),
+                        internal + " implements TaskStateAccess");
                 }
                 if (Mc264TerrainHooks.CLS_SECTION_BUILDER.equals(internal)) {
                     boolean sawStamp = false;
