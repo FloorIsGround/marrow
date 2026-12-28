@@ -419,6 +419,7 @@ public final class LightAccelParityTest {
                 if (CowStateHolder.class.isAssignableFrom(DataLayerStorageMap.class)
                     && LightEngineBridge.class.isAssignableFrom(LightEngine.class)) {
                     agentAttached = true;
+                    testBlockSourceParity(factory);
                     testSkySourceParity(factory);
                     testFullEngineSuiteParity(factory);
                     testImitateLightParity();
@@ -723,6 +724,98 @@ public final class LightAccelParityTest {
             } finally {
                 pool.shutdownNow();
                 pool.awaitTermination(5, TimeUnit.SECONDS);
+            }
+        }
+
+        private static void testBlockSourceParity(PalettedContainerFactory factory) throws Exception {
+            ProtoChunk chunk = new ProtoChunk(new ChunkPos(0, 0), UpgradeData.EMPTY, OVERWORLD_HEIGHT, factory, null);
+            PackBridge[] packed = new PackBridge[chunk.getSections().length];
+            compareBlockSources(chunk, packed, 0);
+            Strategy<BlockState> strategy = Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY);
+            BlockState[] emitters = {
+                Blocks.TORCH.defaultBlockState(), Blocks.LAVA.defaultBlockState(), Blocks.MAGMA_BLOCK.defaultBlockState(),
+                Blocks.BREWING_STAND.defaultBlockState(), Blocks.SEA_LANTERN.defaultBlockState()
+            };
+            int[] counts = {0, 1, 1, 2, 3, 5, 2, 0};
+            int sources = 0;
+            for (int i = 0; i < counts.length; i++) {
+                int idx = i + 1;
+                LevelChunkSection sec = chunk.getSection(idx);
+                if (i < 2) {
+                    BlockState state = i == 0 ? Blocks.STONE.defaultBlockState() : Blocks.LAVA.defaultBlockState();
+                    sec = new LevelChunkSection(new PalettedContainer<>(state, strategy), sec.getBiomes());
+                    chunk.getSections()[idx] = sec;
+                    if (i == 1) sources += 4096;
+                } else {
+                    sec.setBlockState(0, 0, 0, Blocks.STONE.defaultBlockState());
+                    if (i == 6) {
+                        var states = Blocks.STONE_STAIRS.getStateDefinition().getPossibleStates();
+                        for (int j = 0; j < 18; j++) sec.setBlockState(j & 15, 1, j >>> 4, states.get(j));
+                    }
+                    if (counts[i] > 0) {
+                        for (int j = 0; j < 128; j++) {
+                            int index = j < 16 ? 4095 - j : 16 + ((j * 509) % 4064);
+                            sec.setBlockState(index & 15, index >>> 8, (index >>> 4) & 15, emitters[j % counts[i]]);
+                            sources++;
+                        }
+                    }
+                }
+                Object data = readField(sec.getStates(), "data");
+                BitStorage bits = (BitStorage) readField(data, "storage");
+                var palette = (net.minecraft.world.level.chunk.Palette<?>) readField(data, "palette");
+                packed[idx] = new TestPack(palette, bits);
+                check(bits.getBits() == (i < 2 ? 0 : i == 6 ? 5 : 4), "block source storage width " + i);
+                int emitting = 0;
+                for (int id = 0; id < palette.getSize(); id++) {
+                    if (((BlockState) palette.valueFor(id)).getLightEmission() != 0) emitting++;
+                }
+                check(emitting == counts[i], "emitting palette entries " + i);
+                if (i == 0) compareBlockSources(chunk, packed, 0);
+            }
+            compareBlockSources(chunk, packed, sources);
+        }
+
+        private static void compareBlockSources(ProtoChunk chunk, PackBridge[] packed, int sources) throws Exception {
+            ProtoChunk[] chunks = new ProtoChunk[9];
+            chunks[4] = chunk;
+            ChunkPos cp = chunk.getPos();
+            BlockLightEngine[] engines = new BlockLightEngine[3];
+            long[] words = new long[2 * sources];
+            Field fProp = LightAccelRuntime.class.getDeclaredField("BLOCK_PROP");
+            fProp.setAccessible(true);
+            for (int mode = 0; mode < engines.length; mode++) {
+                LightAccelState.lightAccel = mode != 0;
+                BlockLightEngine engine = new BlockLightEngine(makeChunkGetter(chunks, null));
+                engines[mode] = engine;
+                for (int i = 0; i < packed.length; i++) {
+                    if (packed[i] != null) engine.updateSectionStatus(SectionPos.of(cp, chunk.getMinSectionY() + i), false);
+                }
+                LightEngineBridge bridge = (LightEngineBridge) (Object) engine;
+                if (mode == 0) {
+                    engine.propagateLightSources(cp);
+                } else {
+                    check(LightAccelRuntime.propagateBlockLightSources(engine, cp,
+                        mode == 1 ? packed : new PackBridge[packed.length]), "block source hook handled chunk");
+                    check(bridge.marrow$getEngineScratch() == null,
+                        "propagateBlockLightSources does not eagerly allocate EngineScratch");
+                    Object bp = ((ThreadLocal<?>) fProp.get(null)).get();
+                    Object[] pair = (Object[]) readField(bp, "packPair");
+                    check(pair[0] == null && pair[1] == null, "released block pack data");
+                }
+                LongArrayFIFOQueue queue = (LongArrayFIFOQueue) bridge.marrow$increaseQueue();
+                check(queue.size() == words.length, "block source queue size " + queue.size());
+                for (int j = 0; j < words.length; j++) {
+                    long word = queue.dequeueLong();
+                    if (mode == 0) words[j] = word;
+                    else check(word == words[j], "block source queue word " + j + " mode " + mode);
+                    queue.enqueue(word);
+                }
+                engine.runLightUpdates();
+                if (mode != 0) {
+                    for (int sy = MIN_Y >> 4; sy < (MIN_Y + HEIGHT) >> 4; sy++) {
+                        assertBlockSectionEqual(engines[0], engine, sy);
+                    }
+                }
             }
         }
 
@@ -1091,7 +1184,7 @@ public final class LightAccelParityTest {
                         int vb = van.getLightValue(mp);
                         LightAccelState.lightAccel = true;
                         int ob = opt.getLightValue(mp);
-                        check(vb == ob, "IMITATE_LIGHT mismatch at " + mp + ": van=" + vb + " opt=" + ob);
+                        check(vb == ob, "block light mismatch at " + mp + ": van=" + vb + " opt=" + ob);
                     }
                 }
             }

@@ -32,7 +32,8 @@ import java.util.Set;
  *
  * <p>Kept separate from {@link Mc264Hooks} and references zero Minecraft or LWJGL types so
  * {@link HostCoreAgent} can eagerly initialize it before registering its transformer. Targets both
- * client (integrated server) and dedicated server sides, disjoint from all other patch sets.
+ * client (integrated server) and dedicated server sides. BlockLightEngine also receives the
+ * block extras redirects from {@link Mc264Hooks}.
  * Runtime hooks are inactive on bare Marrow until {@code LightAccelState.lightAccel} is enabled
  * ({@code -Dmarrow.accel.light=true} or {@code -Dmarrow.accel.force=true}).
  */
@@ -49,6 +50,8 @@ public final class Mc264LightAccelHooks {
         "net/minecraft/world/level/lighting/DataLayerStorageMap";
     public static final String CLS_BLOCK_STORAGE_MAP =
         "net/minecraft/world/level/lighting/BlockLightSectionStorage$BlockDataLayerStorageMap";
+    public static final String CLS_BLOCK_LIGHT_ENGINE =
+        "net/minecraft/world/level/lighting/BlockLightEngine";
     public static final String CLS_SKY_LIGHT_ENGINE =
         "net/minecraft/world/level/lighting/SkyLightEngine";
     public static final String CLS_SKY_STORAGE_MAP =
@@ -250,6 +253,7 @@ public final class Mc264LightAccelHooks {
         CLS_DATA_LAYER_STORAGE_MAP,
         CLS_BLOCK_STORAGE_MAP,
         CLS_SKY_LIGHT_ENGINE,
+        CLS_BLOCK_LIGHT_ENGINE,
         CLS_SKY_STORAGE_MAP,
         CLS_SKY_SECTION_STORAGE,
         CLS_LAYER_SECTION_STORAGE,
@@ -298,6 +302,7 @@ public final class Mc264LightAccelHooks {
             case CLS_THREADED_LIGHT_ENGINE -> patchThreadedLightEngine(classBytes, eff);
             case CLS_DATA_LAYER_STORAGE_MAP -> patchDataLayerStorageMap(classBytes, eff);
             case CLS_BLOCK_STORAGE_MAP -> patchBlockStorageMap(classBytes, eff);
+            case CLS_BLOCK_LIGHT_ENGINE -> patchBlockLightEngine(classBytes, eff);
             case CLS_SKY_LIGHT_ENGINE -> patchSkyLightEngine(classBytes, eff);
             case CLS_SKY_STORAGE_MAP -> patchSkyStorageMap(classBytes, eff);
             case CLS_SKY_SECTION_STORAGE -> patchSkySectionStorage(classBytes, eff);
@@ -429,6 +434,41 @@ public final class Mc264LightAccelHooks {
                 code.return_();
             }
         );
+    }
+
+    private static byte[] patchBlockLightEngine(byte[] classBytes, ClassHierarchyResolver resolver) {
+        ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolver));
+        ClassModel model = cf.parse(classBytes);
+        String name = "propagateLightSources";
+        String desc = "(" + D_CHUNK_POS + ")V";
+        String hook = "propagateBlockLightSources";
+        if (methodInvokes(model, name, desc, RUNTIME, hook)) {
+            return null;
+        }
+        ClassDesc self = ClassDesc.ofInternalName(CLS_BLOCK_LIGHT_ENGINE);
+        MethodTypeDesc hookDesc = MethodTypeDesc.of(ConstantDescs.CD_boolean, self,
+            ClassDesc.ofDescriptor(D_CHUNK_POS));
+        boolean[] matched = { false };
+        byte[] out = cf.transformClass(model, ClassTransform.transformingMethods(
+            mm -> mm.methodName().equalsString(name) && mm.methodType().equalsString(desc),
+            MethodTransform.transformingCode(new CodeTransform() {
+                @Override
+                public void atStart(CodeBuilder code) {
+                    matched[0] = true;
+                    Label vanilla = code.newLabel();
+                    code.aload(0).aload(1);
+                    code.invokestatic(CD_RUNTIME, hook, hookDesc);
+                    code.ifeq(vanilla).return_().labelBinding(vanilla);
+                }
+
+                @Override
+                public void accept(CodeBuilder code, CodeElement el) {
+                    code.with(el);
+                }
+            })
+        ));
+        require(matched[0], CLS_BLOCK_LIGHT_ENGINE, name + desc);
+        return out;
     }
 
     private static byte[] patchSkyLightEngine(byte[] classBytes, ClassHierarchyResolver resolver) {

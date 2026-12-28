@@ -122,13 +122,21 @@ public final class Mc264LightAccelHooksTest {
         return false;
     }
 
-    private static void testTargetsAndDisjointOwnership() {
+    private static boolean sourceInvokes(ClassModel model, String owner, String name) {
+        return model.methods().stream().filter(m -> m.methodName().equalsString("propagateLightSources"))
+            .flatMap(m -> m.code().orElseThrow().elementStream())
+            .anyMatch(e -> e instanceof java.lang.classfile.instruction.InvokeInstruction i
+                && i.owner().asInternalName().equals(owner) && i.name().equalsString(name));
+    }
+
+    private static void testTargetOwnership() {
         Set<String> clientTargets = Mc264LightAccelHooks.targetClasses(false);
         Set<String> serverTargets = Mc264LightAccelHooks.targetClasses(true);
         check(clientTargets.equals(serverTargets), "client and dedicated server share the same light targets");
-        check(clientTargets.size() == 9, "exactly 9 light accel targets");
+        check(clientTargets.size() == 10, "exactly 10 light accel targets");
         check(clientTargets.contains(Mc264LightAccelHooks.CLS_DATA_LAYER_STORAGE_MAP), "targets DataLayerStorageMap");
         check(clientTargets.contains(Mc264LightAccelHooks.CLS_BLOCK_STORAGE_MAP), "targets BlockDataLayerStorageMap");
+        check(clientTargets.contains(Mc264LightAccelHooks.CLS_BLOCK_LIGHT_ENGINE), "targets BlockLightEngine");
         check(clientTargets.contains(Mc264LightAccelHooks.CLS_SKY_LIGHT_ENGINE), "targets SkyLightEngine");
         check(clientTargets.contains(Mc264LightAccelHooks.CLS_SKY_STORAGE_MAP), "targets SkyDataLayerStorageMap");
         check(clientTargets.contains(Mc264LightAccelHooks.CLS_SKY_SECTION_STORAGE), "targets SkyLightSectionStorage");
@@ -143,8 +151,8 @@ public final class Mc264LightAccelHooksTest {
             check(Mc264LightAccelHooks.isTargetClass(cls, false), "isTargetClass client: " + cls);
             check(Mc264LightAccelHooks.isTargetClass(cls, true), "isTargetClass server: " + cls);
             check(Mc264LightAccelHooks.patchClass(cls, null, false, null) == null, "null bytes -> null: " + cls);
-            check(!Mc264Hooks.isTargetClass(cls, false), "disjoint from Mc264Hooks (client): " + cls);
-            check(!Mc264Hooks.isTargetClass(cls, true), "disjoint from Mc264Hooks (server): " + cls);
+            check(Mc264Hooks.isTargetClass(cls, false) == cls.equals(Mc264LightAccelHooks.CLS_BLOCK_LIGHT_ENGINE), "expected overlap with Mc264Hooks (client): " + cls);
+            check(Mc264Hooks.isTargetClass(cls, true) == cls.equals(Mc264LightAccelHooks.CLS_BLOCK_LIGHT_ENGINE), "expected overlap with Mc264Hooks (server): " + cls);
             check(!Mc264RenderAccelHooks.isTargetClass(cls, false), "disjoint from Mc264RenderAccelHooks: " + cls);
             check(!Mc264TerrainHooks.isTargetClass(cls, false), "disjoint from Mc264TerrainHooks: " + cls);
             check(!Mc264SceneHooks.isTargetClass(cls, false), "disjoint from Mc264SceneHooks: " + cls);
@@ -173,6 +181,7 @@ public final class Mc264LightAccelHooksTest {
             }
         }
         for (String sig : List.of(
+            "propagateBlockLightSources(Lnet/minecraft/world/level/lighting/BlockLightEngine;Lnet/minecraft/world/level/ChunkPos;)Z",
             "propagateSkyLightSources(Lnet/minecraft/world/level/lighting/SkyLightEngine;Lnet/minecraft/world/level/ChunkPos;Lnet/minecraft/world/level/lighting/ChunkSkyLightSources;)Z",
             "fillSkyLightSources(ILnet/minecraft/util/BitStorage;Lnet/minecraft/world/level/chunk/ChunkAccess;)Z",
             "findLowestSourceBelow(ILnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)I",
@@ -262,6 +271,18 @@ public final class Mc264LightAccelHooksTest {
 
                     ClassModel pm = verifier.parse(patched);
                     switch (internal) {
+                        case Mc264LightAccelHooks.CLS_BLOCK_LIGHT_ENGINE -> {
+                            check(sourceInvokes(pm, Mc264LightAccelHooks.RUNTIME, "propagateBlockLightSources"),
+                                "block source hook installed");
+                            byte[] base = Mc264Hooks.patchClass(internal, raw, dedicatedServer, resolver);
+                            byte[] both = Mc264LightAccelHooks.patchClass(internal, base, dedicatedServer, resolver);
+                            check(verifier.verify(both).isEmpty(), "composed block light bytecode verifies");
+                            ClassModel composed = verifier.parse(both);
+                            check(sourceInvokes(composed, Mc264Hooks.BLOCK_EXTRAS, "findBlockLightSources"),
+                                "preserves block extras redirect");
+                            check(sourceInvokes(composed, Mc264LightAccelHooks.RUNTIME, "propagateBlockLightSources"),
+                                "composed block source hook installed");
+                        }
                         case Mc264LightAccelHooks.CLS_CHUNK_SKY_LIGHT_SOURCES ->
                             check(pm.methods().stream().filter(m -> m.methodName().equalsString("fillFrom"))
                                 .flatMap(m -> m.code().orElseThrow().elementStream())
@@ -308,7 +329,7 @@ public final class Mc264LightAccelHooksTest {
     }
 
     public static void main(String[] args) throws Exception {
-        testTargetsAndDisjointOwnership();
+        testTargetOwnership();
         testExportedSignaturesAndServerSafety();
         int realVerified = testRealMc264Jar();
         System.out.println("[Mc264LightAccelHooksTest] PASS (" + checks
