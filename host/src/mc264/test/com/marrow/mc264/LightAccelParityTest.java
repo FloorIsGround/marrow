@@ -274,40 +274,6 @@ public final class LightAccelParityTest {
         st.returnBucket(b);
         check(st.bucketPoolSize == 1, "recycled bucket into pool");
 
-        // Ring-buffer wraparound growth and MAX_RETAINED_QUEUE_CAP retention eviction.
-        LightAccelRuntime.EngineScratch ringSc = new LightAccelRuntime.EngineScratch();
-        for (int i = 0; i < 600; i++) {
-            ringSc.pushDec(i, i * 3L);
-            ringSc.pushInc(i + 10_000L, i * 5L);
-        }
-        // Advance head past halfway so subsequent pushes wrap around the 2048-long buffer before growing.
-        for (int i = 0; i < 600; i++) {
-            int dh = ringSc.decH & ringSc.decMask;
-            int ih = ringSc.incH & ringSc.incMask;
-            check(ringSc.decQ[dh] == i && ringSc.decQ[dh + 1] == i * 3L, "ring dec initial order " + i);
-            check(ringSc.incQ[ih] == i + 10_000L && ringSc.incQ[ih + 1] == i * 5L, "ring inc initial order " + i);
-            ringSc.decH += 2;
-            ringSc.incH += 2;
-        }
-        for (int i = 0; i < 1500; i++) {
-            ringSc.pushDec(20_000L + i, i * 7L);
-            ringSc.pushInc(30_000L + i, i * 11L);
-        }
-        check(ringSc.decQ.length == 4096 && ringSc.incQ.length == 4096, "ring buffers grew cleanly on wraparound");
-        for (int i = 0; i < 1500; i++) {
-            int dh = ringSc.decH & ringSc.decMask;
-            int ih = ringSc.incH & ringSc.incMask;
-            check(ringSc.decQ[dh] == 20_000L + i && ringSc.decQ[dh + 1] == i * 7L, "ring dec post-wrap order " + i);
-            check(ringSc.incQ[ih] == 30_000L + i && ringSc.incQ[ih + 1] == i * 11L, "ring inc post-wrap order " + i);
-            ringSc.decH += 2;
-            ringSc.incH += 2;
-        }
-        check(ringSc.decH == ringSc.decT && ringSc.incH == ringSc.incT, "ring buffers drained empty");
-        ringSc.decQ = new long[1_048_576];
-        ringSc.incQ = new long[1_048_576];
-        ringSc.clearCaches();
-        check(ringSc.decQ.length == 0 && ringSc.incQ.length == 0, "oversized ring buffers dropped in clearCaches");
-
         // Regression: after clearing a non-null byChunk map, A -> B -> A must reuse A's bucket (no duplicate).
         LightAccelRuntime.ChunkBucket a1 = st.getOrCreateBucket(1, 2, 101L);
         LightAccelRuntime.ChunkBucket b1 = st.getOrCreateBucket(3, 4, 202L);
@@ -1532,6 +1498,40 @@ public final class LightAccelParityTest {
     public static void main(String[] args) throws Throwable {
         testCompileOnlyStateAndClassload();
         if (hasBootstrapRuntimeDeps()) {
+            // Ring-buffer wraparound growth and MAX_RETAINED_QUEUE_CAP retention eviction.
+            LightAccelRuntime.EngineScratch ringSc = new LightAccelRuntime.EngineScratch();
+            for (int i = 0; i < 600; i++) {
+                ringSc.pushDec(i, i * 3L);
+                ringSc.pushInc(i + 10_000L, i * 5L);
+            }
+            // Advance head past halfway so subsequent pushes wrap around the 2048-long buffer before growing.
+            for (int i = 0; i < 600; i++) {
+                int dh = ringSc.decH & ringSc.decMask;
+                int ih = ringSc.incH & ringSc.incMask;
+                check(ringSc.decQ[dh] == i && ringSc.decQ[dh + 1] == i * 3L, "ring dec initial order " + i);
+                check(ringSc.incQ[ih] == i + 10_000L && ringSc.incQ[ih + 1] == i * 5L, "ring inc initial order " + i);
+                ringSc.decH += 2;
+                ringSc.incH += 2;
+            }
+            for (int i = 0; i < 1500; i++) {
+                ringSc.pushDec(20_000L + i, i * 7L);
+                ringSc.pushInc(30_000L + i, i * 11L);
+            }
+            check(ringSc.decQ.length == 4096 && ringSc.incQ.length == 4096, "ring buffers grew cleanly on wraparound");
+            for (int i = 0; i < 1500; i++) {
+                int dh = ringSc.decH & ringSc.decMask;
+                int ih = ringSc.incH & ringSc.incMask;
+                check(ringSc.decQ[dh] == 20_000L + i && ringSc.decQ[dh + 1] == i * 7L, "ring dec post-wrap order " + i);
+                check(ringSc.incQ[ih] == 30_000L + i && ringSc.incQ[ih + 1] == i * 11L, "ring inc post-wrap order " + i);
+                ringSc.decH += 2;
+                ringSc.incH += 2;
+            }
+            check(ringSc.decH == ringSc.decT && ringSc.incH == ringSc.incT, "ring buffers drained empty");
+            ringSc.decQ = new long[1_048_576];
+            ringSc.incQ = new long[1_048_576];
+            ringSc.clearCaches();
+            check(ringSc.decQ.length == 0 && ringSc.incQ.length == 0, "oversized ring buffers dropped in clearCaches");
+
             // Verify EngineScratch inline 27-bit secAffMask markAffected / markAffectedStrip parity
             // against SectionPos.aroundAndAtBlockPos across all interior, face, edge, and corner cases.
             LightAccelRuntime.EngineScratch sc = new LightAccelRuntime.EngineScratch();
