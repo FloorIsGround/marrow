@@ -670,8 +670,11 @@ public final class Mc264RenderAccelHooks {
                 cur = p;
                 changed = true;
             }
-            cur = patchVulkanCommandEncoderAccess(cur, eff);
-            changed = true;
+            byte[] pa = patchVulkanCommandEncoderAccess(cur, eff);
+            if (pa != null) {
+                cur = pa;
+                changed = true;
+            }
         } else if (CLS_FE_RENDER_PASS.equals(internalName)) {
             byte[] p = patchFrontendRenderPassInit(cur, eff);
             if (p != null) {
@@ -1144,21 +1147,22 @@ public final class Mc264RenderAccelHooks {
         boolean hasSubmitIndex = false;
         for (FieldModel fm : model.fields()) {
             if ("currentSubmitIndex".equals(fm.fieldName().stringValue())
-                && "J".equals(fm.fieldType().stringValue())) {
+                && "J".equals(fm.fieldType().stringValue())
+                && (fm.flags().flagsMask() & ClassFile.ACC_STATIC) == 0) {
                 hasSubmitIndex = true;
                 break;
             }
         }
         if (!hasSubmitIndex) {
             throw new IllegalStateException(
-                "Mc264RenderAccelHooks: missing VulkanCommandEncoder.currentSubmitIndex:J anchor");
+                "Mc264RenderAccelHooks: missing instance VulkanCommandEncoder.currentSubmitIndex:J anchor");
         }
         String ifaceInternal = "com/marrow/hostcore/Mc264RenderAccelHooks$VkEncoderAccess";
         ClassDesc cdIface = ClassDesc.ofInternalName(ifaceInternal);
         ClassDesc cdSelf = ClassDesc.ofInternalName(CLS_VK_CMD_ENCODER);
         for (ClassEntry ce : model.interfaces()) {
             if (ifaceInternal.equals(ce.asInternalName())) {
-                return classBytes;
+                return null;
             }
         }
         boolean[] sawIfaces = { false };

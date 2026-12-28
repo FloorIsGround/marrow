@@ -54,6 +54,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -452,6 +453,7 @@ public final class RenderpearlTerrainAccel {
     private static long statMappedStagingFullRetries;
     private static long statMappedStagingCopies;
     private static long statMappedStagingBytesCopied;
+    private static final AtomicInteger MAPPED_STAGING_ROTATE_PENDING = new AtomicInteger();
     private static final AtomicLong STAT_SECTIONS_COMPILED = new AtomicLong();
     private static final AtomicLong STAT_LAYERS_BUCKETED = new AtomicLong();
     private static final AtomicLong STAT_COMPACT_QUADS_WRITTEN = new AtomicLong();
@@ -822,9 +824,17 @@ public final class RenderpearlTerrainAccel {
         }
     }
 
+    static boolean hasPendingMappedStagingRotate() {
+        return MAPPED_STAGING_ROTATE_PENDING.get() > 0;
+    }
+
     /** Hook at the head of {@code SectionRenderDispatcher.uploadTerrainBuffersToGpu}. */
     public static boolean shouldSkipUpload(SectionRenderDispatcher dispatcher) {
         if (!terrainRebuildEnabled || DISABLE_FAST_COMPILE) {
+            return false;
+        }
+        if (MAPPED_STAGING_ROTATE_PENDING.get() > 0) {
+            statUploadsRun++;
             return false;
         }
         if (!(dispatcher instanceof MetaHolder holder)) {
@@ -6863,7 +6873,7 @@ public final class RenderpearlTerrainAccel {
         private int currentSlot;
         private int slotCursor;
         private int subAllocEnd;
-        private boolean forceFullRotate;
+        private volatile boolean forceFullRotate;
         private GpuBuffer currentGpuBuffer;
         private ByteBuffer currentWriteBuffer;
         private CommandEncoder activeEncoder;
@@ -6913,11 +6923,25 @@ public final class RenderpearlTerrainAccel {
             return idx;
         }
 
+        private void markForceFullRotate() {
+            if (!forceFullRotate) {
+                forceFullRotate = true;
+                MAPPED_STAGING_ROTATE_PENDING.incrementAndGet();
+            }
+        }
+
+        private void clearForceFullRotate() {
+            if (forceFullRotate) {
+                forceFullRotate = false;
+                MAPPED_STAGING_ROTATE_PENDING.decrementAndGet();
+            }
+        }
+
         private void selectSlot(int idx) {
             currentSlot = idx;
             slotCursor = 0;
             subAllocEnd = 0;
-            forceFullRotate = false;
+            clearForceFullRotate();
             currentGpuBuffer = buffers[idx];
             currentWriteBuffer = writeBuffers[idx];
             currentWriteBuffer.clear();
@@ -6947,10 +6971,13 @@ public final class RenderpearlTerrainAccel {
 
         @Override
         public BufferHandle tryAppend(ByteBuffer source) {
+            if (closed) {
+                return null;
+            }
             if (source != null && slotCursor > 0) {
                 int remaining = source.remaining();
                 if (remaining > currentWriteBuffer.capacity() && remaining <= slotBytes) {
-                    forceFullRotate = true;
+                    markForceFullRotate();
                     statMappedStagingFullRetries++;
                     return null;
                 }
@@ -6958,7 +6985,7 @@ public final class RenderpearlTerrainAccel {
             BufferHandle handle = super.tryAppend(source);
             if (handle == null) {
                 if (slotCursor > 0) {
-                    forceFullRotate = true;
+                    markForceFullRotate();
                 }
                 statMappedStagingFullRetries++;
                 return null;
@@ -6978,7 +7005,25 @@ public final class RenderpearlTerrainAccel {
         @Override
         public Uploader startUploading(CommandEncoder encoder) {
             activeEncoder = encoder;
-            return super.startUploading(encoder);
+            return new MappedUploader(encoder);
+        }
+
+        private final class MappedUploader extends Uploader {
+            MappedUploader(CommandEncoder encoder) {
+                super(encoder);
+            }
+
+            @Override
+            public void close() {
+                try {
+                    super.close();
+                    if (!closed && forceFullRotate && subAllocEnd == 0 && slotCursor > 0) {
+                        rotateBuffer();
+                    }
+                } finally {
+                    activeEncoder = null;
+                }
+            }
         }
 
         @Override
@@ -6996,7 +7041,7 @@ public final class RenderpearlTerrainAccel {
             int used = subAllocEnd;
             subAllocEnd = 0;
             boolean mustRotate = forceFullRotate;
-            forceFullRotate = false;
+            clearForceFullRotate();
             if (!mustRotate && used > 0) {
                 int nextCursor = (slotCursor + used + 15) & ~15;
                 int minRemaining = slotBytes >>> 1;
@@ -7099,6 +7144,7 @@ public final class RenderpearlTerrainAccel {
                 return;
             }
             closed = true;
+            clearForceFullRotate();
             activeEncoder = null;
             for (int i = 0; i < slotCount; i++) {
                 if (mappedViews[i] != null) {

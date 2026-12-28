@@ -286,6 +286,40 @@ public final class MappedVulkanStagingTest {
                 }
             }
         }
+        // Empty-batch oversized append when slotCursor > 0 must wake upload and rotate via Uploader.close().
+        try (Ring r = new Ring()) {
+            upload(r, 9);
+            var s = r.staging;
+            check(s.slotCursor() == 16 && !RenderpearlTerrainAccel.hasPendingMappedStagingRotate(),
+                "clean suballocated slot before empty-batch oversized append");
+            ByteBuffer large = ByteBuffer.allocateDirect(128);
+            check(s.getWriteBuffer().capacity() == 112 && s.tryAppend(large) == null,
+                "empty-batch oversized append returns null");
+            check(RenderpearlTerrainAccel.hasPendingMappedStagingRotate(),
+                "empty-batch oversized append sets pending rotate signal");
+            try (var uploader = s.startUploading(r.encoder)) {
+                // No allocations staged; close() alone must rotate the sub-allocated slot.
+                check(uploader != null, "uploader created");
+            }
+            check(s.currentSlot() == 1 && s.slotCursor() == 0 && s.getWriteBuffer().capacity() == 128
+                && r.fences.size() == 1 && !RenderpearlTerrainAccel.hasPendingMappedStagingRotate(),
+                "empty-batch uploader close rotates to full slot and clears signal");
+            if (NATIVE_COPY) {
+                try (var handle = s.tryAppend(large)) {
+                    check(handle != null && handle.size() == 128, "empty-batch retry succeeds");
+                }
+            }
+        }
+        // Closing a ring with a pending rotate signal clears the signal and makes tryAppend fail safely.
+        try (Ring r = new Ring()) {
+            upload(r, 9);
+            var s = r.staging;
+            check(s.tryAppend(ByteBuffer.allocateDirect(128)) == null
+                && RenderpearlTerrainAccel.hasPendingMappedStagingRotate(), "pending rotate armed");
+            s.close();
+            check(!RenderpearlTerrainAccel.hasPendingMappedStagingRotate(), "close clears pending rotate signal");
+            check(s.tryAppend(ByteBuffer.allocateDirect(8)) == null, "tryAppend after close returns null");
+        }
     }
 
     private static void testGating(boolean disabled) {

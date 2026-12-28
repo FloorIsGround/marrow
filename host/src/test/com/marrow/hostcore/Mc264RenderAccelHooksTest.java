@@ -378,6 +378,25 @@ public final class Mc264RenderAccelHooksTest {
         } catch (IllegalStateException failure) {
             check(failure.getMessage().contains("currentSubmitIndex:J"), "missing submit index fails closed");
         }
+        byte[] staticFieldRaw = ClassFile.of().build(ClassDesc.ofInternalName(name), builder ->
+            builder.withField("currentSubmitIndex", java.lang.constant.ConstantDescs.CD_long,
+                ClassFile.ACC_PRIVATE | ClassFile.ACC_STATIC));
+        try {
+            Mc264RenderAccelHooks.patchVulkanCommandEncoderAccess(
+                staticFieldRaw, ClassHierarchyResolver.defaultResolver());
+            throw new AssertionError("accepted static currentSubmitIndex");
+        } catch (IllegalStateException failure) {
+            check(failure.getMessage().contains("currentSubmitIndex:J"), "static submit index fails closed");
+        }
+        byte[] instanceFieldRaw = ClassFile.of().build(ClassDesc.ofInternalName(name), builder ->
+            builder.withField("currentSubmitIndex", java.lang.constant.ConstantDescs.CD_long,
+                ClassFile.ACC_PRIVATE));
+        byte[] once = Mc264RenderAccelHooks.patchVulkanCommandEncoderAccess(
+            instanceFieldRaw, ClassHierarchyResolver.defaultResolver());
+        check(once != null && once.length > 0, "first access patch returns bytes");
+        byte[] twice = Mc264RenderAccelHooks.patchVulkanCommandEncoderAccess(
+            once, ClassHierarchyResolver.defaultResolver());
+        check(twice == null, "retransforming already-patched encoder returns null");
     }
 
     public static void main(String[] args) throws Exception {
