@@ -909,6 +909,7 @@ public final class LightAccelRuntime {
         static final int CHUNK_CACHE_MASK = CHUNK_CACHE_SIZE - 1;
         private static final int INITIAL_QUEUE_CAP = 2048;
         private static final int MAX_RETAINED_QUEUE_CAP = 524_288;
+        private static final long[] EMPTY_Q = new long[0];
 
         final long[] secKey = new long[SEC_CACHE_SIZE];
         final DataLayer[] secDl = new DataLayer[SEC_CACHE_SIZE];
@@ -922,10 +923,10 @@ public final class LightAccelRuntime {
         long secUsedMask;
         long chkUsedMask;
 
-        long[] decQ = new long[INITIAL_QUEUE_CAP];
+        long[] decQ = EMPTY_Q;
         int decH;
         int decT;
-        long[] incQ = new long[INITIAL_QUEUE_CAP];
+        long[] incQ = EMPTY_Q;
         int incH;
         int incT;
         long lastAffectedSec = Long.MIN_VALUE;
@@ -936,7 +937,8 @@ public final class LightAccelRuntime {
         int lastBz0;
         int lastBz1;
 
-        final LongOpenHashSet updatedSkyCols = new LongOpenHashSet(64, 0.5f);
+        LongOpenHashSet updatedSkyCols;
+        int[] skyPropHeights;
         final BlockPos.MutableBlockPos mp = new BlockPos.MutableBlockPos();
 
         EngineScratch() {
@@ -976,10 +978,10 @@ public final class LightAccelRuntime {
             incH = 0;
             incT = 0;
             if (decQ.length > MAX_RETAINED_QUEUE_CAP) {
-                decQ = new long[INITIAL_QUEUE_CAP];
+                decQ = EMPTY_Q;
             }
             if (incQ.length > MAX_RETAINED_QUEUE_CAP) {
-                incQ = new long[INITIAL_QUEUE_CAP];
+                incQ = EMPTY_Q;
             }
         }
 
@@ -989,38 +991,58 @@ public final class LightAccelRuntime {
 
         void pushDec(long pos, long entry) {
             int t = decT;
-            if (t + 2 > decQ.length) {
-                int h = decH;
-                if (h >= (decQ.length >>> 1)) {
-                    int live = t - h;
-                    System.arraycopy(decQ, h, decQ, 0, live);
-                    decH = 0;
-                    t = live;
-                } else {
-                    decQ = Arrays.copyOf(decQ, decQ.length << 1);
-                }
+            long[] q = decQ;
+            if (t + 2 > q.length) {
+                t = growDec(t);
+                q = decQ;
             }
-            decQ[t] = pos;
-            decQ[t + 1] = entry;
+            q[t] = pos;
+            q[t + 1] = entry;
             decT = t + 2;
+        }
+
+        private int growDec(int t) {
+            if (decQ.length == 0) {
+                decQ = new long[INITIAL_QUEUE_CAP];
+                return 0;
+            }
+            int h = decH;
+            if (h >= (decQ.length >>> 1)) {
+                int live = t - h;
+                System.arraycopy(decQ, h, decQ, 0, live);
+                decH = 0;
+                return live;
+            }
+            decQ = Arrays.copyOf(decQ, decQ.length << 1);
+            return t;
         }
 
         void pushInc(long pos, long entry) {
             int t = incT;
-            if (t + 2 > incQ.length) {
-                int h = incH;
-                if (h >= (incQ.length >>> 1)) {
-                    int live = t - h;
-                    System.arraycopy(incQ, h, incQ, 0, live);
-                    incH = 0;
-                    t = live;
-                } else {
-                    incQ = Arrays.copyOf(incQ, incQ.length << 1);
-                }
+            long[] q = incQ;
+            if (t + 2 > q.length) {
+                t = growInc(t);
+                q = incQ;
             }
-            incQ[t] = pos;
-            incQ[t + 1] = entry;
+            q[t] = pos;
+            q[t + 1] = entry;
             incT = t + 2;
+        }
+
+        private int growInc(int t) {
+            if (incQ.length == 0) {
+                incQ = new long[INITIAL_QUEUE_CAP];
+                return 0;
+            }
+            int h = incH;
+            if (h >= (incQ.length >>> 1)) {
+                int live = t - h;
+                System.arraycopy(incQ, h, incQ, 0, live);
+                incH = 0;
+                return live;
+            }
+            incQ = Arrays.copyOf(incQ, incQ.length << 1);
+            return t;
         }
 
         int fetchSec(DataLayerStorageMap<?> updMap, CowBuckets cow, int sx, int sy, int sz) {
@@ -1516,6 +1538,175 @@ public final class LightAccelRuntime {
         return cs == null ? fallback : cs.getLowestSourceY(bx & 15, bz & 15);
     }
 
+    private static ChunkSkyLightSources skySources(
+        LightChunkGetter source, int cx, int cz, ChunkSkyLightSources empty
+    ) {
+        LightChunk chunk = source.getChunkForLighting(cx, cz);
+        ChunkSkyLightSources sources = chunk == null ? null : chunk.getSkyLightSources();
+        return sources == null ? empty : sources;
+    }
+
+    /** Seed direct sky light and preserve vanilla increase queue order for the subsequent BFS. */
+    public static boolean propagateSkyLightSources(
+        SkyLightEngine self, ChunkPos chunkPos, ChunkSkyLightSources emptyChunkSources
+    ) {
+        // The agent adds the bridge to the superclass of the final SkyLightEngine.
+        if (!LightAccelState.isSkyBfsEnabled() || chunkPos == null || emptyChunkSources == null
+            || !((Object) self instanceof LightEngineBridge engBridge)
+            || !(engBridge.marrow$storage() instanceof LightStorageBridge stBridge)
+            || !(stBridge.marrow$updatingSectionData() instanceof SkyStorageMapBridge skyMapBridge)) {
+            return false;
+        }
+        int cx = chunkPos.x(), cz = chunkPos.z();
+        long colKey = SectionPos.getZeroNode(cx, cz);
+        ((LongSet) stBridge.marrow$columnsWithSources()).add(colKey);
+        int topSy = ((Long2IntOpenHashMap) skyMapBridge.marrow$topSections()).get(colKey);
+        int botSy = skyMapBridge.marrow$currentLowestY();
+        if (topSy <= botSy) {
+            return true;
+        }
+
+        LightChunkGetter src = (LightChunkGetter) engBridge.marrow$chunkSource();
+        ChunkSkyLightSources center = skySources(src, cx, cz, emptyChunkSources);
+        ChunkSkyLightSources north = skySources(src, cx, cz - 1, emptyChunkSources);
+        ChunkSkyLightSources south = skySources(src, cx, cz + 1, emptyChunkSources);
+        ChunkSkyLightSources west = skySources(src, cx - 1, cz, emptyChunkSources);
+        ChunkSkyLightSources east = skySources(src, cx + 1, cz, emptyChunkSources);
+
+        // Pad the center with four border strips. Diagonal corners are never read.
+        EngineScratch sc = scratchOf(engBridge);
+        int[] h = sc.skyPropHeights;
+        if (h == null) {
+            h = new int[18 * 18];
+            sc.skyPropHeights = h;
+        }
+        int minCenterH = Integer.MAX_VALUE, maxCenterH = Integer.MIN_VALUE;
+        for (int z = 0; z < 16; z++) {
+            int row = (z + 1) * 18 + 1;
+            for (int x = 0; x < 16; x++) {
+                int y = center.getLowestSourceY(x, z);
+                h[row + x] = y;
+                if (y < minCenterH) minCenterH = y;
+                if (y > maxCenterH) maxCenterH = y;
+            }
+        }
+        int maxNbrAll = maxCenterH;
+        for (int i = 1; i <= 16; i++) {
+            int n = north.getLowestSourceY(i - 1, 15);
+            int s = south.getLowestSourceY(i - 1, 0);
+            int w = west.getLowestSourceY(15, i - 1);
+            int e = east.getLowestSourceY(0, i - 1);
+            h[i] = n;
+            h[17 * 18 + i] = s;
+            h[i * 18] = w;
+            h[i * 18 + 17] = e;
+            int m = Math.max(Math.max(n, s), Math.max(w, e));
+            if (m > maxNbrAll) maxNbrAll = m;
+        }
+
+        int baseX = cx << 4, baseZ = cz << 4;
+        DataLayerStorageMap<?> updMap = (DataLayerStorageMap<?>) skyMapBridge;
+        CowBuckets cow = cowOf(updMap);
+        LongSet changed = (LongSet) stBridge.marrow$changedSections();
+        LongArrayFIFOQueue vanInc = (LongArrayFIFOQueue) engBridge.marrow$increaseQueue();
+        for (int sy = topSy - 1; sy >= botSy; sy--) {
+            int secBot = sy << 4, secTop = secBot + 15;
+            if (minCenterH > secTop) break;
+            long secKey = SectionPos.asLong(cx, sy, cz);
+            DataLayer dl = cow != null ? cow.get(secKey) : updMap.getLayer(secKey);
+            if (dl == null) continue;
+
+            if (maxCenterH <= secBot) {
+                if (changed.add(secKey)) {
+                    DataLayer sunlight = new DataLayer(15);
+                    if (cow != null) cow.put(secKey, sunlight);
+                    else updMap.setLayer(secKey, sunlight);
+                    updMap.clearCache();
+                } else {
+                    dl.fill(15);
+                }
+                if (maxNbrAll > secBot || maxCenterH == secBot) {
+                    enqueueFullSunlitSection(h, vanInc, baseX, baseZ, secBot, secTop);
+                }
+                if (minCenterH >= secBot) break;
+                continue;
+            }
+
+            if (changed.add(secKey)) {
+                dl = cow != null ? cow.copyDataLayer(secKey) : updMap.copyDataLayer(secKey);
+                if (cow != null) updMap.clearCache();
+            }
+            fillPartialSunlitSection(h, dl.getData(), vanInc, baseX, baseZ, secBot, secTop);
+            if (minCenterH >= secBot) break;
+        }
+        return true;
+    }
+
+    private static void enqueueFullSunlitSection(
+        int[] h, LongArrayFIFOQueue vanInc, int baseX, int baseZ, int secBot, int secTop
+    ) {
+        for (int z = 0; z < 16; z++) {
+            int row = (z + 1) * 18 + 1;
+            int wz = baseZ | z;
+            for (int x = 0; x < 16; x++) {
+                int idx = row + x;
+                int y0 = h[idx];
+                int n = h[idx - 18], s = h[idx + 18], w = h[idx - 1], e = h[idx + 1];
+                int maxNbr = Math.max(Math.max(n, s), Math.max(w, e));
+                if (y0 < secBot && maxNbr <= secBot) continue;
+                int start = maxNbr > secBot ? Math.min(secTop, maxNbr - 1) : secBot;
+                int wx = baseX | x;
+                for (int y = start; y >= secBot; y--) {
+                    if (y == y0 || y < maxNbr) {
+                        vanInc.enqueue(BlockPos.asLong(wx, y, wz));
+                        vanInc.enqueue(LightEngine.QueueEntry.increaseSkySourceInDirections(
+                            y == y0, y < n, y < s, y < w, y < e));
+                    }
+                }
+            }
+        }
+    }
+
+    private static void fillPartialSunlitSection(
+        int[] h, byte[] wb, LongArrayFIFOQueue vanInc, int baseX, int baseZ, int secBot, int secTop
+    ) {
+        for (int z = 0; z < 16; z++) {
+            int row = (z + 1) * 18 + 1;
+            int wz = baseZ | z;
+            int zOff = z << 3;
+            for (int x = 0; x < 16; x++) {
+                int idx = row + x;
+                int y0 = h[idx];
+                if (y0 > secTop) continue;
+                int n = h[idx - 18], s = h[idx + 18], w = h[idx - 1], e = h[idx + 1];
+                int maxNbr = Math.max(Math.max(n, s), Math.max(w, e));
+                int yMin = Math.max(secBot, y0);
+                int bi = (15 << 7) | zOff | (x >>> 1);
+                byte orMask = (byte) ((x & 1) == 0 ? 0x0F : 0xF0);
+                int fillOnlyEnd = Math.max(yMin, maxNbr);
+                int y = secTop;
+                for (; y >= fillOnlyEnd; y--) {
+                    wb[bi] |= orMask;
+                    bi -= 128;
+                }
+                if (y >= yMin) {
+                    int wx = baseX | x;
+                    for (; y >= yMin; y--) {
+                        wb[bi] |= orMask;
+                        bi -= 128;
+                        vanInc.enqueue(BlockPos.asLong(wx, y, wz));
+                        vanInc.enqueue(LightEngine.QueueEntry.increaseSkySourceInDirections(
+                            y == y0, y < n, y < s, y < w, y < e));
+                    }
+                } else if (y0 >= secBot) {
+                    vanInc.enqueue(BlockPos.asLong(baseX | x, y0, wz));
+                    vanInc.enqueue(LightEngine.QueueEntry.increaseSkySourceInDirections(
+                        true, y0 < n, y0 < s, y0 < w, y0 < e));
+                }
+            }
+        }
+    }
+
     private static int runSkyLightUpdates(SkyLightEngine sle, LightEngineBridge engBridge) {
         LongOpenHashSet nodes = (LongOpenHashSet) engBridge.marrow$blockNodesToCheck();
         LongArrayFIFOQueue vanDec = (LongArrayFIFOQueue) engBridge.marrow$decreaseQueue();
@@ -1577,6 +1768,9 @@ public final class LightAccelRuntime {
     ) {
         // SkyLightSectionStorage initializes currentLowestY to Integer.MAX_VALUE before any section exists.
         int botBlock = (curLowestSecY == Integer.MAX_VALUE) ? Integer.MAX_VALUE : (curLowestSecY << 4);
+        if (sc.updatedSkyCols == null) {
+            sc.updatedSkyCols = new LongOpenHashSet(64, 0.5f);
+        }
         LongOpenHashSet updatedCols = sc.updatedSkyCols;
         updatedCols.clear();
         LongIterator it = nodes.iterator();
