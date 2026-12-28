@@ -11411,6 +11411,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ad.worldBridge.beginFrame();
             }
             int fbFlags = ad.runtime.onFrameBegin(ad.client);
+            if (ad.runtime.isStepFrameHeld()) {
+                if (ad.worldBridge != null) {
+                    ad.worldBridge.captureHeldStepFrameIfMissing(ad.client);
+                }
+                return;
+            }
             // Drain GPU texture/UBO updates emitted during on_frame_begin before LevelRenderer.render runs.
             if (ad.worldBridge != null) {
                 ad.worldBridge.flushPendingResources(ad.client, ad.runtime);
@@ -11950,7 +11956,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             boolean wantPost = (mask & HostAbi.HOOK_WORLD_POST) != 0L;
             boolean checkedLights = false;
             ad.worldBridge.beginWorldPostFrame(projection, camera != null ? camera.viewRotationMatrix : null);
-            if (wantInst || wantPost) {
+            if (!ad.runtime.isStepFrameHeld() && (wantInst || wantPost)) {
                 RenderFrameSync rfs = ad.runtime.renderFrameSync();
                 ad.worldBridge.syncCamera(mc, rfs);
                 if (projection != null) {
@@ -12072,7 +12078,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             } else {
                 Mc264PosedBlockScene.endFrame();
             }
-            if (wantFrameEnd) {
+            if (wantFrameEnd && !ad.runtime.isStepFrameHeld()) {
                 ad.runtime.onFrameEnd(ad.client);
                 ad.runtime.drainClientCommands();
             }
@@ -12102,7 +12108,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.publishHudHidden(hudHidden);
         boolean containerOpen = renderGui && Mc264ContainerScreen.isContainerScreenOpen(mc);
         boolean promptBlocked = Mc264HudPhases.blocksHud2dForProtectedScreen(gui);
-        if (wantHud && !ad.suspendedForVanillaChild && !promptBlocked
+        if (wantHud && !ad.runtime.isStepFrameHeld() && !ad.suspendedForVanillaChild && !promptBlocked
             && ((renderLevel && !hudHidden)
                 || (renderGui && (ad.marrowScreenOpen || containerOpen))
                 || Mc264HudPhases.replacesOpenScreen(gui, renderGui))) {
