@@ -59,6 +59,7 @@ pub fn hook_name(hook_bit: u64) -> str {
     if hook_bit == wire.HOOK_WORLD_SAVE { return "WorldSave" }
     if hook_bit == wire.HOOK_WORLD_RENDER_INSTANCED { return "WorldRenderInstanced" }
     if hook_bit == wire.HOOK_CHUNK_NOISE { return "ChunkNoise" }
+    if hook_bit == wire.HOOK_CHUNK_NOISE_BIOMES { return "ChunkNoiseBiomes" }
     if hook_bit == wire.HOOK_CHUNK_SURFACE { return "ChunkSurface" }
     if hook_bit == wire.HOOK_CHUNK_CARVE { return "ChunkCarve" }
     if hook_bit == wire.HOOK_CHUNK_DECORATE { return "ChunkDecorate" }

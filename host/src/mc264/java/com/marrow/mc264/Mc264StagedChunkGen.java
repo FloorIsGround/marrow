@@ -61,6 +61,8 @@ import net.minecraft.world.level.WorldGenLevel;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.BiomeResolver;
 import net.minecraft.world.level.biome.NoiseBiomeResolver;
+import net.minecraft.world.level.chunk.PalettedContainerFactory;
+import net.minecraft.world.level.chunk.status.WorldGenContext;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.EntityBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
@@ -98,6 +100,7 @@ public final class Mc264StagedChunkGen {
         final ChunkAccess center;
         final int stage;
         final Set<ChunkAccess> modified = Collections.newSetFromMap(new IdentityHashMap<>());
+        final NoiseBiomes noise;
         boolean biomesModified;
 
         ActiveStage(ServerLevel level, int dim, WorldGenRegion region, ChunkAccess center, int stage) {
@@ -106,7 +109,78 @@ public final class Mc264StagedChunkGen {
             this.region = region;
             this.center = center;
             this.stage = stage;
+            this.noise = stage == WorldGenCodec.CHUNK_STAGE_NOISE_BIOMES
+                ? new NoiseBiomes((ProtoChunk) center) : null;
         }
+    }
+
+    /** Private to one dispatch. Missing quarts stay null until explicitly written. */
+    static final class NoiseBiomes implements NoiseBiomeResolver {
+        final int minY;
+        private final Holder<Biome>[] quarts;
+
+        @SuppressWarnings("unchecked")
+        NoiseBiomes(ProtoChunk chunk) {
+            var height = chunk.getHeightAccessorForGeneration();
+            minY = height.getMinSectionY();
+            quarts = (Holder<Biome>[]) new Holder<?>[height.getSectionsCount() * 64];
+        }
+
+        boolean contains(int y) {
+            return y >= minY && y < minY + quarts.length / 64;
+        }
+
+        void write(int y, List<Holder.Reference<Biome>> palette, byte[] indices, int off) {
+            int base = (y - minY) * 64;
+            for (int q = 0; q < 64; q++) {
+                int idx = indices[off + q] & 255;
+                if (idx != WorldGenCodec.CHUNK_BIOME_UNCHANGED) quarts[base + q] = palette.get(idx);
+            }
+        }
+
+        @Override
+        public Holder<Biome> getNoiseBiome(int x, int y, int z) {
+            return quarts[(y - minY * 4) * 16 + (z & 3) * 4 + (x & 3)];
+        }
+
+        boolean commit(int flags, ProtoChunk chunk, PalettedContainerFactory factory) {
+            if (flags <= 0 || (flags & HostAbi.OUT_CANCEL_EVENT) == 0) return false;
+            for (var biome : quarts) if (biome == null) return false;
+            chunk.fillNoiseBiomesFromNoise(factory, this);
+            return true;
+        }
+    }
+
+    /** Redirects only the producer. Vanilla still performs the neighbor-aware upscale. */
+    public static CompletableFuture<ChunkAccess> onCreateNoiseBiomes(
+        ChunkGenerator generator, RandomState randomState, Blender blender, ProtoChunk chunk,
+        PalettedContainerFactory factory, WorldGenContext context
+    ) {
+        Mc264Adapter ad = Mc264Adapter.active();
+        HostCoreRuntime rt = ad == null ? null : ad.runtime();
+        if (rt == null || !rt.isInitialized() || rt.isShutdown()
+                || (rt.activeHooksMask() & HostAbi.HOOK_CHUNK_NOISE_BIOMES) == 0
+                || SharedConstants.debugVoidTerrain(chunk.getPos())) {
+            return generator.createNoiseBiomes(randomState, blender, chunk, factory);
+        }
+        return CompletableFuture.supplyAsync(() -> {
+            ServerLevel level = context.level();
+            int dim = Mc264Adapter.dimensionId(level);
+            ChunkPos pos = chunk.getPos();
+            ActiveStage stage = new ActiveStage(level, dim, null, chunk, WorldGenCodec.CHUNK_STAGE_NOISE_BIOMES);
+            ACTIVE_STAGE.set(stage);
+            int flags;
+            try {
+                flags = rt.dispatchChunkNoiseBiomes(dim, pos.x(), pos.z(), level.getSeed(), false);
+            } catch (RuntimeException failure) {
+                return false;
+            } finally {
+                ACTIVE_STAGE.remove();
+            }
+            return stage.noise.commit(flags, chunk, factory);
+        }, Util.backgroundExecutor().forName("marrowChunkNoiseBiomes")).thenCompose(committed ->
+            committed ? CompletableFuture.completedFuture(chunk)
+                : generator.createNoiseBiomes(randomState, blender, chunk, factory));
     }
 
     private static final ThreadLocal<ActiveStage> ACTIVE_STAGE = new ThreadLocal<>();
@@ -218,6 +292,7 @@ public final class Mc264StagedChunkGen {
     }
 
     static void primeHeightmapsFor(ChunkAccess chunk, int stage) {
+        if (stage == WorldGenCodec.CHUNK_STAGE_NOISE_BIOMES) return;
         if (chunk == null) return;
         EnumSet<Heightmap.Types> types = EnumSet.noneOf(Heightmap.Types.class);
         ChunkStatus status = chunk.getPersistedStatus();
@@ -271,6 +346,7 @@ public final class Mc264StagedChunkGen {
             case WorldGenCodec.SYNC_OP_SET_STRUCTURE_ENABLED -> Mc264StructureSpacing.hcSetStructureEnabled(ad, in, inLen, out, outCap);
             case WorldGenCodec.SYNC_OP_SET_STRUCTURE_ENTRY_ENABLED -> Mc264StructureSpacing.hcSetStructureEntryEnabled(ad, in, inLen, out, outCap);
             case WorldGenCodec.SYNC_OP_SET_STRUCTURE_SALT -> Mc264StructureSpacing.hcSetStructureSalt(ad, in, inLen, out, outCap);
+            case WorldGenCodec.SYNC_OP_WRITE_CHUNK_BIOMES_BATCH -> syncWriteChunkBiomesBatch(srv, ad, in, inLen, out, outCap);
             case WorldGenCodec.SYNC_OP_WRITE_CHUNK_BIOMES -> syncWriteChunkBiomes(srv, ad, in, inLen, out, outCap);
             case WorldGenCodec.SYNC_OP_DIM_WORLDGEN_INFO -> syncDimWorldgenInfo(srv, ad, in, inLen, out, outCap);
             case WorldGenCodec.SYNC_OP_DIM_WORLDGEN_JSON -> syncDimWorldgenJson(srv, ad, in, inLen, out, outCap);
@@ -321,7 +397,7 @@ public final class Mc264StagedChunkGen {
         if (lvl == null) return null;
         ActiveStage st = ACTIVE_STAGE.get();
         if (st != null) {
-            if (st.level != lvl) return null;
+            if (st.noise != null || st.level != lvl) return null;
             ChunkPos cp = st.center.getPos();
             if (cp.x() == cx && cp.z() == cz) return st.center;
             // During ChunkStatus.TERRAIN (NOISE/SURFACE/CARVE), only the center ProtoChunk is writable.
@@ -1811,34 +1887,70 @@ public final class Mc264StagedChunkGen {
                 hasAnyWrite = true;
             }
         }
+        return writeBiomeRecords(srv, ad, in, out, dim, cx, cz, 1, false, hasAnyWrite);
+    }
+
+    static int syncWriteChunkBiomesBatch(MinecraftServer srv, Mc264Adapter ad, byte[] in, int inLen, byte[] out, int outCap) {
+        if (out == null || outCap < 1 || out.length < 1 || ad == null) return -1;
+        out[0] = 0;
+        int count = WorldGenCodec.validateChunkBiomesBatchRequest(in, inLen);
+        if (count < 0) return -1;
+        return writeBiomeRecords(srv, ad, in, out, PlayerOpsCodec.le32(in, 0), PlayerOpsCodec.le32(in, 4),
+            PlayerOpsCodec.le32(in, 8), count, true, false);
+    }
+
+    private record BiomeWrite(int y, List<Holder.Reference<Biome>> palette, byte[] indices, int offset) {}
+    private static final byte[] UNIFORM_INDICES = new byte[64];
+
+    private static int writeBiomeRecords(MinecraftServer srv, Mc264Adapter ad, byte[] in, byte[] out,
+            int dim, int cx, int cz, int count, boolean batch, boolean changed) {
+        ActiveStage st = ACTIVE_STAGE.get();
+        NoiseBiomes noise = st == null ? null : st.noise;
         ServerLevel lvl = resolveLevel(ad, dim);
         if (lvl == null) return 1;
-        ChunkAccess chunk = resolveWritableChunk(ad, lvl, cx, cz);
+        ChunkAccess chunk = noise == null ? resolveWritableChunk(ad, lvl, cx, cz)
+            : st.dim == dim && st.center.getPos().x() == cx && st.center.getPos().z() == cz ? st.center : null;
         if (chunk == null) return 1;
-        int secIdx = chunk.getSectionIndexFromSectionY(secY);
-        LevelChunkSection[] sections = chunk.getSections();
-        if (secIdx < 0 || secIdx >= sections.length) return 1;
-        LevelChunkSection section = sections[secIdx];
-        if (section == null || section.getBiomes() == null) return 1;
-        RegistryAccess regAccess = lvl.registryAccess();
-        if (regAccess == null) return 1;
-        Registry<Biome> biomeReg = regAccess.lookup(Registries.BIOME).orElse(null);
-        if (biomeReg == null) return 1;
-
-        List<Holder.Reference<Biome>> palette = new ArrayList<>(palLen);
-        for (int p = 0; p < palLen; p++) {
-            long h = PlayerOpsCodec.le64(in, WorldGenCodec.WRITE_CHUNK_BIOMES_HDR_BYTES + p * 8);
-            Holder.Reference<Biome> holder = resolveBiomeByHash(biomeReg, h);
-            if (holder == null) return 1;
-            palette.add(holder);
+        RegistryAccess access = lvl.registryAccess();
+        if (access == null) return 1;
+        Registry<Biome> registry = access.lookup(Registries.BIOME).orElse(null);
+        if (registry == null) return 1;
+        BiomeWrite[] records = new BiomeWrite[count];
+        int off = batch ? WorldGenCodec.WRITE_CHUNK_BIOMES_BATCH_REQ_HDR_BYTES : 12;
+        for (int i = 0; i < count; i++) {
+            int y = PlayerOpsCodec.le32(in, off);
+            if (noise != null) {
+                if (!noise.contains(y)) return 1;
+            } else {
+                if (y < chunk.getMinSectionY() || y > chunk.getMaxSectionY()) return 1;
+                LevelChunkSection section = chunk.getSection(chunk.getSectionIndexFromSectionY(y));
+                if (section == null || section.getBiomes() == null) return 1;
+            }
+            int n = in[off + 4] & 255;
+            boolean uniform = batch && in[off + 5] == WorldGenCodec.BIOME_REC_FLAG_UNIFORM;
+            off += 8;
+            List<Holder.Reference<Biome>> palette = new ArrayList<>(n);
+            for (int p = 0; p < n; p++, off += 8) {
+                var holder = resolveBiomeByHash(registry, PlayerOpsCodec.le64(in, off));
+                if (holder == null) return 1;
+                palette.add(holder);
+            }
+            records[i] = new BiomeWrite(y, palette, uniform ? UNIFORM_INDICES : in, uniform ? 0 : off);
+            if (uniform) changed = true;
+            else {
+                for (int q = 0; !changed && q < 64; q++) changed = (in[off + q] & 255) != 255;
+                off += 64;
+            }
         }
-        if (!hasAnyWrite) {
-            out[0] = 1;
-            return 1;
+        out[0] = 1;
+        if (!changed) return 1;
+        for (BiomeWrite r : records) {
+            if (noise != null) noise.write(r.y, r.palette, r.indices, r.offset);
+            else applyQuartBiomesToSection(chunk.getSection(chunk.getSectionIndexFromSectionY(r.y)),
+                chunk, r.y, r.palette, r.indices, r.offset);
         }
-        applyQuartBiomesToSection(section, chunk, secY, palette, in, idxBase);
+        if (noise != null) return 1;
         chunk.markUnsaved();
-        ActiveStage st = ACTIVE_STAGE.get();
         if (st != null) {
             st.biomesModified = true;
         } else if (chunk instanceof LevelChunk && ad.activeChunkGenNotifyClients() && srv != null) {

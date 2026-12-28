@@ -2602,6 +2602,18 @@ test "cli_mod_preflight_missing_hook_namespace_and_priv_hints" {
         fs_remove_tree_quiet(base)
         defer { fs_remove_tree_quiet(base) }
 
+        let terrain: str = pjoin(base, "quartworker")
+        assert fs_mkdir_all(terrain)
+        assert fs_write_text(pjoin(terrain, "package.blood"), "Package { name: \"quartworker\", caps: [], unloaded: [\"marrow.blood\"], deps: [] }\n")
+        assert fs_write_text(pjoin(terrain, "marrow.blood"), "Mod { id: \"quartworker\", version: \"0.1.0\", side: .Server, caps: [.Gen, .WorldWrite], hooks: [.ChunkNoiseBiomes], parallel_terrain: true }\n")
+        assert fs_write_text(pjoin(terrain, "hooks.blood"), "namespace quartworker\npub fn on_chunk_noise_biomes() {}\n")
+        match check_mod_dir_manifest_hooks(terrain) {
+            .Err { error } => assert error.contains("on_chunk_noise_biomes_worker"),
+            .Ok { .. } => assert false,
+        }
+        assert fs_write_text(pjoin(terrain, "hooks.blood"), "namespace quartworker\npub fn on_chunk_noise_biomes_worker(ctx: marrow.TerrainWorkerContext) needs { marrow.TerrainWorker } {}\n")
+        assert check_mod_dir_manifest_hooks(terrain) is .Ok { .. }
+
         // 1. Issue #1338: package `thisrocks`, mod id `rocks`, `hooks.blood` in `namespace rocks`.
         let d_rocks: str = pjoin(base, "thisrocks")
         assert fs_mkdir_all(d_rocks)

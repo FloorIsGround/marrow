@@ -1136,7 +1136,7 @@ static mrt_svc_dispatch_fn mrt_resolve_svc_dispatch(void) {
  * or trap reporting), lifecycle callers holding domains + g_mrt_lock can
  * safely wait on g_mrt_tw_cv to drain active workers with zero deadlock.
  * ------------------------------------------------------------------------- */
-#define MRT_TW_STAGE_COUNT 3u      /* 0=NOISE(3), 1=SURFACE(4), 2=CARVE(5) */
+#define MRT_TW_STAGE_COUNT 4u      /* 0=NOISE(3), 1=SURFACE(4), 2=CARVE(5), 3=NOISE_BIOMES(6) */
 #define MRT_TW_MAX_SUBS 64u
 #define MRT_TW_MAX_WORKERS 32u     /* parallel worker_slot 0..31 */
 #define MRT_TW_SERIAL_SLOT 32u     /* reserved for serialized fallback */
@@ -1160,6 +1160,7 @@ static mrt_svc_dispatch_fn mrt_resolve_svc_dispatch(void) {
 #define MRT_OP_WW_WRITE_CHUNK_BIOMES 0x08EEu
 #define MRT_OP_WW_RESERVE_GENERATION_CELLS 0x010804u
 #define MRT_OP_WW_WRITE_CHUNK_SECTIONS_BATCH 0x010805u
+#define MRT_OP_WW_WRITE_CHUNK_BIOMES_BATCH 0x010806u
 
 typedef struct MrtTwSub {
     uint32_t mod_slot;
@@ -1263,6 +1264,7 @@ static int32_t mrt_tw_stage_idx(uint32_t stage) {
     if (stage == 3u) return 0;
     if (stage == 4u) return 1;
     if (stage == 5u) return 2;
+    if (stage == 6u) return 3;
     return -1;
 }
 
@@ -1286,7 +1288,8 @@ static int32_t mrt_tw_svc_allowed(uint32_t svc_id, uint32_t mod_slot, uint32_t o
         return (op == MRT_OP_WW_WRITE_CHUNK_SECTIONS
             || op == MRT_OP_WW_WRITE_CHUNK_BIOMES
             || op == MRT_OP_WW_RESERVE_GENERATION_CELLS
-            || op == MRT_OP_WW_WRITE_CHUNK_SECTIONS_BATCH) ? 1 : 0;
+            || op == MRT_OP_WW_WRITE_CHUNK_SECTIONS_BATCH
+            || op == MRT_OP_WW_WRITE_CHUNK_BIOMES_BATCH) ? 1 : 0;
     }
     return 0;
 }
@@ -1352,7 +1355,7 @@ uint32_t mrt_tw_drain_depth_get(void) {
     return mrt_load_u32_acq(&g_mrt_tw_draining);
 }
 
-/* Replaces the subscriber snapshot for one stage (stage_idx 0..2).
+/* Replaces the subscriber snapshot for one stage (stage_idx 0..3).
  * `raw` contains `count` packed 16-byte LE MrtTwSub entries.
  * When `eligible == 0` or `count == 0` or `count > MRT_TW_MAX_SUBS`, clears the stage bit and wakes waiters. */
 void mrt_tw_set_stage_subs(uint32_t stage_idx, int32_t eligible, const uint8_t *raw, size_t raw_len, uint32_t count) {
@@ -1387,7 +1390,7 @@ static int32_t mrt_tw_entry_blocked_fast(uint32_t bit) {
         || mrt_load_u32_acq(&g_mrt_tw_sim_blocked) != 0u) ? 1 : 0;
 }
 
-/* Attempts to enter a parallel terrain-worker invocation for `stage` (3/4/5).
+/* Attempts to enter a parallel terrain-worker invocation for `stage` (3/4/5/6).
  * Copies the stage's subscriber snapshot into `subs_out` (must hold >= 64*16 = 1024 B),
  * allocates an exclusive `worker_slot` in 0..31 (waiting on g_mrt_tw_cv if all 32 are busy),
  * increments active_total and per-subscriber active_slot[], and initializes TLS.

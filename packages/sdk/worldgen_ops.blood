@@ -22,6 +22,8 @@ pub const CHUNK_STAGE_NOISE: u8 = 3u8
 pub const CHUNK_STAGE_SURFACE: u8 = 4u8
 /// Chunk-generation stage for `HOOK_CHUNK_CARVE` (after `HOOK_CHUNK_SURFACE`, before `primeHeightmaps` and `FEATURES`).
 pub const CHUNK_STAGE_CARVE: u8 = 5u8
+/// Quart biome producer stage before vanilla upscale.
+pub const CHUNK_STAGE_NOISE_BIOMES: u8 = 6u8
 /// Bitmask extracting `CHUNK_STAGE_*` from `EventContext.flags` during `HOOK_CHUNK_GEN` / `HOOK_CHUNK_DECORATE`.
 pub const CHUNK_STAGE_MASK: u32 = 0xFFu32
 
@@ -2836,4 +2838,212 @@ pub fn sim_reset_generation_cells(s: std.sync.Shared<std.sync.Mutex<SimState>>) 
         st.worldgen.gen_cell_chunk_count = 0u64
         st.worldgen.gen_stage = sim_gen_stage_ctx_none()
     })
+}
+
+/// One palette entry fills the whole section without indices.
+pub const BIOME_REC_FLAG_UNIFORM: u8 = 1u8
+/// Dimension and center chunk coordinates.
+pub const WRITE_CHUNK_BIOMES_BATCH_PREFIX_BYTES: u64 = 12u64
+/// Coordinate prefix followed by count and reserved fields.
+pub const WRITE_CHUNK_BIOMES_BATCH_REQ_HDR_BYTES: u64 = 16u64
+/// Maximum request with 256 full palettes and index arrays.
+pub const CHUNK_BIOME_BATCH_MAX_REQ_BYTES: u64 = 149520u64
+
+/// Offsets into a validated quart biome record.
+pub struct ChunkBiomeBatchRecord {
+    /// Absolute section Y.
+    pub sec_y: i32
+    /// True when all quarts use palette entry zero.
+    pub uniform: bool
+    /// Number of hashes.
+    pub palette_len: u64
+    /// First little-endian hash.
+    pub palette_off: u64
+    /// Start of indices or end of uniform record.
+    pub indices_off: u64
+    /// First byte after this record.
+    pub next_off: u64
+}
+
+/// Reads a nonempty batch count and checks reserved bits.
+@budget(max_heap_allocs: 0)
+pub fn decode_chunk_biome_batch_header(payload: [u8]) -> Option<u32> {
+    let .Some(n) = decode_chunk_section_batch_header(payload) else { return .None }
+    if n == 0u32 || payload.len() > CHUNK_BIOME_BATCH_MAX_REQ_BYTES - 12u64 { return .None }
+    .Some(n)
+}
+
+/// Checks record boundaries and flags before exposing offsets.
+@budget(max_heap_allocs: 0)
+pub fn decode_chunk_biome_batch_record(payload: [u8], off: u64) -> Option<ChunkBiomeBatchRecord> {
+    if off > payload.len() || payload.len() - off < 8u64 { return .None }
+    let n: u64 = payload[off + 4u64].to_u64()
+    let flags: u8 = payload[off + 5u64]
+    let uniform: bool = flags == BIOME_REC_FLAG_UNIFORM
+    if n == 0u64 || n > 64u64 || flags > 1u8 || (uniform && n != 1u64)
+        || wire.get_u16_le(payload, off + 6u64) != 0u16 { return .None }
+    let idx: u64 = off + 8u64 + n * 8u64
+    let end: u64 = if uniform { idx } else { idx + 64u64 }
+    if end > payload.len() { return .None }
+    .Some(ChunkBiomeBatchRecord {
+        sec_y: wire.get_i32_le(payload, off), uniform: uniform, palette_len: n,
+        palette_off: off + 8u64, indices_off: idx, next_off: end,
+    })
+}
+/// Validates a complete `write_chunk_biomes_batch` payload (header, exact length, unique `sec_y`, flags, and all indices).
+///
+/// Returns `.Some(section_count)` when valid, or `.None` on any malformed, truncated, duplicate, or trailing-byte input.
+@budget(max_heap_allocs: 0)
+pub fn validate_chunk_biome_batch_payload(payload: [u8]) -> Option<u32> {
+    let .Some(count) = decode_chunk_biome_batch_header(payload) else { return .None }
+    let seen: [i32; 256] = [0i32; 256]
+    let off: u64 = 4u64
+    let s: u64 = 0u64
+    let n: u64 = count.to_u64()
+    while s < n {
+        let .Some(rec) = decode_chunk_biome_batch_record(payload, off) else { return .None }
+        let j: u64 = 0u64
+        while j < s {
+            if seen[j] == rec.sec_y { return .None }
+            j += 1u64
+        }
+        let p: u64 = rec.palette_off
+        while p < rec.indices_off {
+            if wire.get_u64_le(payload, p) == 0u64 { return .None }
+            p += 8u64
+        }
+        seen[s] = rec.sec_y
+        if !rec.uniform {
+            let plen: u64 = rec.palette_len
+            let i: u64 = 0u64
+            while i < 64u64 {
+                let idx: u8 = payload[rec.indices_off + i]
+                if idx != CHUNK_BIOME_UNCHANGED && idx.to_u64() >= plen {
+                    return .None
+                }
+                i += 1u64
+            }
+        }
+        off = rec.next_off
+        s += 1u64
+    }
+    if off != payload.len() { return .None }
+    .Some(count)
+}
+
+/// Encodes a full `OP_WW_WRITE_CHUNK_BIOMES_BATCH` wire request (`12` B prefix + validated `payload`) into `dst`.
+///
+@budget(max_heap_allocs: 0)
+pub fn encode_write_chunk_biomes_batch_req(
+    mut dst: [u8],
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    payload: [u8],
+) -> u64 {
+    if validate_chunk_biome_batch_payload(payload) is .None { return 0u64 }
+    let need: u64 = WRITE_CHUNK_BIOMES_BATCH_PREFIX_BYTES + payload.len()
+    if need > CHUNK_BIOME_BATCH_MAX_REQ_BYTES || dst.len() < need { return 0u64 }
+    wire.put_i32_le(mut dst, 0u64, dim)
+    wire.put_i32_le(mut dst, 4u64, cx)
+    wire.put_i32_le(mut dst, 8u64, cz)
+    let _: u64 = copy_bytes_into(payload, mut dst[WRITE_CHUNK_BIOMES_BATCH_PREFIX_BYTES..need])
+    need
+}
+
+
+/// Reusable quart biome encoder with one record per section.
+pub struct ChunkBiomeBatch {
+    priv buf: Vec<u8>
+    priv count: u16
+    priv seen_y: [i32; 256]
+}
+
+/// Preallocates room for typical full-height batches.
+pub fn chunk_biome_batch_new() -> ChunkBiomeBatch {
+    let b: ChunkBiomeBatch = ChunkBiomeBatch {
+        buf: Vec.with_capacity<u8>(4096u64), count: 0u16, seen_y: [0i32; 256],
+    }
+    chunk_biome_batch_clear(mut b)
+    b
+}
+
+/// Keeps the allocated capacity for the next chunk.
+pub fn chunk_biome_batch_clear(mut b: ChunkBiomeBatch) {
+    b.buf.clear()
+    csb_push_u32_le(mut b.buf, 0u32)
+    b.count = 0u16
+}
+
+/// Borrows the complete payload without its coordinate prefix.
+pub fn chunk_biome_batch_bytes(b: ChunkBiomeBatch) -> [u8] {
+    b.buf.view_of()
+}
+
+/// Appends a single hash without any index bytes.
+pub fn chunk_biome_batch_push_uniform(mut b: ChunkBiomeBatch, sec_y: i32, biome_hash: u64) -> bool {
+    let pal: [u64; 1] = [biome_hash]
+    let empty: [u8; 0] = []
+    chunk_biome_batch_push(mut b, sec_y, pal, empty)
+}
+
+/// Appends 64 YZX quart indices or an empty slice for a uniform section.
+pub fn chunk_biome_batch_push(mut b: ChunkBiomeBatch, sec_y: i32, palette: [u64], indices: [u8]) -> bool {
+    let n: u64 = b.count.to_u64()
+    let uniform: bool = indices.len() == 0u64 && palette.len() == 1u64
+    if n >= 256u64 || palette.len() == 0u64 || palette.len() > 64u64
+        || (!uniform && indices.len() != 64u64) { return false }
+    let j: u64 = 0u64
+    while j < n {
+        if b.seen_y[j] == sec_y { return false }
+        j += 1u64
+    }
+    for idx in indices {
+        if idx != CHUNK_BIOME_UNCHANGED && idx.to_u64() >= palette.len() { return false }
+    }
+    for h in palette { if h == 0u64 { return false } }
+    csb_push_i32_le(mut b.buf, sec_y)
+    b.buf.push(palette.len().to_u8())
+    b.buf.push(if uniform { BIOME_REC_FLAG_UNIFORM } else { 0u8 })
+    csb_push_u16_le(mut b.buf, 0u16)
+    for h in palette {
+        csb_push_u32_le(mut b.buf, (h & 0xFFFFFFFFu64).to_u32())
+        csb_push_u32_le(mut b.buf, (h >> 32u64).to_u32())
+    }
+    for idx in indices { b.buf.push(idx) }
+    b.seen_y[n] = sec_y
+    b.count += 1u16
+    wire.put_u16_le(mut b.buf.view_of_mut(), 0u64, b.count)
+    true
+}
+
+/// Checks every section and registry entry before applying any simulated writes.
+pub fn sim_write_chunk_biomes_batch_locked(mut st: SimState, dim: i32, cx: i32, cz: i32, payload: [u8]) -> bool {
+    if validate_chunk_biome_batch_payload(payload) is .None { return false }
+    let (lo, hi): (i32, i32) = sim_dim_section_range(st, dim)
+    let apply: bool = false
+    while true {
+        let off: u64 = 4u64
+        while off < payload.len() {
+            let .Some(r) = decode_chunk_biome_batch_record(payload, off) else { return false }
+            if r.sec_y < lo || r.sec_y > hi { return false }
+            let pal: [u64; 64] = [0u64; 64]
+            let i: u64 = 0u64
+            while i < r.palette_len {
+                let h: u64 = wire.get_u64_le(payload, r.palette_off + i * 8u64)
+                if h == 0u64 || sim_lookup_biome_id_locked(st, h) is .None { return false }
+                pal[i] = h
+                i += 1u64
+            }
+            if apply {
+                let zeros: [u8; 64] = [0u8; 64]
+                let idx: [u8] = if r.uniform { zeros[0u64..64u64] } else { payload[r.indices_off..r.next_off] }
+                if !sim_write_chunk_biomes_locked(mut st, dim, cx, cz, r.sec_y, pal[0u64..r.palette_len], idx) { return false }
+            }
+            off = r.next_off
+        }
+        if apply { break }
+        apply = true
+    }
+    true
 }

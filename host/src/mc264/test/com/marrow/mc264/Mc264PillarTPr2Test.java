@@ -4217,6 +4217,38 @@ public final class Mc264PillarTPr2Test {
                 new net.minecraft.world.level.ChunkPos(0, 0),
                 net.minecraft.world.level.chunk.UpgradeData.EMPTY,
                 heightAcc, factory, null);
+            check(HostAbi.isHookWired(56) && HostAbi.HOOK_CHUNK_NOISE_BIOMES == (1L << 56)
+                && WorldGenCodec.CHUNK_STAGE_NOISE_BIOMES == 6, "noise biome hook parity");
+            var staged = new Mc264StagedChunkGen.NoiseBiomes(proto);
+            byte[] quart = new byte[64];
+            for (int y = -4; y < 20; y++) {
+                if (y == 19) quart[63] = (byte) 255;
+                staged.write(y, List.of(pRef), quart, 0);
+            }
+            check(!staged.commit(HostAbi.OUT_CANCEL_EVENT, proto, factory)
+                && proto.getNoiseBiomeChunk() == null, "one missing quart falls back without publishing");
+            java.util.Arrays.fill(quart, (byte) 255);
+            quart[63] = 0;
+            staged.write(19, List.of(dRef), quart, 0);
+            check(!staged.commit(0, proto, factory) && !staged.commit(-1, proto, factory)
+                && proto.getNoiseBiomeChunk() == null, "uncancelled or failed producer falls back");
+            check(staged.commit(HostAbi.OUT_CANCEL_EVENT, proto, factory)
+                && proto.getNoiseBiomeChunk().getSection(19).get(3, 3, 3) == dRef
+                && proto.getNoiseBiomeChunk().getSection(-4).get(0, 0, 0) == pRef
+                && proto.getSection(23).getBiome(15, 15, 15) == pRef, "commit publishes only noise quarts");
+            var batch = java.nio.ByteBuffer.allocate(120).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            batch.position(12);
+            batch.putInt(2).putInt(-4).putInt(257).putLong(1L);
+            batch.putInt(19).putInt(2).putLong(1L).putLong(2L).put(new byte[64]);
+            batch.put(119, (byte) 255);
+            check(WorldGenCodec.validateChunkBiomesBatchRequest(batch.array(), 120) == 2, "uniform and mixed");
+            for (int len = 0; len < 120; len++) {
+                check(WorldGenCodec.validateChunkBiomesBatchRequest(batch.array(), len) < 0, "reject truncated batch");
+            }
+            batch.put(119, (byte) 2);
+            check(WorldGenCodec.validateChunkBiomesBatchRequest(batch.array(), 120) < 0, "reject invalid index");
+            batch.put(119, (byte) 1).putInt(32, -4);
+            check(WorldGenCodec.validateChunkBiomesBatchRequest(batch.array(), 120) < 0, "reject duplicate Y");
             proto.fillNoiseBiomesFromNoise(factory, (qx, qy, qz) -> pRef);
             var sec = proto.getSection(proto.getSectionIndexFromSectionY(4));
             byte[] idxs = new byte[WorldGenCodec.CHUNK_BIOME_QUART_VOL];
