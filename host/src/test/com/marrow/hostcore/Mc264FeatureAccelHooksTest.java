@@ -5,6 +5,9 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.lang.classfile.ClassFile;
 import java.lang.classfile.ClassHierarchyResolver;
+import java.lang.classfile.Instruction;
+import java.lang.classfile.Opcode;
+import java.lang.classfile.instruction.InvokeInstruction;
 import java.lang.classfile.constantpool.ClassEntry;
 import java.lang.constant.ClassDesc;
 import java.nio.file.Files;
@@ -89,9 +92,9 @@ public final class Mc264FeatureAccelHooksTest {
     }
 
     public static void main(String[] args) throws Exception {
-        Set<String> targets = Mc264FeatureAccelHooks.targetClasses(false);
-        check(targets.equals(Mc264FeatureAccelHooks.targetClasses(true)) && targets.size() == 7,
-            "7 shared targets on client and dedicated server");
+        Set<String> targets = Mc264FeatureAccelHooks.targets(true);
+        check(Mc264FeatureAccelHooks.targets(false).size() == 7 && targets.size() == 11,
+            "7 base targets and 4 parallel targets");
         check(Mc264FeatureAccelHooks.patchClass(null, new byte[0], false, null) == null, "null name");
         check(Mc264FeatureAccelHooks.patchClass(Mc264FeatureAccelHooks.CLS_ORE_FEATURE, null, false, null) == null,
             "null bytes");
@@ -134,12 +137,16 @@ public final class Mc264FeatureAccelHooksTest {
                 try (InputStream in = jars.getFirst().getInputStream(je)) {
                     original = in.readAllBytes();
                 }
+                boolean base = Mc264FeatureAccelHooks.targets(false).contains(name);
+                byte[] disabled = Mc264FeatureAccelHooks.patchClass(name, original, false, false, resolver);
+                check((disabled != null) == base, "startup gate " + name);
+                check(cf.verify(base ? disabled : original).isEmpty(), "disabled verification " + name);
                 for (boolean server : new boolean[] { true, false }) {
                     for (String order : orders) {
                         byte[] bytes = original;
                         for (char step : order.toCharArray()) {
                             byte[] next = switch (step) {
-                                case 'f' -> Mc264FeatureAccelHooks.patchClass(name, bytes, server, resolver);
+                                case 'f' -> Mc264FeatureAccelHooks.patchClass(name, bytes, server, true, resolver);
                                 case 'w' -> Mc264WorldgenAccelHooks.patchClass(name, bytes, server, resolver);
                                 case 's' -> Mc264StorageAccelHooks.patchClass(name, bytes, server, resolver);
                                 case 'l' -> Mc264LightAccelHooks.patchClass(name, bytes, server, resolver);
@@ -154,9 +161,35 @@ public final class Mc264FeatureAccelHooksTest {
                                 bytes = next;
                             }
                         }
+                        for (var method : cf.parse(bytes).methods()) {
+                            String target = method.methodName().stringValue();
+                            if ((name.endsWith("/StructureStart") && target.equals("placeInChunk"))
+                                    || (name.endsWith("/RandomizedIntStateProvider") && target.equals("getState")))
+                                check((method.flags().flagsMask() & ClassFile.ACC_SYNCHRONIZED) != 0, target);
+                            if (target.equals("generateFeatures")) {
+                                var calls = new ArrayList<String>();
+                                for (var e : method.code().orElseThrow())
+                                    if (e instanceof InvokeInstruction v) calls.add(v.name().stringValue());
+                                check(calls.getFirst().equals("tryGenerateFeaturesParallel")
+                                                && calls.contains("onGenerateFeaturesApplyBiomeDecoration"),
+                                        "composed dispatch " + order);
+                            }
+                            if (target.equals("generateBox") && method.methodType().stringValue()
+                                    .contains("IIIIIIZLnet/minecraft/util/RandomSource;")) {
+                                var code = method.code().orElseThrow();
+                                int enters = 0, exits = 0;
+                                for (var e : code)
+                                    if (e instanceof Instruction i) {
+                                        if (i.opcode() == Opcode.MONITORENTER) enters++;
+                                        if (i.opcode() == Opcode.MONITOREXIT) exits++;
+                                    }
+                                check(enters == 1 && exits == 2 && !code.exceptionHandlers().isEmpty(),
+                                        "selector monitor");
+                            }
+                        }
                         var errors = cf.verify(bytes);
                         check(errors.isEmpty(), "verify " + name + " " + order + " server=" + server + ": " + errors);
-                        check(Mc264FeatureAccelHooks.patchClass(name, bytes, server, resolver) == null,
+                        check(Mc264FeatureAccelHooks.patchClass(name, bytes, server, true, resolver) == null,
                             "idempotent " + name + " " + order);
                     }
                 }

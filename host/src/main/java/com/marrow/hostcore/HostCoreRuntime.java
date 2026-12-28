@@ -4089,6 +4089,7 @@ public final class HostCoreRuntime {
         "marrow.accel.light",
         "marrow.accel.worldgen",
         "marrow.accel.features",
+        "marrow.accel.features.parallel",
         PROP_ALLOW_SOURCE_MODS,
         "marrow.allowWorldDowngrade",
         "marrow.backend",
@@ -4294,6 +4295,7 @@ public final class HostCoreRuntime {
                 || "marrow.accel.light".equals(name)
                 || "marrow.accel.worldgen".equals(name)
                 || "marrow.accel.features".equals(name)
+                || "marrow.accel.features.parallel".equals(name)
                 || CpuIsaCheck.PROP_ALLOW_LEGACY.equals(name)) {
             return false;
         }

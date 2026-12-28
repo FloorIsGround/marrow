@@ -6,6 +6,10 @@ import static java.lang.classfile.ClassFile.ACC_SYNTHETIC;
 import static java.lang.constant.ConstantDescs.CD_Object;
 import static java.lang.constant.ConstantDescs.CD_int;
 
+import static java.lang.classfile.ClassFile.ACC_SYNCHRONIZED;
+import java.lang.classfile.AccessFlags;
+import java.lang.classfile.Instruction;
+import java.lang.classfile.Opcode;
 import java.lang.classfile.ClassBuilder;
 import java.lang.classfile.ClassElement;
 import java.lang.classfile.ClassFile;
@@ -31,7 +35,7 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Optional, default-off offline bytecode transforms for single-threaded Minecraft {@code 26.4.1}
+ * Optional, default-off offline bytecode transforms for Minecraft {@code 26.4.1}
  * {@code ChunkStatus.FEATURES} placement ({@code -Dmarrow.accel.features=true}).
  *
  * <p>All Minecraft types are referenced strictly symbolically (zero compile-time Minecraft or
@@ -84,6 +88,28 @@ public final class Mc264FeatureAccelHooks {
     private static final ClassDesc CD_WORLD_GEN_LEVEL = cd(LEVEL + "WorldGenLevel");
     private static final ClassDesc CD_CHUNK_GENERATOR = cd(CLS_CHUNK_GENERATOR);
 
+    private static final String TASKS = CHUNK + "status/ChunkStatusTasks";
+    private static final String PIECE = GEN + "structure/StructurePiece";
+    private static final String START = GEN + "structure/StructureStart";
+    private static final String PROVIDER = GEN + "feature/stateproviders/RandomizedIntStateProvider";
+    private static final String BOX = "L" + GEN + "structure/BoundingBox;";
+    private static final String WORLD = "(L" + LEVEL + "WorldGenLevel;";
+    private static final String RANDOM = "Lnet/minecraft/util/RandomSource;";
+    private static final Map<String, String> DESCRIPTORS = Map.of(
+            TASKS, "(L" + CHUNK + "status/WorldGenContext;L" + CHUNK
+                    + "status/ChunkStep;Lnet/minecraft/util/StaticCache2D;L" + CHUNK
+                    + "ChunkAccess;)Ljava/util/concurrent/CompletableFuture;",
+            PIECE, WORLD + BOX + "IIIIIIZ" + RANDOM + "L" + PIECE + "$BlockSelector;)V",
+            START, WORLD + "L" + LEVEL + "StructureManager;L" + CHUNK + "ChunkGenerator;"
+                    + RANDOM + BOX + "L" + LEVEL + "ChunkPos;)V",
+            PROVIDER, "(L" + LEVEL + "LevelAccessor;" + RANDOM
+                    + "Lnet/minecraft/core/BlockPos;)L" + LEVEL + "block/state/BlockState;");
+
+    private static final Map<String, Set<String>> PARALLEL_METHODS = Map.of(
+        TASKS, Set.of("generateFeatures"), PIECE, Set.of("generateBox"),
+        START, Set.of("placeInChunk"), PROVIDER, Set.of("getState")
+    );
+
     private static final Map<String, Set<String>> TARGET_METHODS = Map.of(
         CLS_WORLD_GEN_REGION, Set.of("getBlockState", "getFluidState"),
         CLS_LEVEL_READER, Set.of("getBiome"),
@@ -96,7 +122,14 @@ public final class Mc264FeatureAccelHooks {
 
     /** Returns the internal class names patched by this optional accelerator (identical on client and server). */
     public static Set<String> targetClasses(boolean dedicatedServer) {
-        return TARGET_METHODS.keySet();
+        return targets(Boolean.getBoolean("marrow.accel.features.parallel"));
+    }
+
+    static Set<String> targets(boolean includeParallel) {
+        if (!includeParallel) return TARGET_METHODS.keySet();
+        var names = new java.util.HashSet<>(TARGET_METHODS.keySet());
+        names.addAll(PARALLEL_METHODS.keySet());
+        return Set.copyOf(names);
     }
 
     private static ClassDesc cd(String internalName) {
@@ -125,10 +158,16 @@ public final class Mc264FeatureAccelHooks {
     public static byte[] patchClass(
         String internalName, byte[] bytes, boolean dedicatedServer, ClassHierarchyResolver resolver
     ) {
+        return patchClass(internalName, bytes, dedicatedServer,
+            Boolean.getBoolean("marrow.accel.features.parallel"), resolver);
+    }
+
+    static byte[] patchClass(String internalName, byte[] bytes, boolean dedicatedServer,
+                             boolean includeParallel, ClassHierarchyResolver resolver) {
         if (internalName == null || bytes == null) {
             return null;
         }
-        Set<String> methods = TARGET_METHODS.get(internalName);
+        Set<String> methods = TARGET_METHODS.getOrDefault(internalName, includeParallel ? PARALLEL_METHODS.get(internalName) : null);
         if (methods == null) {
             return null;
         }
@@ -136,6 +175,25 @@ public final class Mc264FeatureAccelHooks {
         ClassFile cf = ClassFile.of(ClassHierarchyResolverOption.of(eff));
         ClassModel model = cf.parse(bytes);
         ClassDesc owner = cd(internalName);
+
+        String descriptor = DESCRIPTORS.get(internalName);
+        if (descriptor != null) {
+            MethodModel method = model.methods().stream()
+                .filter(m -> methods.contains(m.methodName().stringValue()) && m.methodType().equalsString(descriptor))
+                .findFirst().orElseThrow();
+            if (internalName.equals(START) || internalName.equals(PROVIDER)) {
+                if ((method.flags().flagsMask() & ACC_SYNCHRONIZED) != 0) return null;
+                return cf.transformClass(model, ClassTransform.transformingMethods(m -> m == method, (b, e) -> {
+                    if (e instanceof AccessFlags flags) b.withFlags(flags.flagsMask() | ACC_SYNCHRONIZED);
+                    else b.with(e);
+                }));
+            }
+            if (internalName.equals(PIECE)) {
+                for (var e : method.code().orElseThrow()) {
+                    if (e instanceof Instruction i && i.opcode() == Opcode.MONITORENTER) return null;
+                }
+            }
+        }
 
         String bridge = switch (internalName) {
             case CLS_WORLD_GEN_REGION -> BRIDGE_PREFIX + "RegionCacheBridge";
@@ -158,7 +216,8 @@ public final class Mc264FeatureAccelHooks {
                     b.withInterfaceSymbols(ifaces);
                     return;
                 }
-                if (e instanceof MethodModel m && methods.contains(m.methodName().stringValue())) {
+                if (e instanceof MethodModel m && methods.contains(m.methodName().stringValue())
+                    && (descriptor == null || m.methodType().equalsString(descriptor))) {
                     b.transformMethod(m, MethodTransform.transformingCode(new FeatureCode(owner, m, hits)));
                     return;
                 }
@@ -245,6 +304,7 @@ public final class Mc264FeatureAccelHooks {
         private final int[] hits;
         private String pendingTerminal;
         private Label pendingDone;
+        private Label selectorStart;
 
         FeatureCode(ClassDesc owner, MethodModel method, int[] hits) {
             this.owner = owner;
@@ -255,6 +315,17 @@ public final class Mc264FeatureAccelHooks {
 
         @Override
         public void atStart(CodeBuilder cb) {
+            if (name.equals("generateFeatures")) {
+                hits[0]++;
+                Label fallback = cb.newLabel();
+                cb.aload(0).aload(1).aload(2).aload(3)
+                    .invokestatic(CD_RUNTIME, "tryGenerateFeaturesParallel", method.methodTypeSymbol())
+                    .dup().ifnull(fallback).areturn().labelBinding(fallback).pop();
+            }
+            if (name.equals("generateBox")) {
+                selectorStart = cb.newLabel();
+                cb.aload(11).ifnull(selectorStart).aload(11).monitorenter().labelBinding(selectorStart);
+            }
             if (name.equals("doPlace")) {
                 hits[0]++;
                 Label vanilla = cb.newLabel();
@@ -296,6 +367,17 @@ public final class Mc264FeatureAccelHooks {
 
         @Override
         public void accept(CodeBuilder cb, CodeElement e) {
+            if (selectorStart != null && e instanceof ReturnInstruction) {
+                hits[0]++;
+                Label end = cb.newLabel();
+                Label handler = cb.newLabel();
+                Label done = cb.newLabel();
+                Label rethrow = cb.newLabel();
+                cb.labelBinding(end).aload(11).ifnull(done).aload(11).monitorexit().labelBinding(done).return_()
+                    .labelBinding(handler).aload(11).ifnull(rethrow).aload(11).monitorexit().labelBinding(rethrow).athrow()
+                    .exceptionCatchAll(selectorStart, end, handler);
+                return;
+            }
             if (name.equals("<init>") && e instanceof ReturnInstruction) {
                 hits[0]++;
                 Label skip = cb.newLabel();
