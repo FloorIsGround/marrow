@@ -1,5 +1,6 @@
 package com.marrow.mc264;
 
+import com.marrow.hostcore.PerfAccelConfig;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
@@ -88,29 +89,34 @@ public final class LightAccelState {
         return out;
     }
 
+    /** Returns {@code true} when lighting acceleration is enabled and not bypassed by Vessel config. */
+    public static boolean isActive() {
+        return lightAccel && !PerfAccelConfig.isVesselMasterOrParityDisabled();
+    }
+
     /** Returns {@code true} when {@code ChunkSkyLightSources.findLowestSourceBelow} skipping is active. */
     public static boolean isSkyHeightEnabled() {
-        return lightAccel && !DISABLE_SKY_HEIGHT;
+        return !DISABLE_SKY_HEIGHT && isActive();
     }
 
     /** Returns {@code true} when {@code ThreadedLevelLightEngine} coalescing and fast drain are active. */
     public static boolean isThreadedEnabled() {
-        return lightAccel && !DISABLE_THREADED;
+        return !DISABLE_THREADED && isActive();
     }
 
     /** Returns {@code true} when 64-bucket COW {@code DataLayerStorageMap} storage is active. */
     public static boolean isCowEnabled() {
-        return lightAccel && !DISABLE_COW;
+        return !DISABLE_COW && isActive();
     }
 
     /** Returns {@code true} when the in-place {@code BlockLightEngine} BFS fast path is active. */
     public static boolean isBlockBfsEnabled() {
-        return lightAccel && !DISABLE_BLOCK_BFS;
+        return !DISABLE_BLOCK_BFS && isActive();
     }
 
     /** Returns {@code true} when the in-place {@code SkyLightEngine} BFS fast path is active. */
     public static boolean isSkyBfsEnabled() {
-        return lightAccel && !DISABLE_SKY_BFS;
+        return !DISABLE_SKY_BFS && isActive();
     }
 
     /** Formats a single-line summary of lighting acceleration activity for logs and benchmarks. */
