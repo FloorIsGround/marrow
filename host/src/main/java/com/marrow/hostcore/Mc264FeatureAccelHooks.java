@@ -7,7 +7,9 @@ import static java.lang.constant.ConstantDescs.CD_Object;
 import static java.lang.constant.ConstantDescs.CD_int;
 
 import static java.lang.classfile.ClassFile.ACC_SYNCHRONIZED;
+import static java.lang.classfile.ClassFile.ACC_VOLATILE;
 import java.lang.classfile.AccessFlags;
+import java.lang.classfile.FieldModel;
 import java.lang.classfile.Instruction;
 import java.lang.classfile.Opcode;
 import java.lang.classfile.ClassBuilder;
@@ -181,7 +183,31 @@ public final class Mc264FeatureAccelHooks {
             MethodModel method = model.methods().stream()
                 .filter(m -> methods.contains(m.methodName().stringValue()) && m.methodType().equalsString(descriptor))
                 .findFirst().orElseThrow();
-            if (internalName.equals(START) || internalName.equals(PROVIDER)) {
+            if (internalName.equals(START)) {
+                FieldModel cachedBox = model.fields().stream()
+                    .filter(f -> f.fieldName().equalsString("cachedBoundingBox") && f.fieldType().equalsString(BOX))
+                    .findFirst().orElseThrow();
+                if ((method.flags().flagsMask() & ACC_SYNCHRONIZED) != 0
+                    && (cachedBox.flags().flagsMask() & ACC_VOLATILE) != 0) {
+                    return null;
+                }
+                ClassTransform syncPlace = ClassTransform.transformingMethods(m -> m == method, (b, e) -> {
+                    if (e instanceof AccessFlags flags) b.withFlags(flags.flagsMask() | ACC_SYNCHRONIZED);
+                    else b.with(e);
+                });
+                ClassTransform volatileBox = (cb, ce) -> {
+                    if (ce instanceof FieldModel f && f == cachedBox) {
+                        cb.transformField(f, (fb, fe) -> {
+                            if (fe instanceof AccessFlags flags) fb.withFlags(flags.flagsMask() | ACC_VOLATILE);
+                            else fb.with(fe);
+                        });
+                    } else {
+                        cb.with(ce);
+                    }
+                };
+                return cf.transformClass(model, syncPlace.andThen(volatileBox));
+            }
+            if (internalName.equals(PROVIDER)) {
                 if ((method.flags().flagsMask() & ACC_SYNCHRONIZED) != 0) return null;
                 return cf.transformClass(model, ClassTransform.transformingMethods(m -> m == method, (b, e) -> {
                     if (e instanceof AccessFlags flags) b.withFlags(flags.flagsMask() | ACC_SYNCHRONIZED);

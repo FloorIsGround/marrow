@@ -100,7 +100,7 @@ public final class FeatureAccelRuntime {
         var runtime = adapter == null ? null : adapter.runtime();
         long mask = runtime == null ? 0L : runtime.activeHooksMask();
         boolean extHooks = runtime != null && runtime.hasActiveExtHooks();
-        if (!canDispatch(mask, extHooks)) {
+        if (!canDispatch(mask, extHooks, SharedConstants.DEBUG_FEATURE_COUNT)) {
             // ConsecutiveExecutor serializes admissions. Drain before handing control back to vanilla.
             RegionLock existing = lockFor(context.level(), false);
             if (existing != null && !existing.awaitIdle(TimeUnit.MINUTES.toNanos(1))) {
@@ -124,8 +124,13 @@ public final class FeatureAccelRuntime {
     }
 
     static boolean canDispatch(long mask, boolean extHooks) {
+        return canDispatch(mask, extHooks, false);
+    }
+
+    static boolean canDispatch(long mask, boolean extHooks, boolean debugFeatureCount) {
         // FeaturePlace shares the extension activation bit with other extended hooks.
-        return FeatureAccelState.isParallelFeaturesEnabled() && !extHooks
+        // FeatureCountTracker uses an unsynchronized FastUtil map when DEBUG_FEATURE_COUNT is set.
+        return FeatureAccelState.isParallelFeaturesEnabled() && !extHooks && !debugFeatureCount
             && (mask & HostAbi.HOOK_CHUNK_DECORATE) == 0;
     }
 
