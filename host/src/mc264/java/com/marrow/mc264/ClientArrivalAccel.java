@@ -84,12 +84,14 @@ public final class ClientArrivalAccel {
 
     // Direction ordinals verified against net.minecraft.core.Direction:
     // DOWN=0, UP=1, NORTH=2, SOUTH=3, WEST=4, EAST=5.
-    private static final int DIR_DOWN = Direction.DOWN.ordinal();
-    private static final int DIR_UP = Direction.UP.ordinal();
-    private static final int DIR_NORTH = Direction.NORTH.ordinal();
-    private static final int DIR_SOUTH = Direction.SOUTH.ordinal();
-    private static final int DIR_WEST = Direction.WEST.ordinal();
-    private static final int DIR_EAST = Direction.EAST.ordinal();
+    // Avoid touching Direction.<clinit> here so unit tests on the slim CI classpath
+    // (without commons-lang3) can initialize ClientArrivalAccel cleanly.
+    static final int DIR_DOWN = 0;
+    static final int DIR_UP = 1;
+    static final int DIR_NORTH = 2;
+    static final int DIR_SOUTH = 3;
+    static final int DIR_WEST = 4;
+    static final int DIR_EAST = 5;
 
     private static final int[] EDGE_INDICES = buildEdgeIndices();
     private static final ThreadLocal<VisScratch> TL_VIS = ThreadLocal.withInitial(VisScratch::new);
@@ -321,9 +323,9 @@ public final class ClientArrivalAccel {
     }
 
     static boolean isPreVisCandidate(int cx, int cy, int cz, PriorityView view) {
-        int ox = SectionPos.sectionToBlockCoord(cx);
-        int oy = SectionPos.sectionToBlockCoord(cy);
-        int oz = SectionPos.sectionToBlockCoord(cz);
+        int ox = cx << 4;
+        int oy = cy << 4;
+        int oz = cz << 4;
         double dx = (ox + 8.0) - view.camX;
         double dy = (oy + 8.0) - view.camY;
         double dz = (oz + 8.0) - view.camZ;

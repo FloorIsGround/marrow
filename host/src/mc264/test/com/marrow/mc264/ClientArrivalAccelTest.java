@@ -30,10 +30,20 @@ import org.joml.Matrix4f;
  * </ol>
  */
 public final class ClientArrivalAccelTest {
-    private static final Direction[] DIRS = Direction.values();
+    private static final boolean HAS_COMMONS_LANG3 = probeCommonsLang3();
     private static int checks;
 
     private ClientArrivalAccelTest() {}
+
+    private static boolean probeCommonsLang3() {
+        try {
+            Class.forName("org.apache.commons.lang3.StringEscapeUtils", false,
+                ClientArrivalAccelTest.class.getClassLoader());
+            return true;
+        } catch (ClassNotFoundException e) {
+            return false;
+        }
+    }
 
     private static void check(boolean cond, String msg) {
         checks++;
@@ -135,7 +145,7 @@ public final class ClientArrivalAccelTest {
         }
     }
 
-    private static long referenceVisBits(boolean[] solid) {
+    private static long referenceVisBitsVanilla(boolean[] solid) {
         VisGraph vg = new VisGraph();
         BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
         for (int y = 0; y < 16; y++) {
@@ -149,9 +159,10 @@ public final class ClientArrivalAccelTest {
             }
         }
         VisibilitySet vs = vg.resolve();
+        Direction[] dirs = Direction.values();
         long bits = 0L;
-        for (Direction a : DIRS) {
-            for (Direction b : DIRS) {
+        for (Direction a : dirs) {
+            for (Direction b : dirs) {
                 if (vs.visibilityBetween(a, b)) {
                     bits |= 1L << (a.ordinal() * 6 + b.ordinal());
                 }
@@ -160,8 +171,102 @@ public final class ClientArrivalAccelTest {
         return bits;
     }
 
+    /**
+     * Independent 3D 6-neighbor flood-fill oracle matching {@code VisGraph.resolve()} without
+     * touching {@code Direction.<clinit>} (which pulls {@code commons-lang3}, absent on the slim
+     * 18-JAR CI compile/test classpath).
+     */
+    private static long referenceVisBitsStandalone(boolean[] solid) {
+        int solidCount = 0;
+        for (boolean b : solid) {
+            if (b) {
+                solidCount++;
+            }
+        }
+        if (solidCount < 256) {
+            return ClientArrivalAccel.ALL_VIS_BITS;
+        }
+        if (solidCount >= 4096) {
+            return 0L;
+        }
+        boolean[] visited = new boolean[4096];
+        int[] q = new int[4096];
+        long bits = 0L;
+        for (int y0 = 0; y0 < 16; y0++) {
+            for (int z0 = 0; z0 < 16; z0++) {
+                for (int x0 = 0; x0 < 16; x0++) {
+                    if (x0 != 0 && x0 != 15 && y0 != 0 && y0 != 15 && z0 != 0 && z0 != 15) {
+                        continue;
+                    }
+                    int start = (y0 << 8) | (z0 << 4) | x0;
+                    if (solid[start] || visited[start]) {
+                        continue;
+                    }
+                    visited[start] = true;
+                    int head = 0;
+                    int tail = 0;
+                    q[tail++] = start;
+                    int faceMask = 0;
+                    while (head < tail) {
+                        int cur = q[head++];
+                        int x = cur & 15;
+                        int z = (cur >>> 4) & 15;
+                        int y = cur >>> 8;
+                        if (y == 0) {
+                            faceMask |= 1 << ClientArrivalAccel.DIR_DOWN;
+                        } else if (!solid[cur - 256] && !visited[cur - 256]) {
+                            visited[cur - 256] = true;
+                            q[tail++] = cur - 256;
+                        }
+                        if (y == 15) {
+                            faceMask |= 1 << ClientArrivalAccel.DIR_UP;
+                        } else if (!solid[cur + 256] && !visited[cur + 256]) {
+                            visited[cur + 256] = true;
+                            q[tail++] = cur + 256;
+                        }
+                        if (z == 0) {
+                            faceMask |= 1 << ClientArrivalAccel.DIR_NORTH;
+                        } else if (!solid[cur - 16] && !visited[cur - 16]) {
+                            visited[cur - 16] = true;
+                            q[tail++] = cur - 16;
+                        }
+                        if (z == 15) {
+                            faceMask |= 1 << ClientArrivalAccel.DIR_SOUTH;
+                        } else if (!solid[cur + 16] && !visited[cur + 16]) {
+                            visited[cur + 16] = true;
+                            q[tail++] = cur + 16;
+                        }
+                        if (x == 0) {
+                            faceMask |= 1 << ClientArrivalAccel.DIR_WEST;
+                        } else if (!solid[cur - 1] && !visited[cur - 1]) {
+                            visited[cur - 1] = true;
+                            q[tail++] = cur - 1;
+                        }
+                        if (x == 15) {
+                            faceMask |= 1 << ClientArrivalAccel.DIR_EAST;
+                        } else if (!solid[cur + 1] && !visited[cur + 1]) {
+                            visited[cur + 1] = true;
+                            q[tail++] = cur + 1;
+                        }
+                    }
+                    for (int a = 0; a < 6; a++) {
+                        if ((faceMask & (1 << a)) == 0) {
+                            continue;
+                        }
+                        for (int b = 0; b < 6; b++) {
+                            if ((faceMask & (1 << b)) != 0) {
+                                bits |= 1L << (a * 6 + b);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return bits;
+    }
+
     private static void verifyVisParity(String label, boolean[] solid) {
-        long expected = referenceVisBits(solid);
+        long expected = HAS_COMMONS_LANG3 ? referenceVisBitsVanilla(solid) : referenceVisBitsStandalone(solid);
         long[] opaque = new long[64];
         int solidCount = 0;
         for (int i = 0; i < 4096; i++) {
@@ -177,7 +282,21 @@ public final class ClientArrivalAccelTest {
                 + " actual=0x" + Long.toHexString(actual));
     }
 
+    private static void verifyDirectionOrdinalsIfAvailable() {
+        if (!HAS_COMMONS_LANG3) {
+            System.out.println("[ClientArrivalAccelTest] NOTE: commons-lang3 absent; using standalone BFS oracle");
+            return;
+        }
+        check(Direction.DOWN.ordinal() == ClientArrivalAccel.DIR_DOWN, "DIR_DOWN ordinal");
+        check(Direction.UP.ordinal() == ClientArrivalAccel.DIR_UP, "DIR_UP ordinal");
+        check(Direction.NORTH.ordinal() == ClientArrivalAccel.DIR_NORTH, "DIR_NORTH ordinal");
+        check(Direction.SOUTH.ordinal() == ClientArrivalAccel.DIR_SOUTH, "DIR_SOUTH ordinal");
+        check(Direction.WEST.ordinal() == ClientArrivalAccel.DIR_WEST, "DIR_WEST ordinal");
+        check(Direction.EAST.ordinal() == ClientArrivalAccel.DIR_EAST, "DIR_EAST ordinal");
+    }
+
     private static void testVisibilityParity() {
+        verifyDirectionOrdinalsIfAvailable();
         // 1. All air
         verifyVisParity("all_air", new boolean[4096]);
 
