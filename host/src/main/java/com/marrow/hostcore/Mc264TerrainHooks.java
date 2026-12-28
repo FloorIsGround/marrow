@@ -1297,6 +1297,12 @@ public final class Mc264TerrainHooks {
         );
         String decodeCentroidsDesc = "(Ljava/nio/ByteBuffer;ILcom/mojang/blaze3d/vertex/VertexFormat;"
             + "Lcom/mojang/blaze3d/vertex/CompactVectorArray;I)V";
+        if (hasMethodInvoke(model, "decodeQuadCentroidsFromPerFaceData", decodePerFaceDesc,
+                ACCEL, "tryDecodeCompactQuadCentroids")
+            && hasMethodInvoke(model, "decodeQuadCentroids", decodeCentroidsDesc,
+                TRANSLUCENT_SORT, "tryDecodeQuadCentroids")) {
+            return null;
+        }
         MethodTypeDesc centroidsHookDesc = MethodTypeDesc.ofDescriptor(
             "(Ljava/nio/ByteBuffer;ILcom/mojang/blaze3d/vertex/VertexFormat;"
                 + "Lcom/mojang/blaze3d/vertex/CompactVectorArray;I)Z"
@@ -1395,6 +1401,7 @@ public final class Mc264TerrainHooks {
         require(hasInstanceField(model, "indexType", "Lcom/mojang/renderpearl/api/pipeline/IndexType;"),
             CLS_MESH_DATA_SORT_STATE, "field indexType");
 
+        ClassDesc cdResult = ClassDesc.ofInternalName("com/mojang/blaze3d/vertex/ByteBufferBuilder$Result");
         String buildDesc = "(Lcom/mojang/blaze3d/vertex/ByteBufferBuilder;"
             + "Lcom/mojang/blaze3d/vertex/VertexSorting;)"
             + "Lcom/mojang/blaze3d/vertex/ByteBufferBuilder$Result;";
@@ -1406,7 +1413,7 @@ public final class Mc264TerrainHooks {
                 + "Lcom/mojang/renderpearl/api/pipeline/IndexType;"
                 + "Lcom/mojang/blaze3d/vertex/ByteBufferBuilder;"
                 + "Lcom/mojang/blaze3d/vertex/VertexSorting;)"
-                + "Lcom/mojang/blaze3d/vertex/ByteBufferBuilder$Result;"
+                + "Ljava/lang/Object;"
         );
         String writeDesc = "(Ljava/nio/ByteBuffer;Lcom/mojang/blaze3d/vertex/VertexSorting;)V";
         MethodTypeDesc writeHookDesc = MethodTypeDesc.ofDescriptor(
@@ -1434,7 +1441,9 @@ public final class Mc264TerrainHooks {
                             code.aload(2);
                             code.invokestatic(CD_TRANSLUCENT_SORT, "tryBuildSortedIndexBuffer", buildHookDesc);
                             code.dup();
-                            code.ifnull(fallback);
+                            code.getstatic(CD_TRANSLUCENT_SORT, "UNHANDLED", ConstantDescs.CD_Object);
+                            code.if_acmpeq(fallback);
+                            code.checkcast(cdResult);
                             code.areturn();
                             code.labelBinding(fallback);
                             code.pop();

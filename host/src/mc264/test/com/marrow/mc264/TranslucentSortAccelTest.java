@@ -51,8 +51,9 @@ public final class TranslucentSortAccelTest {
                 "byDistance(vec) null on bare Marrow");
             check(TranslucentSortAccel.tryCreateByFunction(v -> v.x()) == null,
                 "byFunction null on bare Marrow");
-            check(TranslucentSortAccel.tryBuildSortedIndexBuffer(cva, IndexType.SHORT, null, VertexSorting.DISTANCE_TO_ORIGIN) == null,
-                "tryBuildSortedIndexBuffer null on bare Marrow");
+            check(TranslucentSortAccel.tryBuildSortedIndexBuffer(cva, IndexType.SHORT, null, VertexSorting.DISTANCE_TO_ORIGIN)
+                    == TranslucentSortAccel.UNHANDLED,
+                "tryBuildSortedIndexBuffer UNHANDLED on bare Marrow");
             check(!TranslucentSortAccel.tryWriteSortedIndexBuffer(cva, IndexType.SHORT, bb, VertexSorting.DISTANCE_TO_ORIGIN),
                 "tryWriteSortedIndexBuffer false on bare Marrow");
             check(!TranslucentSortAccel.tryDecodeVanillaQuadCentroids(bb, 4, null, cva, 0),
@@ -380,6 +381,22 @@ public final class TranslucentSortAccelTest {
                 VertexSorting.byDistance(reentrantFn),
                 TranslucentSortAccel.tryCreateByFunction(reentrantFn),
                 ByteOrder.LITTLE_ENDIAN, false, 0);
+
+            // 9. CompactVectorArray subclass with negative size() falls back cleanly.
+            CompactVectorArray negCva = new CompactVectorArray(0) {
+                @Override
+                public int size() {
+                    return -1;
+                }
+            };
+            check(!TranslucentSortAccel.tryWriteSortedIndexBuffer(
+                negCva, IndexType.SHORT,
+                ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN),
+                VertexSorting.DISTANCE_TO_ORIGIN),
+                "negative size() falls back to vanilla");
+            check(TranslucentSortAccel.tryBuildSortedIndexBuffer(
+                negCva, IndexType.SHORT, null, VertexSorting.DISTANCE_TO_ORIGIN) == TranslucentSortAccel.UNHANDLED,
+                "negative size() tryBuildSortedIndexBuffer returns UNHANDLED");
         } finally {
             RenderpearlTerrainAccel.terrainRebuildEnabled = prev;
         }
@@ -416,23 +433,28 @@ public final class TranslucentSortAccelTest {
         boolean prev = RenderpearlTerrainAccel.terrainRebuildEnabled;
         RenderpearlTerrainAccel.terrainRebuildEnabled = true;
         try {
-            // 1. Verify writeIndicesDirect byte-for-byte on native addresses for SHORT and INT.
+            // 1. Verify writeIndicesDirect byte-for-byte on both aligned and unaligned (+2B) native addresses
+            //    for SHORT and INT (exercises unaligned MemoryUtil writes under MemoryBackendFFM + Checks.DEBUG).
             for (IndexType it : new IndexType[] { IndexType.SHORT, IndexType.INT }) {
-                int n = it == IndexType.INT ? 16385 : 300;
+                int n = it == IndexType.INT ? 16385 : 301;
                 CompactVectorArray cva = randomMesh(n, 4242L + n);
                 VertexSorting van = VertexSorting.byDistance(5.5f, 6.2f, 7.1f);
                 byte[] expected = vanillaSortBytes(cva, it, van, ByteOrder.nativeOrder());
                 int[] order = van.sort(cva);
-                long addr = MemoryUtil.nmemAlloc(expected.length);
+                long raw = MemoryUtil.nmemAlloc(expected.length + 16L);
                 try {
-                    TranslucentSortAccel.writeIndicesDirect(order, n, addr, it == IndexType.INT);
-                    byte[] actual = new byte[expected.length];
-                    for (int i = 0; i < expected.length; i++) {
-                        actual[i] = MemoryUtil.memGetByte(addr + i);
+                    for (long misalign : new long[] { 0L, 2L, 4L }) {
+                        long addr = raw + misalign;
+                        TranslucentSortAccel.writeIndicesDirect(order, n, addr, it == IndexType.INT);
+                        byte[] actual = new byte[expected.length];
+                        for (int i = 0; i < expected.length; i++) {
+                            actual[i] = MemoryUtil.memGetByte(addr + i);
+                        }
+                        check(Arrays.equals(expected, actual),
+                            "writeIndicesDirect parity (" + it + ", misalign=" + misalign + ")");
                     }
-                    check(Arrays.equals(expected, actual), "writeIndicesDirect parity (" + it + ")");
                 } finally {
-                    MemoryUtil.nmemFree(addr);
+                    MemoryUtil.nmemFree(raw);
                 }
             }
 
@@ -473,30 +495,52 @@ public final class TranslucentSortAccelTest {
             // 3. Verify ByteBufferBuilder + tryBuildSortedIndexBuffer against vanilla SortState.buildSortedIndexBuffer
             //    when full runtime libraries (Tracy + commons-lang3) are available.
             if (hasTracyAndCommons()) {
-                int[] builderSizes = { 1, 2, 16, 48, 256, 512, 4096, 8192, 16385 };
+                int[] builderSizes = { 1, 2, 3, 16, 48, 256, 512, 4096, 8192, 16385 };
                 for (int n : builderSizes) {
                     IndexType it = n > 16384 ? IndexType.INT : IndexType.SHORT;
                     CompactVectorArray cva = randomMesh(n, 7000L + n);
                     VertexSorting vanSort = VertexSorting.byDistance(9.1f, 3.3f, -4.7f);
                     VertexSorting fastSort = TranslucentSortAccel.tryCreateByDistance(9.1f, 3.3f, -4.7f);
-                    try (ByteBufferBuilder vanBuilder = new ByteBufferBuilder(Math.max(256, n * 6 * it.bytes));
-                         ByteBufferBuilder fastBuilder = new ByteBufferBuilder(Math.max(256, n * 6 * it.bytes))) {
-                        MeshData.SortState state = new MeshData.SortState(cva, it);
-                        try (ByteBufferBuilder.Result vanRes = state.buildSortedIndexBuffer(vanBuilder, vanSort);
-                             ByteBufferBuilder.Result fastRes = TranslucentSortAccel.tryBuildSortedIndexBuffer(cva, it, fastBuilder, fastSort)) {
-                            check(vanRes != null && fastRes != null, "builder result non-null for n=" + n);
-                            ByteBuffer vbVan = vanRes.byteBuffer();
-                            ByteBuffer vbFast = fastRes.byteBuffer();
-                            check(vbVan.remaining() == vbFast.remaining(), "builder byte length for n=" + n);
-                            int len = vbVan.remaining();
-                            for (int i = 0; i < len; i++) {
-                                if (vbVan.get(i) != vbFast.get(i)) {
-                                    throw new AssertionError("FAIL: builder byte mismatch at " + i + " for n=" + n);
+                    try (ByteBufferBuilder vanBuilder = new ByteBufferBuilder(Math.max(256, n * 6 * it.bytes + 12));
+                         ByteBufferBuilder fastBuilder = new ByteBufferBuilder(Math.max(256, n * 6 * it.bytes + 12))) {
+                        // Reserve 2 bytes on fastBuilder to force a 2-byte-aligned pointer (unaligned for INT/LONG);
+                        // align vanBuilder to it.bytes so vanilla's aligned MemoryUtil.memPutShort/Int also works under FFM+Debug.
+                        vanBuilder.reserve(it.bytes);
+                        fastBuilder.reserve(2);
+                        try (ByteBufferBuilder.Result p1 = vanBuilder.build();
+                             ByteBufferBuilder.Result p2 = fastBuilder.build()) {
+                            check(p1 != null && p2 != null, "prefix reservation non-null");
+                            MeshData.SortState state = new MeshData.SortState(cva, it);
+                            Object fastObj = TranslucentSortAccel.tryBuildSortedIndexBuffer(cva, it, fastBuilder, fastSort);
+                            check(fastObj != TranslucentSortAccel.UNHANDLED, "builder handled for n=" + n);
+                            try (ByteBufferBuilder.Result vanRes = state.buildSortedIndexBuffer(vanBuilder, vanSort);
+                                 ByteBufferBuilder.Result fastRes = (ByteBufferBuilder.Result) fastObj) {
+                                check(vanRes != null && fastRes != null, "builder result non-null for n=" + n);
+                                ByteBuffer vbVan = vanRes.byteBuffer();
+                                ByteBuffer vbFast = fastRes.byteBuffer();
+                                check(vbVan.remaining() == vbFast.remaining(), "builder byte length for n=" + n);
+                                int len = vbVan.remaining();
+                                for (int i = 0; i < len; i++) {
+                                    if (vbVan.get(i) != vbFast.get(i)) {
+                                        throw new AssertionError("FAIL: builder byte mismatch at " + i + " for n=" + n);
+                                    }
                                 }
+                                checks++;
                             }
-                            checks++;
                         }
                     }
+                }
+                // Custom VertexSorting returning int[0] returns null (not UNHANDLED) so hook never double-invokes.
+                int[] emptyCustomCalls = { 0 };
+                VertexSorting emptyCustom = c -> {
+                    emptyCustomCalls[0]++;
+                    return new int[0];
+                };
+                try (ByteBufferBuilder emptyBuilder = new ByteBufferBuilder(64)) {
+                    Object res = TranslucentSortAccel.tryBuildSortedIndexBuffer(
+                        randomMesh(4, 1L), IndexType.SHORT, emptyBuilder, emptyCustom);
+                    check(res == null && emptyCustomCalls[0] == 1,
+                        "custom VertexSorting returning int[0] is handled once with null result");
                 }
                 System.out.println("[TranslucentSortAccelTest] verified native MemoryUtil + ByteBufferBuilder paths");
             }

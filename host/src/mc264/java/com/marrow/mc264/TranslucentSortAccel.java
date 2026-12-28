@@ -47,8 +47,9 @@ public final class TranslucentSortAccel {
     private static final int QSORT_INSERTION_CUTOFF = 24;
 
     private static final int COMPACT_BAKED_QUAD_BYTES = 64;
-    private static final int COMPACT_POS_BIAS = 1 << 20;
-    private static final float COMPACT_POS_INV_SCALE = 1.0f / 65536.0f;
+
+    /** Sentinel returned by {@link #tryBuildSortedIndexBuffer} when the hook defers to vanilla. */
+    public static final Object UNHANDLED = new Object();
 
     /**
      * Exact 256-entry lookup table matching {@code SectionBufferBuilder.unpackPositionChannel(int)}:
@@ -131,16 +132,17 @@ public final class TranslucentSortAccel {
 
     /**
      * Hook at the head of {@code MeshData$SortState.buildSortedIndexBuffer}.
-     * Returns {@code null} to fall back to vanilla (when disabled, empty, or unsupported index type).
+     * Returns {@link #UNHANDLED} to fall back to vanilla, or a {@link ByteBufferBuilder.Result}
+     * (possibly {@code null} when zero bytes were reserved) when handled.
      */
-    public static ByteBufferBuilder.Result tryBuildSortedIndexBuffer(
+    public static Object tryBuildSortedIndexBuffer(
         CompactVectorArray centroids,
         IndexType indexType,
         ByteBufferBuilder buffer,
         VertexSorting sorting
     ) {
         if (!isEnabled() || centroids == null || buffer == null || sorting == null) {
-            return null;
+            return UNHANDLED;
         }
         boolean isInt;
         if (indexType == IndexType.SHORT) {
@@ -148,13 +150,27 @@ public final class TranslucentSortAccel {
         } else if (indexType == IndexType.INT) {
             isInt = true;
         } else {
-            return null;
+            return UNHANDLED;
         }
         int n = centroids.size();
-        if (n <= 0) {
-            return null;
+        if (n < 0) {
+            return UNHANDLED;
         }
         int bytesPerQuad = isInt ? 24 : 12;
+        if ((long) n * bytesPerQuad > Integer.MAX_VALUE) {
+            return UNHANDLED;
+        }
+        if (n == 0) {
+            if (sorting instanceof FixedDistanceSorting
+                || sorting == VertexSorting.DISTANCE_TO_ORIGIN
+                || sorting instanceof RefDistanceSorting
+                || sorting == VertexSorting.ORTHOGRAPHIC_Z
+                || sorting instanceof FunctionSorting) {
+                buffer.reserve(0);
+                return buffer.build();
+            }
+            return UNHANDLED;
+        }
         if (RenderpearlTerrainAccel.STATS_ENABLED) {
             STAT_SORTS.incrementAndGet();
             STAT_QUADS.addAndGet(n);
@@ -182,11 +198,14 @@ public final class TranslucentSortAccel {
             return buffer.build();
         }
 
-        // Arbitrary custom VertexSorting: preserve exact order, still eliminate MutableLong + 6x IntConsumer.
+        // Arbitrary custom VertexSorting: preserve exact single-call order, still avoid MutableLong + 6x IntConsumer.
         int[] order = sorting.sort(centroids);
         int outCount = order.length;
-        long ptr = buffer.reserve(outCount * bytesPerQuad);
-        writeIndicesDirect(order, outCount, ptr, isInt);
+        int totalBytes = Math.multiplyExact(outCount, bytesPerQuad);
+        long ptr = buffer.reserve(totalBytes);
+        if (outCount > 0) {
+            writeIndicesDirect(order, outCount, ptr, isInt);
+        }
         return buffer.build();
     }
 
@@ -212,6 +231,9 @@ public final class TranslucentSortAccel {
             return false;
         }
         int n = centroids.size();
+        if (n < 0) {
+            return false;
+        }
         if (n == 0) {
             if (sorting instanceof FixedDistanceSorting
                 || sorting == VertexSorting.DISTANCE_TO_ORIGIN
@@ -302,40 +324,40 @@ public final class TranslucentSortAccel {
         if (dst != null) {
             int o = outOffset * 3;
             for (int i = 0; i < faceCount; i++, fp += faceSize, o += 3) {
-                int posPacked = MemoryUtil.memGetInt(fp);
-                int bqIdx = MemoryUtil.memGetInt(fp + 20L);
+                int posPacked = MemoryUtil.memGetIntUnaligned(fp);
+                int bqIdx = MemoryUtil.memGetIntUnaligned(fp + 20L);
                 float ox = lut[posPacked & 0xFF];
                 float oy = lut[(posPacked >>> 8) & 0xFF];
                 float oz = lut[(posPacked >>> 16) & 0xFF];
                 long qp = bakedBase + (long) bqIdx * COMPACT_BAKED_QUAD_BYTES;
-                long c0 = MemoryUtil.memGetLong(qp);
-                long c2 = MemoryUtil.memGetLong(qp + 32L);
-                float x0 = unpackCompactCoord((int) c0) + ox;
-                float y0 = unpackCompactCoord((int) (c0 >>> 21)) + oy;
-                float z0 = unpackCompactCoord((int) (c0 >>> 42)) + oz;
-                float x2 = unpackCompactCoord((int) c2) + ox;
-                float y2 = unpackCompactCoord((int) (c2 >>> 21)) + oy;
-                float z2 = unpackCompactCoord((int) (c2 >>> 42)) + oz;
+                long c0 = MemoryUtil.memGetLongUnaligned(qp);
+                long c2 = MemoryUtil.memGetLongUnaligned(qp + 32L);
+                float x0 = RenderpearlTerrainAccel.unpackCompactCoord((int) c0) + ox;
+                float y0 = RenderpearlTerrainAccel.unpackCompactCoord((int) (c0 >>> 21)) + oy;
+                float z0 = RenderpearlTerrainAccel.unpackCompactCoord((int) (c0 >>> 42)) + oz;
+                float x2 = RenderpearlTerrainAccel.unpackCompactCoord((int) c2) + ox;
+                float y2 = RenderpearlTerrainAccel.unpackCompactCoord((int) (c2 >>> 21)) + oy;
+                float z2 = RenderpearlTerrainAccel.unpackCompactCoord((int) (c2 >>> 42)) + oz;
                 dst[o] = (x0 + x2) * 0.5f;
                 dst[o + 1] = (y0 + y2) * 0.5f;
                 dst[o + 2] = (z0 + z2) * 0.5f;
             }
         } else {
             for (int i = 0; i < faceCount; i++, fp += faceSize) {
-                int posPacked = MemoryUtil.memGetInt(fp);
-                int bqIdx = MemoryUtil.memGetInt(fp + 20L);
+                int posPacked = MemoryUtil.memGetIntUnaligned(fp);
+                int bqIdx = MemoryUtil.memGetIntUnaligned(fp + 20L);
                 float ox = lut[posPacked & 0xFF];
                 float oy = lut[(posPacked >>> 8) & 0xFF];
                 float oz = lut[(posPacked >>> 16) & 0xFF];
                 long qp = bakedBase + (long) bqIdx * COMPACT_BAKED_QUAD_BYTES;
-                long c0 = MemoryUtil.memGetLong(qp);
-                long c2 = MemoryUtil.memGetLong(qp + 32L);
-                float x0 = unpackCompactCoord((int) c0) + ox;
-                float y0 = unpackCompactCoord((int) (c0 >>> 21)) + oy;
-                float z0 = unpackCompactCoord((int) (c0 >>> 42)) + oz;
-                float x2 = unpackCompactCoord((int) c2) + ox;
-                float y2 = unpackCompactCoord((int) (c2 >>> 21)) + oy;
-                float z2 = unpackCompactCoord((int) (c2 >>> 42)) + oz;
+                long c0 = MemoryUtil.memGetLongUnaligned(qp);
+                long c2 = MemoryUtil.memGetLongUnaligned(qp + 32L);
+                float x0 = RenderpearlTerrainAccel.unpackCompactCoord((int) c0) + ox;
+                float y0 = RenderpearlTerrainAccel.unpackCompactCoord((int) (c0 >>> 21)) + oy;
+                float z0 = RenderpearlTerrainAccel.unpackCompactCoord((int) (c0 >>> 42)) + oz;
+                float x2 = RenderpearlTerrainAccel.unpackCompactCoord((int) c2) + ox;
+                float y2 = RenderpearlTerrainAccel.unpackCompactCoord((int) (c2 >>> 21)) + oy;
+                float z2 = RenderpearlTerrainAccel.unpackCompactCoord((int) (c2 >>> 42)) + oz;
                 out.set(outOffset + i, (x0 + x2) * 0.5f, (y0 + y2) * 0.5f, (z0 + z2) * 0.5f);
             }
         }
@@ -384,8 +406,8 @@ public final class TranslucentSortAccel {
         if (dst != null) {
             int o = outOffset * 3;
             for (int i = 0; i < faceCount; i++, fp += faceSize, o += 3) {
-                int posPacked = MemoryUtil.memGetInt(fp);
-                int bqIdx = MemoryUtil.memGetInt(fp + 20L);
+                int posPacked = MemoryUtil.memGetIntUnaligned(fp);
+                int bqIdx = MemoryUtil.memGetIntUnaligned(fp + 20L);
                 if (Integer.compareUnsigned(bqIdx, maxBakedCount) >= 0) {
                     return false;
                 }
@@ -394,20 +416,20 @@ public final class TranslucentSortAccel {
                 float oz = lut[(posPacked >>> 16) & 0xFF];
                 long qp0 = bakedBase + (long) bqIdx * bakedFaceSize;
                 long qp2 = qp0 + corner2Off;
-                float x0 = MemoryUtil.memGetFloat(qp0) + ox;
-                float y0 = MemoryUtil.memGetFloat(qp0 + 4L) + oy;
-                float z0 = MemoryUtil.memGetFloat(qp0 + 8L) + oz;
-                float x2 = MemoryUtil.memGetFloat(qp2) + ox;
-                float y2 = MemoryUtil.memGetFloat(qp2 + 4L) + oy;
-                float z2 = MemoryUtil.memGetFloat(qp2 + 8L) + oz;
+                float x0 = MemoryUtil.memGetFloatUnaligned(qp0) + ox;
+                float y0 = MemoryUtil.memGetFloatUnaligned(qp0 + 4L) + oy;
+                float z0 = MemoryUtil.memGetFloatUnaligned(qp0 + 8L) + oz;
+                float x2 = MemoryUtil.memGetFloatUnaligned(qp2) + ox;
+                float y2 = MemoryUtil.memGetFloatUnaligned(qp2 + 4L) + oy;
+                float z2 = MemoryUtil.memGetFloatUnaligned(qp2 + 8L) + oz;
                 dst[o] = (x0 + x2) * 0.5f;
                 dst[o + 1] = (y0 + y2) * 0.5f;
                 dst[o + 2] = (z0 + z2) * 0.5f;
             }
         } else {
             for (int i = 0; i < faceCount; i++, fp += faceSize) {
-                int posPacked = MemoryUtil.memGetInt(fp);
-                int bqIdx = MemoryUtil.memGetInt(fp + 20L);
+                int posPacked = MemoryUtil.memGetIntUnaligned(fp);
+                int bqIdx = MemoryUtil.memGetIntUnaligned(fp + 20L);
                 if (Integer.compareUnsigned(bqIdx, maxBakedCount) >= 0) {
                     return false;
                 }
@@ -416,12 +438,12 @@ public final class TranslucentSortAccel {
                 float oz = lut[(posPacked >>> 16) & 0xFF];
                 long qp0 = bakedBase + (long) bqIdx * bakedFaceSize;
                 long qp2 = qp0 + corner2Off;
-                float x0 = MemoryUtil.memGetFloat(qp0) + ox;
-                float y0 = MemoryUtil.memGetFloat(qp0 + 4L) + oy;
-                float z0 = MemoryUtil.memGetFloat(qp0 + 8L) + oz;
-                float x2 = MemoryUtil.memGetFloat(qp2) + ox;
-                float y2 = MemoryUtil.memGetFloat(qp2 + 4L) + oy;
-                float z2 = MemoryUtil.memGetFloat(qp2 + 8L) + oz;
+                float x0 = MemoryUtil.memGetFloatUnaligned(qp0) + ox;
+                float y0 = MemoryUtil.memGetFloatUnaligned(qp0 + 4L) + oy;
+                float z0 = MemoryUtil.memGetFloatUnaligned(qp0 + 8L) + oz;
+                float x2 = MemoryUtil.memGetFloatUnaligned(qp2) + ox;
+                float y2 = MemoryUtil.memGetFloatUnaligned(qp2 + 4L) + oy;
+                float z2 = MemoryUtil.memGetFloatUnaligned(qp2 + 8L) + oz;
                 out.set(outOffset + i, (x0 + x2) * 0.5f, (y0 + y2) * 0.5f, (z0 + z2) * 0.5f);
             }
         }
@@ -453,9 +475,9 @@ public final class TranslucentSortAccel {
         }
         int vSize = format.getVertexSize();
         int posOff = posElem.offset();
-        int qSize = vSize * 4;
-        int v2Off = vSize * 2;
-        if (vSize < 12 || posOff < 0 || posOff + 12 > vSize || (long) count * qSize > buf.remaining()) {
+        long qSize = (long) vSize * 4L;
+        long v2Off = (long) vSize * 2L;
+        if (vSize < 12 || posOff < 0 || posOff > vSize - 12 || (long) count * qSize > buf.remaining()) {
             return false;
         }
         if (RenderpearlTerrainAccel.STATS_ENABLED) {
@@ -467,12 +489,12 @@ public final class TranslucentSortAccel {
             int o = outOffset * 3;
             for (int i = 0; i < count; i++, p0 += qSize, o += 3) {
                 long p2 = p0 + v2Off;
-                float x0 = MemoryUtil.memGetFloat(p0);
-                float y0 = MemoryUtil.memGetFloat(p0 + 4L);
-                float z0 = MemoryUtil.memGetFloat(p0 + 8L);
-                float x2 = MemoryUtil.memGetFloat(p2);
-                float y2 = MemoryUtil.memGetFloat(p2 + 4L);
-                float z2 = MemoryUtil.memGetFloat(p2 + 8L);
+                float x0 = MemoryUtil.memGetFloatUnaligned(p0);
+                float y0 = MemoryUtil.memGetFloatUnaligned(p0 + 4L);
+                float z0 = MemoryUtil.memGetFloatUnaligned(p0 + 8L);
+                float x2 = MemoryUtil.memGetFloatUnaligned(p2);
+                float y2 = MemoryUtil.memGetFloatUnaligned(p2 + 4L);
+                float z2 = MemoryUtil.memGetFloatUnaligned(p2 + 8L);
                 dst[o] = (x0 + x2) * 0.5f;
                 dst[o + 1] = (y0 + y2) * 0.5f;
                 dst[o + 2] = (z0 + z2) * 0.5f;
@@ -480,20 +502,16 @@ public final class TranslucentSortAccel {
         } else {
             for (int i = 0; i < count; i++, p0 += qSize) {
                 long p2 = p0 + v2Off;
-                float x0 = MemoryUtil.memGetFloat(p0);
-                float y0 = MemoryUtil.memGetFloat(p0 + 4L);
-                float z0 = MemoryUtil.memGetFloat(p0 + 8L);
-                float x2 = MemoryUtil.memGetFloat(p2);
-                float y2 = MemoryUtil.memGetFloat(p2 + 4L);
-                float z2 = MemoryUtil.memGetFloat(p2 + 8L);
+                float x0 = MemoryUtil.memGetFloatUnaligned(p0);
+                float y0 = MemoryUtil.memGetFloatUnaligned(p0 + 4L);
+                float z0 = MemoryUtil.memGetFloatUnaligned(p0 + 8L);
+                float x2 = MemoryUtil.memGetFloatUnaligned(p2);
+                float y2 = MemoryUtil.memGetFloatUnaligned(p2 + 4L);
+                float z2 = MemoryUtil.memGetFloatUnaligned(p2 + 8L);
                 out.set(outOffset + i, (x0 + x2) * 0.5f, (y0 + y2) * 0.5f, (z0 + z2) * 0.5f);
             }
         }
         return true;
-    }
-
-    private static float unpackCompactCoord(int u21) {
-        return ((u21 & 0x1FFFFF) - COMPACT_POS_BIAS) * COMPACT_POS_INV_SCALE;
     }
 
     // -------------------------------------------------------------------------
@@ -943,6 +961,9 @@ public final class TranslucentSortAccel {
 
     static int[] sortByDistanceToArray(CompactVectorArray centroids, float ox, float oy, float oz) {
         int n = centroids.size();
+        if (n < 0) {
+            throw new NegativeArraySizeException(Integer.toString(n));
+        }
         if (n == 0) {
             return new int[0];
         }
@@ -1001,6 +1022,9 @@ public final class TranslucentSortAccel {
 
     static int[] sortByFunctionToArray(CompactVectorArray centroids, VertexSorting.DistanceFunction fn) {
         int n = centroids.size();
+        if (n < 0) {
+            throw new NegativeArraySizeException(Integer.toString(n));
+        }
         if (n == 0) {
             return new int[0];
         }
@@ -1759,9 +1783,9 @@ public final class TranslucentSortAccel {
                     int outPos = h[base + (int) ((e >>> kShift) & mask)]++;
                     long p = addr + (long) outPos * 24L;
                     long v = ((long) (((int) e) << 2)) & 0xFFFFFFFFL;
-                    MemoryUtil.memPutLong(p, v | ((v | 1L) << 32));
-                    MemoryUtil.memPutLong(p + 8L, (v | 2L) | ((v | 2L) << 32));
-                    MemoryUtil.memPutLong(p + 16L, (v | 3L) | (v << 32));
+                    MemoryUtil.memPutLongUnaligned(p, v | ((v | 1L) << 32));
+                    MemoryUtil.memPutLongUnaligned(p + 8L, (v | 2L) | ((v | 2L) << 32));
+                    MemoryUtil.memPutLongUnaligned(p + 16L, (v | 3L) | (v << 32));
                 }
             } else {
                 for (int i = 0; i < n; i++) {
@@ -1769,8 +1793,8 @@ public final class TranslucentSortAccel {
                     int outPos = h[base + (int) ((e >>> kShift) & mask)]++;
                     long p = addr + (long) outPos * 12L;
                     long b = (((int) e) << 2) & 0xFFFFL;
-                    MemoryUtil.memPutLong(p, (b * 0x0001_0001_0001_0001L) | 0x0002_0002_0001_0000L);
-                    MemoryUtil.memPutInt(p + 8L, (int) (b | 3L | (b << 16)));
+                    MemoryUtil.memPutLongUnaligned(p, (b * 0x0001_0001_0001_0001L) | 0x0002_0002_0001_0000L);
+                    MemoryUtil.memPutIntUnaligned(p + 8L, (int) (b | 3L | (b << 16)));
                 }
             }
         } else {
@@ -1787,30 +1811,30 @@ public final class TranslucentSortAccel {
         if (IS_LITTLE_ENDIAN) {
             if (isInt) {
                 long v = ((long) (q << 2)) & 0xFFFFFFFFL;
-                MemoryUtil.memPutLong(p, v | ((v | 1L) << 32));
-                MemoryUtil.memPutLong(p + 8L, (v | 2L) | ((v | 2L) << 32));
-                MemoryUtil.memPutLong(p + 16L, (v | 3L) | (v << 32));
+                MemoryUtil.memPutLongUnaligned(p, v | ((v | 1L) << 32));
+                MemoryUtil.memPutLongUnaligned(p + 8L, (v | 2L) | ((v | 2L) << 32));
+                MemoryUtil.memPutLongUnaligned(p + 16L, (v | 3L) | (v << 32));
             } else {
                 long b = (q << 2) & 0xFFFFL;
-                MemoryUtil.memPutLong(p, (b * 0x0001_0001_0001_0001L) | 0x0002_0002_0001_0000L);
-                MemoryUtil.memPutInt(p + 8L, (int) (b | 3L | (b << 16)));
+                MemoryUtil.memPutLongUnaligned(p, (b * 0x0001_0001_0001_0001L) | 0x0002_0002_0001_0000L);
+                MemoryUtil.memPutIntUnaligned(p + 8L, (int) (b | 3L | (b << 16)));
             }
         } else {
             int v = q << 2;
             if (isInt) {
-                MemoryUtil.memPutInt(p, v);
-                MemoryUtil.memPutInt(p + 4L, v + 1);
-                MemoryUtil.memPutInt(p + 8L, v + 2);
-                MemoryUtil.memPutInt(p + 12L, v + 2);
-                MemoryUtil.memPutInt(p + 16L, v + 3);
-                MemoryUtil.memPutInt(p + 20L, v);
+                MemoryUtil.memPutIntUnaligned(p, v);
+                MemoryUtil.memPutIntUnaligned(p + 4L, v + 1);
+                MemoryUtil.memPutIntUnaligned(p + 8L, v + 2);
+                MemoryUtil.memPutIntUnaligned(p + 12L, v + 2);
+                MemoryUtil.memPutIntUnaligned(p + 16L, v + 3);
+                MemoryUtil.memPutIntUnaligned(p + 20L, v);
             } else {
-                MemoryUtil.memPutShort(p, (short) v);
-                MemoryUtil.memPutShort(p + 2L, (short) (v + 1));
-                MemoryUtil.memPutShort(p + 4L, (short) (v + 2));
-                MemoryUtil.memPutShort(p + 6L, (short) (v + 2));
-                MemoryUtil.memPutShort(p + 8L, (short) (v + 3));
-                MemoryUtil.memPutShort(p + 10L, (short) v);
+                MemoryUtil.memPutShortUnaligned(p, (short) v);
+                MemoryUtil.memPutShortUnaligned(p + 2L, (short) (v + 1));
+                MemoryUtil.memPutShortUnaligned(p + 4L, (short) (v + 2));
+                MemoryUtil.memPutShortUnaligned(p + 6L, (short) (v + 2));
+                MemoryUtil.memPutShortUnaligned(p + 8L, (short) (v + 3));
+                MemoryUtil.memPutShortUnaligned(p + 10L, (short) v);
             }
         }
     }
@@ -1829,15 +1853,15 @@ public final class TranslucentSortAccel {
             if (isInt) {
                 for (int i = 0; i < n; i++, p += 24L) {
                     long v = ((long) (i << 2)) & 0xFFFFFFFFL;
-                    MemoryUtil.memPutLong(p, v | ((v | 1L) << 32));
-                    MemoryUtil.memPutLong(p + 8L, (v | 2L) | ((v | 2L) << 32));
-                    MemoryUtil.memPutLong(p + 16L, (v | 3L) | (v << 32));
+                    MemoryUtil.memPutLongUnaligned(p, v | ((v | 1L) << 32));
+                    MemoryUtil.memPutLongUnaligned(p + 8L, (v | 2L) | ((v | 2L) << 32));
+                    MemoryUtil.memPutLongUnaligned(p + 16L, (v | 3L) | (v << 32));
                 }
             } else {
                 for (int i = 0; i < n; i++, p += 12L) {
                     long b = (i << 2) & 0xFFFFL;
-                    MemoryUtil.memPutLong(p, (b * 0x0001_0001_0001_0001L) | 0x0002_0002_0001_0000L);
-                    MemoryUtil.memPutInt(p + 8L, (int) (b | 3L | (b << 16)));
+                    MemoryUtil.memPutLongUnaligned(p, (b * 0x0001_0001_0001_0001L) | 0x0002_0002_0001_0000L);
+                    MemoryUtil.memPutIntUnaligned(p + 8L, (int) (b | 3L | (b << 16)));
                 }
             }
         } else {
@@ -1854,15 +1878,15 @@ public final class TranslucentSortAccel {
             if (isInt) {
                 for (int i = n - 1; i >= 0; i--, p += 24L) {
                     long v = ((long) (i << 2)) & 0xFFFFFFFFL;
-                    MemoryUtil.memPutLong(p, v | ((v | 1L) << 32));
-                    MemoryUtil.memPutLong(p + 8L, (v | 2L) | ((v | 2L) << 32));
-                    MemoryUtil.memPutLong(p + 16L, (v | 3L) | (v << 32));
+                    MemoryUtil.memPutLongUnaligned(p, v | ((v | 1L) << 32));
+                    MemoryUtil.memPutLongUnaligned(p + 8L, (v | 2L) | ((v | 2L) << 32));
+                    MemoryUtil.memPutLongUnaligned(p + 16L, (v | 3L) | (v << 32));
                 }
             } else {
                 for (int i = n - 1; i >= 0; i--, p += 12L) {
                     long b = (i << 2) & 0xFFFFL;
-                    MemoryUtil.memPutLong(p, (b * 0x0001_0001_0001_0001L) | 0x0002_0002_0001_0000L);
-                    MemoryUtil.memPutInt(p + 8L, (int) (b | 3L | (b << 16)));
+                    MemoryUtil.memPutLongUnaligned(p, (b * 0x0001_0001_0001_0001L) | 0x0002_0002_0001_0000L);
+                    MemoryUtil.memPutIntUnaligned(p + 8L, (int) (b | 3L | (b << 16)));
                 }
             }
         } else {
@@ -1879,15 +1903,15 @@ public final class TranslucentSortAccel {
             if (isInt) {
                 for (int i = 0; i < n; i++, p += 24L) {
                     long v = ((long) (((int) pairs[i]) << 2)) & 0xFFFFFFFFL;
-                    MemoryUtil.memPutLong(p, v | ((v | 1L) << 32));
-                    MemoryUtil.memPutLong(p + 8L, (v | 2L) | ((v | 2L) << 32));
-                    MemoryUtil.memPutLong(p + 16L, (v | 3L) | (v << 32));
+                    MemoryUtil.memPutLongUnaligned(p, v | ((v | 1L) << 32));
+                    MemoryUtil.memPutLongUnaligned(p + 8L, (v | 2L) | ((v | 2L) << 32));
+                    MemoryUtil.memPutLongUnaligned(p + 16L, (v | 3L) | (v << 32));
                 }
             } else {
                 for (int i = 0; i < n; i++, p += 12L) {
                     long b = (((int) pairs[i]) << 2) & 0xFFFFL;
-                    MemoryUtil.memPutLong(p, (b * 0x0001_0001_0001_0001L) | 0x0002_0002_0001_0000L);
-                    MemoryUtil.memPutInt(p + 8L, (int) (b | 3L | (b << 16)));
+                    MemoryUtil.memPutLongUnaligned(p, (b * 0x0001_0001_0001_0001L) | 0x0002_0002_0001_0000L);
+                    MemoryUtil.memPutIntUnaligned(p + 8L, (int) (b | 3L | (b << 16)));
                 }
             }
         } else {
@@ -1904,15 +1928,15 @@ public final class TranslucentSortAccel {
             if (isInt) {
                 for (int i = 0; i < n; i++, p += 24L) {
                     long v = ((long) (order[i] << 2)) & 0xFFFFFFFFL;
-                    MemoryUtil.memPutLong(p, v | ((v | 1L) << 32));
-                    MemoryUtil.memPutLong(p + 8L, (v | 2L) | ((v | 2L) << 32));
-                    MemoryUtil.memPutLong(p + 16L, (v | 3L) | (v << 32));
+                    MemoryUtil.memPutLongUnaligned(p, v | ((v | 1L) << 32));
+                    MemoryUtil.memPutLongUnaligned(p + 8L, (v | 2L) | ((v | 2L) << 32));
+                    MemoryUtil.memPutLongUnaligned(p + 16L, (v | 3L) | (v << 32));
                 }
             } else {
                 for (int i = 0; i < n; i++, p += 12L) {
                     long b = (order[i] << 2) & 0xFFFFL;
-                    MemoryUtil.memPutLong(p, (b * 0x0001_0001_0001_0001L) | 0x0002_0002_0001_0000L);
-                    MemoryUtil.memPutInt(p + 8L, (int) (b | 3L | (b << 16)));
+                    MemoryUtil.memPutLongUnaligned(p, (b * 0x0001_0001_0001_0001L) | 0x0002_0002_0001_0000L);
+                    MemoryUtil.memPutIntUnaligned(p + 8L, (int) (b | 3L | (b << 16)));
                 }
             }
         } else {
@@ -2072,13 +2096,19 @@ public final class TranslucentSortAccel {
     // -------------------------------------------------------------------------
 
     private static float[] tryGetContents(CompactVectorArray centroids) {
-        return centroids instanceof Mc264TerrainHooks.CompactVectorAccess acc ? acc.marrow$contents() : null;
+        if (centroids.getClass() == CompactVectorArray.class
+            && centroids instanceof Mc264TerrainHooks.CompactVectorAccess acc) {
+            return acc.marrow$contents();
+        }
+        return null;
     }
 
     private static float[] tryGetWritableContents(CompactVectorArray out, int outOffset, int count) {
-        if (out instanceof Mc264TerrainHooks.CompactVectorAccess acc && outOffset >= 0) {
+        if (out.getClass() == CompactVectorArray.class
+            && out instanceof Mc264TerrainHooks.CompactVectorAccess acc
+            && outOffset >= 0) {
             float[] dst = acc.marrow$contents();
-            if (dst != null && (long) (outOffset + count) * 3L <= dst.length) {
+            if (dst != null && ((long) outOffset + count) * 3L <= dst.length) {
                 return dst;
             }
         }

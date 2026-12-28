@@ -340,6 +340,10 @@ public final class Mc264TerrainHooksTest {
                     check(Mc264TerrainHooks.patchClass(internal, patched, false, resolver) == null,
                         "CompactVectorArray retransform idempotent");
                 }
+                if (Mc264TerrainHooks.CLS_MESH_DATA.equals(internal)) {
+                    check(Mc264TerrainHooks.patchClass(internal, patched, false, resolver) == null,
+                        "MeshData retransform idempotent");
+                }
                 if (Mc264TerrainHooks.CLS_MESH_DATA_SORT_STATE.equals(internal)) {
                     check(Mc264TerrainHooks.patchClass(internal, patched, false, resolver) == null,
                         "MeshData$SortState retransform idempotent");
