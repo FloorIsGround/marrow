@@ -99,6 +99,7 @@ public final class ClientArrivalAccel {
     // Render-thread scratch for camera priority snapshots.
     private static final Matrix4f SCRATCH_MVP = new Matrix4f();
     private static volatile PriorityView cameraPriorityView;
+    private static volatile int levelEpoch;
 
     // Render-thread light poll counters.
     private static long statLightPollCalls;
@@ -155,9 +156,10 @@ public final class ClientArrivalAccel {
         return indices;
     }
 
-    /** Resets cached camera priority state on level reset or renderer close. */
+    /** Resets cached camera priority state and invalidates pre-vis entries on level reset. */
     public static void onLevelReset() {
         cameraPriorityView = null;
+        levelEpoch++;
     }
 
     /** Returns a compact summary fragment appended to {@link RenderpearlTerrainAccel#statsSummary()}. */
@@ -212,7 +214,7 @@ public final class ClientArrivalAccel {
         int maxItems = Math.min(size, Math.max(vanillaLimit, maxTargetItems));
         if (maxItems <= vanillaLimit) {
             int drained = 0;
-            for (int i = 0; i < vanillaLimit; i++) {
+            for (int i = 0; i < maxItems; i++) {
                 Runnable task = queue.poll();
                 if (task == null) {
                     break;
@@ -226,7 +228,7 @@ public final class ClientArrivalAccel {
         long deadline = System.nanoTime() + budgetNs;
         int drained = 0;
         for (int i = 0; i < maxItems; i++) {
-            if (i >= vanillaLimit && System.nanoTime() >= deadline) {
+            if (i >= vanillaLimit && System.nanoTime() - deadline >= 0L) {
                 statLightPollBudgetHits++;
                 break;
             }
@@ -265,18 +267,21 @@ public final class ClientArrivalAccel {
             || section == null) {
             return mesh;
         }
+        int epoch = levelEpoch;
         long node = section.getSectionNode();
         MetaHolder holder = section instanceof MetaHolder mh ? mh : null;
         if (holder != null) {
             Object cached = holder.marrow$getMeta();
-            if (cached instanceof PreVisEntry entry && entry.sectionNode == node) {
+            if (cached instanceof PreVisEntry entry
+                && entry.sectionNode == node
+                && entry.levelEpoch == epoch) {
                 STAT_PREVIS_CACHE_HITS.incrementAndGet();
                 return entry.mesh;
             }
         }
         Minecraft mc = Minecraft.getInstance();
         ClientLevel level = mc != null ? mc.level : null;
-        if (level == null) {
+        if (level == null || levelEpoch != epoch) {
             return mesh;
         }
         int cx = SectionPos.x(node);
@@ -287,7 +292,14 @@ public final class ClientArrivalAccel {
             STAT_PREVIS_SKIP_FRUSTUM.incrementAndGet();
             return mesh;
         }
-        LevelChunk chunk = level.getChunkSource().getChunk(cx, cz, ChunkStatus.FULL, false);
+        LevelChunk chunk;
+        try {
+            chunk = level.getChunkSource().getChunk(cx, cz, ChunkStatus.FULL, false);
+        } catch (RuntimeException ignored) {
+            // Concurrent ClientChunkCache.updateViewRadius on the render thread can swap storage
+            // between inRange() and getIndex() during background scheduleFullUpdate().
+            return mesh;
+        }
         if (chunk == null) {
             return mesh;
         }
@@ -316,8 +328,11 @@ public final class ClientArrivalAccel {
             resolved = new PreVisMesh(visBits);
         }
         STAT_PREVIS_COMPUTED.incrementAndGet();
-        if (holder != null) {
-            holder.marrow$setMeta(new PreVisEntry(node, resolved));
+        if (holder != null
+            && levelEpoch == epoch
+            && section.getSectionMesh() == CompiledSectionMesh.UNCOMPILED
+            && section.getSectionNode() == node) {
+            holder.marrow$setMeta(new PreVisEntry(node, epoch, resolved));
         }
         return resolved;
     }
@@ -598,11 +613,14 @@ public final class ClientArrivalAccel {
         if (view == null || proj == null || pos == null) {
             return;
         }
+        if (!Double.isFinite(pos.x) || !Double.isFinite(pos.y) || !Double.isFinite(pos.z)) {
+            return;
+        }
         float lx = -view.m02();
         float ly = -view.m12();
         float lz = -view.m22();
         float lenSq = lx * lx + ly * ly + lz * lz;
-        if (lenSq < 1.0e-8f) {
+        if (!(lenSq >= 1.0e-8f) || !Float.isFinite(lenSq)) {
             return;
         }
         float invLen = (float) (1.0 / Math.sqrt(lenSq));
@@ -610,18 +628,29 @@ public final class ClientArrivalAccel {
         ly *= invLen;
         lz *= invLen;
 
+        float ux = view.m01();
+        float uy = view.m11();
+        float uz = view.m21();
+        float pm00 = proj.m00();
+        float pm11 = proj.m11();
+        if (!Float.isFinite(ux) || !Float.isFinite(uy) || !Float.isFinite(uz)
+            || !Float.isFinite(pm00) || !Float.isFinite(pm11)) {
+            return;
+        }
+
         PriorityView prev = cameraPriorityView;
         if (prev != null
             && prev.camX == pos.x && prev.camY == pos.y && prev.camZ == pos.z
             && prev.lookX == lx && prev.lookY == ly && prev.lookZ == lz
-            && prev.projM00 == proj.m00() && prev.projM11 == proj.m11()) {
+            && prev.upX == ux && prev.upY == uy && prev.upZ == uz
+            && prev.projM00 == pm00 && prev.projM11 == pm11) {
             return;
         }
         SCRATCH_MVP.set(proj).mul(view);
         float[] planes = new float[16];
         extractSideFrustumPlanes(SCRATCH_MVP, planes);
         cameraPriorityView = new PriorityView(
-            pos.x, pos.y, pos.z, lx, ly, lz, proj.m00(), proj.m11(), planes
+            pos.x, pos.y, pos.z, lx, ly, lz, ux, uy, uz, pm00, pm11, planes
         );
     }
 
@@ -638,7 +667,7 @@ public final class ClientArrivalAccel {
 
     private static void setNormalizedPlane(float[] out, int off, float a, float b, float c, float d) {
         float len = (float) Math.sqrt(a * a + b * b + c * c);
-        if (len > 1.0e-7f) {
+        if (len > 1.0e-7f && Float.isFinite(len) && Float.isFinite(d)) {
             float inv = 1.0f / len;
             out[off] = a * inv;
             out[off + 1] = b * inv;
@@ -721,13 +750,13 @@ public final class ClientArrivalAccel {
             boolean inFrustum = view == null || isSectionInSideFrustum(ox, oy, oz, view, FRUSTUM_BOX_MARGIN);
             double score = scoreSection(ox, oy, oz, camX, camY, camZ, view, inFrustum);
             if (task.isRecompile()) {
-                if (score < bestRecompileScore) {
+                if (bestRecompileIdx < 0 || score < bestRecompileScore) {
                     bestRecompileScore = score;
                     bestRecompileIdx = i;
                     bestRecompileInFrustum = inFrustum;
                 }
             } else {
-                if (score < bestInitialScore) {
+                if (bestInitialIdx < 0 || score < bestInitialScore) {
                     bestInitialScore = score;
                     bestInitialIdx = i;
                     bestInitialInFrustum = inFrustum;
@@ -852,6 +881,9 @@ public final class ClientArrivalAccel {
         final float lookX;
         final float lookY;
         final float lookZ;
+        final float upX;
+        final float upY;
+        final float upZ;
         final float projM00;
         final float projM11;
         final float[] sidePlanes16;
@@ -862,12 +894,25 @@ public final class ClientArrivalAccel {
             float projM00, float projM11,
             float[] sidePlanes16
         ) {
+            this(camX, camY, camZ, lookX, lookY, lookZ, 0.0f, 1.0f, 0.0f, projM00, projM11, sidePlanes16);
+        }
+
+        PriorityView(
+            double camX, double camY, double camZ,
+            float lookX, float lookY, float lookZ,
+            float upX, float upY, float upZ,
+            float projM00, float projM11,
+            float[] sidePlanes16
+        ) {
             this.camX = camX;
             this.camY = camY;
             this.camZ = camZ;
             this.lookX = lookX;
             this.lookY = lookY;
             this.lookZ = lookZ;
+            this.upX = upX;
+            this.upY = upY;
+            this.upZ = upZ;
             this.projM00 = projM00;
             this.projM11 = projM11;
             this.sidePlanes16 = sidePlanes16;
@@ -876,10 +921,12 @@ public final class ClientArrivalAccel {
 
     private static final class PreVisEntry {
         final long sectionNode;
+        final int levelEpoch;
         final SectionMesh mesh;
 
-        PreVisEntry(long sectionNode, SectionMesh mesh) {
+        PreVisEntry(long sectionNode, int levelEpoch, SectionMesh mesh) {
             this.sectionNode = sectionNode;
+            this.levelEpoch = levelEpoch;
             this.mesh = mesh;
         }
     }

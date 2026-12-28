@@ -10,6 +10,7 @@ import java.lang.classfile.CodeBuilder;
 import java.lang.classfile.CodeElement;
 import java.lang.classfile.CodeModel;
 import java.lang.classfile.CodeTransform;
+import java.lang.classfile.FieldModel;
 import java.lang.classfile.Interfaces;
 import java.lang.classfile.Label;
 import java.lang.classfile.MethodModel;
@@ -1904,7 +1905,20 @@ public final class Mc264TerrainHooks {
         return out;
     }
 
+    private static boolean hasInstanceField(ClassModel model, String name, String descriptor) {
+        for (FieldModel fm : model.fields()) {
+            if ((fm.flags().flagsMask() & ClassFile.ACC_STATIC) == 0
+                && name.equals(fm.fieldName().stringValue())
+                && descriptor.equals(fm.fieldType().stringValue())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static byte[] patchClientLevel(ClassFile cf, ClassModel model) {
+        require(hasInstanceField(model, "lightUpdateQueue", "Ljava/util/Deque;"),
+            CLS_CLIENT_LEVEL, "field lightUpdateQueue");
         ClassDesc cdSelf = ClassDesc.ofInternalName(CLS_CLIENT_LEVEL);
         ClassDesc cdDeque = ClassDesc.ofInternalName("java/util/Deque");
         MethodTypeDesc hookDesc = MethodTypeDesc.ofDescriptor("(Ljava/util/Deque;)Z");
@@ -1940,6 +1954,10 @@ public final class Mc264TerrainHooks {
     }
 
     private static byte[] patchTaskQueue(ClassFile cf, ClassModel model) {
+        require(hasInstanceField(model, "tasks", "Ljava/util/List;"),
+            CLS_TASK_QUEUE, "field tasks");
+        require(hasInstanceField(model, "recompileQuota", "I"),
+            CLS_TASK_QUEUE, "field recompileQuota");
         ClassDesc cdSelf = ClassDesc.ofInternalName(CLS_TASK_QUEUE);
         ClassDesc cdList = ClassDesc.ofInternalName("java/util/List");
         String pollDesc = "(Lnet/minecraft/world/phys/Vec3;)"
@@ -2025,6 +2043,8 @@ public final class Mc264TerrainHooks {
     }
 
     private static byte[] patchSectionTask(ClassFile cf, ClassModel model) {
+        require(hasInstanceField(model, "isCancelled", "Z"),
+            CLS_SECTION_TASK, "field isCancelled");
         ClassDesc cdSelf = ClassDesc.ofInternalName(CLS_SECTION_TASK);
         boolean already = hasInterface(model, "com/marrow/hostcore/Mc264TerrainHooks$TaskStateAccess");
         boolean[] sawIfaces = { false };

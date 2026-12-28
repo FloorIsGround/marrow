@@ -36,13 +36,8 @@ public final class ClientArrivalAccelTest {
     private ClientArrivalAccelTest() {}
 
     private static boolean probeCommonsLang3() {
-        try {
-            Class.forName("org.apache.commons.lang3.StringEscapeUtils", false,
-                ClientArrivalAccelTest.class.getClassLoader());
-            return true;
-        } catch (ClassNotFoundException e) {
-            return false;
-        }
+        ClassLoader cl = ClientArrivalAccelTest.class.getClassLoader();
+        return cl != null && cl.getResource("org/apache/commons/lang3/StringEscapeUtils.class") != null;
     }
 
     private static void check(boolean cond, String msg) {
@@ -445,6 +440,26 @@ public final class ClientArrivalAccelTest {
         check(ClientArrivalAccel.isPreVisCandidate(0, 4, -5, view), "ahead in frustum is pre-vis candidate");
         check(ClientArrivalAccel.isPreVisCandidate(0, 4, 1, view), "nearby behind camera is pre-vis candidate");
         check(!ClientArrivalAccel.isPreVisCandidate(0, 4, 6, view), "far behind camera skipped for pre-vis");
+
+        // 6. Non-finite (NaN / Infinity) camera matrices fall back to safe all-accepting planes.
+        Matrix4f nanMat = new Matrix4f().set(
+            Float.NaN, 0, 0, 0,
+            0, Float.POSITIVE_INFINITY, 0, 0,
+            0, 0, Float.NaN, 0,
+            0, 0, 0, Float.NaN
+        );
+        float[] nanPlanes = new float[16];
+        ClientArrivalAccel.extractSideFrustumPlanes(nanMat, nanPlanes);
+        for (int off = 0; off < 16; off += 4) {
+            check(nanPlanes[off] == 0.0f && nanPlanes[off + 1] == 0.0f
+                && nanPlanes[off + 2] == 0.0f && nanPlanes[off + 3] == 1.0f,
+                "NaN/Inf matrix plane falls back to safe (0,0,0,1) at off=" + off);
+        }
+        ClientArrivalAccel.PriorityView nanView = new ClientArrivalAccel.PriorityView(
+            0.0, 64.0, 0.0, Float.NaN, 0.0f, -1.0f, 1.0f, 1.0f, nanPlanes
+        );
+        check(ClientArrivalAccel.isSectionInSideFrustum(0, 56, -64, nanView),
+            "fallback planes never reject sections");
     }
 
     private static final class StubQueueAccess implements TaskQueueAccess {
