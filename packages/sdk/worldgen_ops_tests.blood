@@ -1020,3 +1020,74 @@ test "issue_2243_chunk_biome_batch_and_sim" {
         assert !ChunkBiomeBatch.push_uniform(mut b2, 129i32, h_plains)
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn batch_steady_state_no_alloc(
+    mut sb: ChunkSectionBatch,
+    pal: [u32],
+    idxs: [u16],
+    mut bb: ChunkBiomeBatch,
+    bpal: [u64],
+    bidxs: [u8],
+) {
+    ChunkSectionBatch.clear(mut sb)
+    assert ChunkSectionBatch.push_uniform(mut sb, -4i32, 1u32, 0u32)
+    assert ChunkSectionBatch.push_section(mut sb, 0i32, pal, idxs, SEC_FLAG_SYNC_POI)
+    assert validate_chunk_section_batch_payload(ChunkSectionBatch.bytes(sb)) == .Some(2u32)
+
+    ChunkBiomeBatch.clear(mut bb)
+    assert ChunkBiomeBatch.push_uniform(mut bb, -4i32, bpal[0u64])
+    assert ChunkBiomeBatch.push_section(mut bb, 0i32, bpal, bidxs)
+    assert validate_chunk_biome_batch_payload(ChunkBiomeBatch.bytes(bb)) == .Some(2u32)
+}
+
+test "chunk_batch_pregrow_zero_alloc_and_palette_bounds" {
+    let sb: ChunkSectionBatch = ChunkSectionBatch.with_capacity(16_384u64)
+    let pal: [u32; 3] = [10u32, 20u32, 30u32]
+    let idxs: Vec<u16> = Vec.filled<u16>(CHUNK_SECTION_VOL, 0u16)
+    idxs[0u64] = 2u16
+    idxs[2048u64] = CHUNK_SECTION_UNCHANGED
+    idxs[4095u64] = 1u16
+
+    let bb: ChunkBiomeBatch = ChunkBiomeBatch.with_capacity(1024u64)
+    let bpal: [u64; 2] = [0x1111_2222_3333_4444u64, 0x5555_6666_7777_8888u64]
+    let bidxs: [u8; 64] = [0u8; 64]
+    bidxs[17u64] = 1u8
+    bidxs[63u64] = CHUNK_BIOME_UNCHANGED
+
+    // Steady-state reuse after pre-allocation must perform zero heap allocations.
+    batch_steady_state_no_alloc(mut sb, pal, idxs.view_of(), mut bb, bpal, bidxs)
+    batch_steady_state_no_alloc(mut sb, pal, idxs.view_of(), mut bb, bpal, bidxs)
+
+    // Verify exact decoded record bytes for both negative sec_y and paletted indices.
+    let sbytes: [u8] = ChunkSectionBatch.bytes(sb)
+    let .Some(r0) = decode_chunk_section_batch_record(sbytes, CHUNK_SECTION_BATCH_PAYLOAD_HDR_BYTES) else { assert false }
+    assert r0.sec_y == -4i32 && r0.uniform && r0.palette_len == 1u32
+    assert wire.get_u32_le(sbytes, r0.palette_off) == 1u32
+    let .Some(r1) = decode_chunk_section_batch_record(sbytes, r0.next_off) else { assert false }
+    assert r1.sec_y == 0i32 && !r1.uniform && r1.sec_flags == SEC_FLAG_SYNC_POI && r1.palette_len == 3u32
+    assert wire.get_u32_le(sbytes, r1.palette_off + 8u64) == 30u32
+    assert wire.get_u16_le(sbytes, r1.indices_off) == 2u16
+    assert wire.get_u16_le(sbytes, r1.indices_off + 2048u64 * 2u64) == CHUNK_SECTION_UNCHANGED
+    assert wire.get_u16_le(sbytes, r1.indices_off + 4095u64 * 2u64) == 1u16
+
+    // Edge cases for branchless index validation: plen == 0 and plen == 4096.
+    let empty_pal: [u32; 0] = []
+    let all_unchanged: Vec<u16> = Vec.filled<u16>(CHUNK_SECTION_VOL, CHUNK_SECTION_UNCHANGED)
+    ChunkSectionBatch.clear(mut sb)
+    assert ChunkSectionBatch.push_section(mut sb, 1i32, empty_pal, all_unchanged.view_of(), 0u32)
+    assert validate_chunk_section_batch_payload(ChunkSectionBatch.bytes(sb)) == .Some(1u32)
+    all_unchanged[4095u64] = 0u16
+    assert !ChunkSectionBatch.push_section(mut sb, 2i32, empty_pal, all_unchanged.view_of(), 0u32)
+    assert ChunkSectionBatch.len(sb) == 1u32
+
+    let max_pal: Vec<u32> = Vec.filled<u32>(CHUNK_SECTION_MAX_PALETTE, 7u32)
+    let max_idxs: Vec<u16> = Vec.filled<u16>(CHUNK_SECTION_VOL, 4095u16)
+    max_idxs[123u64] = CHUNK_SECTION_UNCHANGED
+    ChunkSectionBatch.clear(mut sb)
+    assert ChunkSectionBatch.push_section(mut sb, -1i32, max_pal.view_of(), max_idxs.view_of(), 0u32)
+    assert validate_chunk_section_batch_payload(ChunkSectionBatch.bytes(sb)) == .Some(1u32)
+    max_idxs[4095u64] = 4096u16
+    assert !ChunkSectionBatch.push_section(mut sb, 0i32, max_pal.view_of(), max_idxs.view_of(), 0u32)
+    assert ChunkSectionBatch.len(sb) == 1u32
+}
