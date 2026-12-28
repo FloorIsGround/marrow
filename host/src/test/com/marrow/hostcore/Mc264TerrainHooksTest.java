@@ -45,7 +45,7 @@ public final class Mc264TerrainHooksTest {
     private static void testTargetSetInvariants() {
         check(Mc264TerrainHooks.targetClasses(true).isEmpty(), "dedicated server targets empty");
         Set<String> client = Mc264TerrainHooks.targetClasses(false);
-        check(client.size() == 24, "expected 24 client targets, got " + client.size());
+        check(client.size() == 27, "expected 27 client targets, got " + client.size());
         for (String cls : client) {
             check(Mc264TerrainHooks.isTargetClass(cls, false), "isTargetClass client: " + cls);
             check(!Mc264TerrainHooks.isTargetClass(cls, true), "isTargetClass server false: " + cls);
@@ -69,7 +69,8 @@ public final class Mc264TerrainHooksTest {
             Path.of("host", "src", "mc264", "java", "com", "marrow", "mc264", "TerrainStrandSubdivider.java"),
             Path.of("host", "src", "mc264", "java", "com", "marrow", "mc264", "TerrainShaderAccel.java"),
             Path.of("host", "src", "mc264", "java", "com", "marrow", "mc264", "TerrainShaderHooks.java"),
-            Path.of("host", "src", "mc264", "java", "com", "marrow", "mc264", "TerrainSwOccluder.java")
+            Path.of("host", "src", "mc264", "java", "com", "marrow", "mc264", "TerrainSwOccluder.java"),
+            Path.of("host", "src", "mc264", "java", "com", "marrow", "mc264", "TranslucentSortAccel.java")
         };
         for (Path p : files) {
             if (!Files.isRegularFile(p)) {
@@ -101,6 +102,7 @@ public final class Mc264TerrainHooksTest {
         ClassLoader cl = Mc264TerrainHooksTest.class.getClassLoader();
         for (String internal : new String[] {
             Mc264TerrainHooks.ACCEL, Mc264TerrainHooks.ARRIVAL_ACCEL,
+            Mc264TerrainHooks.TRANSLUCENT_SORT,
             Mc264TerrainHooks.SHADER_ACCEL,
             Mc264TerrainHooks.SHADER_HOOKS, Mc264TerrainHooks.POSED_SCENES
         }) {
@@ -331,6 +333,20 @@ public final class Mc264TerrainHooksTest {
                         internal + " implements WeightedVariantsAccess");
                     check(Mc264TerrainHooks.patchClass(internal, patched, false, resolver) == null,
                         "WeightedVariants retransform idempotent");
+                }
+                if (Mc264TerrainHooks.CLS_COMPACT_VECTOR_ARRAY.equals(internal)) {
+                    check(hasInterface(pm, "com/marrow/hostcore/Mc264TerrainHooks$CompactVectorAccess"),
+                        internal + " implements CompactVectorAccess");
+                    check(Mc264TerrainHooks.patchClass(internal, patched, false, resolver) == null,
+                        "CompactVectorArray retransform idempotent");
+                }
+                if (Mc264TerrainHooks.CLS_MESH_DATA_SORT_STATE.equals(internal)) {
+                    check(Mc264TerrainHooks.patchClass(internal, patched, false, resolver) == null,
+                        "MeshData$SortState retransform idempotent");
+                }
+                if (Mc264TerrainHooks.CLS_VERTEX_SORTING.equals(internal)) {
+                    check(Mc264TerrainHooks.patchClass(internal, patched, false, resolver) == null,
+                        "VertexSorting retransform idempotent");
                 }
                 if (Mc264TerrainHooks.CLS_SECTION_BUILDER.equals(internal)) {
                     boolean sawStamp = false;
