@@ -20,7 +20,9 @@ import com.mojang.blaze3d.vertex.UberGpuBuffer;
 import com.mojang.blaze3d.vertex.VertexSorting;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
+import com.mojang.renderpearl.api.commands.CommandEncoder;
 import com.mojang.renderpearl.api.commands.GpuFence;
+import com.mojang.renderpearl.api.device.DeviceInfo;
 import com.mojang.renderpearl.api.device.GpuDevice;
 import com.mojang.renderpearl.api.pipeline.IndexType;
 import com.mojang.renderpearl.api.pipeline.PrimitiveTopology;
@@ -52,6 +54,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -249,6 +252,8 @@ public final class RenderpearlTerrainAccel {
     public static final boolean DISABLE_FRUSTUM_PAD = DISABLED.contains("frustum_pad") || DISABLED.contains("all");
     /** Ablation flag: {@code sw_occ_gate}. */
     public static final boolean DISABLE_SW_OCC_GATE = DISABLED.contains("sw_occ_gate") || DISABLED.contains("all");
+    /** Ablation flag: {@code mapped_staging}. */
+    public static final boolean DISABLE_MAPPED_STAGING = DISABLED.contains("mapped_staging") || DISABLED.contains("all");
 
     /** Monotonic epoch bumped whenever {@code LevelRenderer.visibleSections} is modified. */
     public static volatile long visibleSectionsEpoch = 1L;
@@ -354,6 +359,7 @@ public final class RenderpearlTerrainAccel {
     private static final int LARGE_VERTEX_OTHER_BYTES = 16 * 1024 * 1024;
     private static final int LARGE_INDEX_HEAP_BYTES = 8 * 1024 * 1024;
     private static final int LARGE_STAGING_BYTES = 16 * 1024 * 1024;
+    private static final int MAX_MAPPED_STAGING_SLOT_BYTES = 16 * 1024 * 1024;
 
     // Render-thread-only draw-list state.
     private static final DrawState DRAW = new DrawState();
@@ -435,6 +441,19 @@ public final class RenderpearlTerrainAccel {
     private static int statLastVertexHeapBytes;
     private static int statLastIndexHeapBytes;
     private static int statLastStagingBytes;
+    private static boolean statMappedStagingActive;
+    private static int statMappedStagingSlotBytes;
+    private static int statMappedStagingSlotsPeak;
+    private static long statMappedStagingRotations;
+    private static long statMappedStagingSubReuses;
+    private static long statMappedStagingFenceWaits;
+    private static long statMappedStagingFenceWaitNanos;
+    private static long statMappedStagingSameSubmitExpands;
+    private static long statMappedStagingSameSubmitSubmits;
+    private static long statMappedStagingFullRetries;
+    private static long statMappedStagingCopies;
+    private static long statMappedStagingBytesCopied;
+    private static final AtomicInteger MAPPED_STAGING_ROTATE_PENDING = new AtomicInteger();
     private static final AtomicLong STAT_SECTIONS_COMPILED = new AtomicLong();
     private static final AtomicLong STAT_LAYERS_BUCKETED = new AtomicLong();
     private static final AtomicLong STAT_COMPACT_QUADS_WRITTEN = new AtomicLong();
@@ -658,7 +677,29 @@ public final class RenderpearlTerrainAccel {
             STAT_COMPACT_QUADS_WRITTEN.get(), STAT_COMPACT_QUADS_CLAMPED.get(), lightHitPct,
             statLastVertexHeapBytes >>> 20, statLastIndexHeapBytes >>> 20, statLastStagingBytes >>> 20,
             Math.max(visibleAnimatedSprites.length, statPeakAnimSprites), DISABLED
-        ) + ClientArrivalAccel.statsSummary();
+        ) + mappedStagingStatsSummary() + ClientArrivalAccel.statsSummary();
+    }
+
+    private static String mappedStagingStatsSummary() {
+        if (!statMappedStagingActive) {
+            return "";
+        }
+        return String.format(
+            Locale.ROOT,
+            " mappedStaging(slot=%dKiB,slotsPeak=%d,rot=%d,subReuse=%d,waits=%d/%.2fms,ssExp=%d,ssSub=%d,full=%d,"
+                + "copies=%d/%.2fMiB)",
+            statMappedStagingSlotBytes >>> 10,
+            statMappedStagingSlotsPeak,
+            statMappedStagingRotations,
+            statMappedStagingSubReuses,
+            statMappedStagingFenceWaits,
+            statMappedStagingFenceWaitNanos / 1_000_000.0,
+            statMappedStagingSameSubmitExpands,
+            statMappedStagingSameSubmitSubmits,
+            statMappedStagingFullRetries,
+            statMappedStagingCopies,
+            statMappedStagingBytesCopied / (1024.0 * 1024.0)
+        );
     }
 
     // -------------------------------------------------------------------------
@@ -681,6 +722,25 @@ public final class RenderpearlTerrainAccel {
         return rd <= 12 ? HEAP_TIER_COMPACT : HEAP_TIER_LARGE;
     }
 
+    static boolean isVulkanPersistentMappingSupported(GpuDevice device) {
+        if (device == null) {
+            return false;
+        }
+        DeviceInfo info = device.getDeviceInfo();
+        if (info == null || info.features() == null) {
+            return false;
+        }
+        return "Vulkan".equals(info.backendName()) && info.features().persistentMapping();
+    }
+
+    static int computeMappedStagingSlotBytes(int sizedBytes) {
+        if (sizedBytes <= 0) {
+            return 0;
+        }
+        int half = sizedBytes >= 2 ? (sizedBytes / 2) : sizedBytes;
+        return Math.min(half, MAX_MAPPED_STAGING_SLOT_BYTES);
+    }
+
     /** Hook redirecting {@code StagingBuffer.create} in {@code SectionRenderDispatcher.<init>}. */
     public static StagingBuffer createStagingBuffer(String name, GpuDevice device, int requestedBytes) {
         int size = switch (heapSizingTier()) {
@@ -689,6 +749,17 @@ public final class RenderpearlTerrainAccel {
             case HEAP_TIER_LARGE -> Math.min(requestedBytes, LARGE_STAGING_BYTES);
             default -> requestedBytes;
         };
+        boolean rebuildActive = terrainRebuildEnabled
+            || RenderAccelState.isEarlyHookRequested(HostAbi.HOOK_TERRAIN_REBUILD);
+        if (rebuildActive && !DISABLE_MAPPED_STAGING && isVulkanPersistentMappingSupported(device)) {
+            int slotBytes = computeMappedStagingSlotBytes(size);
+            if (slotBytes > 0) {
+                statLastStagingBytes = slotBytes;
+                statMappedStagingActive = true;
+                statMappedStagingSlotBytes = slotBytes;
+                return new MappedVulkanStagingBuffer(name, device, slotBytes);
+            }
+        }
         statLastStagingBytes = size;
         return StagingBuffer.create(name, device, size);
     }
@@ -753,9 +824,17 @@ public final class RenderpearlTerrainAccel {
         }
     }
 
+    static boolean hasPendingMappedStagingRotate() {
+        return MAPPED_STAGING_ROTATE_PENDING.get() > 0;
+    }
+
     /** Hook at the head of {@code SectionRenderDispatcher.uploadTerrainBuffersToGpu}. */
     public static boolean shouldSkipUpload(SectionRenderDispatcher dispatcher) {
         if (!terrainRebuildEnabled || DISABLE_FAST_COMPILE) {
+            return false;
+        }
+        if (MAPPED_STAGING_ROTATE_PENDING.get() > 0) {
+            statUploadsRun++;
             return false;
         }
         if (!(dispatcher instanceof MetaHolder holder)) {
@@ -6744,6 +6823,347 @@ public final class RenderpearlTerrainAccel {
             retired.clear();
             drawDataRing.close();
             terrainUboRing.close();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Direct persistently-mapped Vulkan terrain staging ring
+    // -------------------------------------------------------------------------
+
+    @FunctionalInterface
+    interface MappedSubmitIndexFn {
+        long currentSubmitIndex(CommandEncoder encoder);
+    }
+
+    @FunctionalInterface
+    interface MappedOverflowSubmitFn {
+        boolean submitIfOutsideRenderPass(CommandEncoder encoder);
+    }
+
+    /**
+     * Persistently-mapped host-visible staging ring for Vulkan terrain uploads.
+     *
+     * <p>Eliminates the intermediate CPU staging buffer and second host-side {@code memCopy}
+     * performed by {@code StagingBuffer$Cpu -> VulkanTransientMemory.uploadStaging}. Buffers use
+     * {@code USAGE_MAP_WRITE | USAGE_HINT_CLIENT_STORAGE | USAGE_COPY_SRC} so VMA places them in
+     * host-visible coherent system RAM ({@code VMA_MEMORY_USAGE_AUTO_PREFER_HOST}) with zero
+     * device-local VRAM or 256 MiB PCIe BAR footprint. Sub-allocates sequentially inside the
+     * active slot until half consumed to avoid per-frame fence and rotation overhead, and grows
+     * slots lazily up to 3 (and up to 6 if multiple full rotations happen within one unsubmitted
+     * command buffer, preventing Vulkan's same-submit fence {@code IllegalStateException}).
+     */
+    static final class MappedVulkanStagingBuffer extends StagingBuffer {
+        static final int RING_USAGE =
+            GpuBuffer.USAGE_MAP_WRITE | GpuBuffer.USAGE_HINT_CLIENT_STORAGE | GpuBuffer.USAGE_COPY_SRC;
+        static final int INITIAL_RING_SLOTS = 3;
+        static final int MAX_RING_SLOTS = 6;
+
+        private final String name;
+        private final GpuDevice device;
+        private final int slotBytes;
+        private final MappedSubmitIndexFn submitIndexFn;
+        private final MappedOverflowSubmitFn overflowSubmitFn;
+
+        private final GpuBuffer[] buffers = new GpuBuffer[MAX_RING_SLOTS];
+        private final GpuBufferSlice.MappedView[] mappedViews = new GpuBufferSlice.MappedView[MAX_RING_SLOTS];
+        private final ByteBuffer[] writeBuffers = new ByteBuffer[MAX_RING_SLOTS];
+        private final GpuFence[] fences = new GpuFence[MAX_RING_SLOTS];
+        private final long[] fenceSubmitEpochs = new long[MAX_RING_SLOTS];
+        private int slotCount;
+        private int currentSlot;
+        private int slotCursor;
+        private int subAllocEnd;
+        private volatile boolean forceFullRotate;
+        private GpuBuffer currentGpuBuffer;
+        private ByteBuffer currentWriteBuffer;
+        private CommandEncoder activeEncoder;
+        private boolean closed;
+
+        MappedVulkanStagingBuffer(String name, GpuDevice device, int slotBytes) {
+            this(
+                name,
+                device,
+                slotBytes,
+                RenderpearlVulkanAccel::currentSubmitIndex,
+                RenderpearlVulkanAccel::submitIfOutsideRenderPass
+            );
+        }
+
+        MappedVulkanStagingBuffer(
+            String name,
+            GpuDevice device,
+            int slotBytes,
+            MappedSubmitIndexFn submitIndexFn,
+            MappedOverflowSubmitFn overflowSubmitFn
+        ) {
+            this.name = name != null ? name : "Chunk";
+            this.device = device;
+            this.slotBytes = slotBytes;
+            this.submitIndexFn = submitIndexFn;
+            this.overflowSubmitFn = overflowSubmitFn;
+            int idx = allocateSlot();
+            selectSlot(idx);
+        }
+
+        private int allocateSlot() {
+            int idx = slotCount;
+            String label = name + " mapped staging " + idx;
+            GpuBuffer buf = device.createBuffer(() -> label, RING_USAGE, slotBytes);
+            GpuBufferSlice.MappedView view = buf.map(false, true);
+            ByteBuffer data = view.data();
+            buffers[idx] = buf;
+            mappedViews[idx] = view;
+            writeBuffers[idx] = data;
+            fences[idx] = null;
+            fenceSubmitEpochs[idx] = Long.MIN_VALUE;
+            slotCount = idx + 1;
+            if (slotCount > statMappedStagingSlotsPeak) {
+                statMappedStagingSlotsPeak = slotCount;
+            }
+            return idx;
+        }
+
+        private void markForceFullRotate() {
+            if (!forceFullRotate) {
+                forceFullRotate = true;
+                MAPPED_STAGING_ROTATE_PENDING.incrementAndGet();
+            }
+        }
+
+        private void clearForceFullRotate() {
+            if (forceFullRotate) {
+                forceFullRotate = false;
+                MAPPED_STAGING_ROTATE_PENDING.decrementAndGet();
+            }
+        }
+
+        private void selectSlot(int idx) {
+            currentSlot = idx;
+            slotCursor = 0;
+            subAllocEnd = 0;
+            clearForceFullRotate();
+            currentGpuBuffer = buffers[idx];
+            currentWriteBuffer = writeBuffers[idx];
+            currentWriteBuffer.clear();
+        }
+
+        int slotCount() {
+            return slotCount;
+        }
+
+        int currentSlot() {
+            return currentSlot;
+        }
+
+        int slotCursor() {
+            return slotCursor;
+        }
+
+        int slotBytes() {
+            return slotBytes;
+        }
+
+        void recordWrittenBytesForTest(int size) {
+            if (size > subAllocEnd) {
+                subAllocEnd = size;
+            }
+        }
+
+        @Override
+        public BufferHandle tryAppend(ByteBuffer source) {
+            if (closed) {
+                return null;
+            }
+            if (source != null && slotCursor > 0) {
+                int remaining = source.remaining();
+                if (remaining > currentWriteBuffer.capacity() && remaining <= slotBytes) {
+                    markForceFullRotate();
+                    statMappedStagingFullRetries++;
+                    return null;
+                }
+            }
+            BufferHandle handle = super.tryAppend(source);
+            if (handle == null) {
+                if (slotCursor > 0) {
+                    markForceFullRotate();
+                }
+                statMappedStagingFullRetries++;
+                return null;
+            }
+            int end = currentWriteBuffer.position() + (int) handle.size();
+            if (end > subAllocEnd) {
+                subAllocEnd = end;
+            }
+            return handle;
+        }
+
+        @Override
+        protected ByteBuffer getWriteBuffer() {
+            return currentWriteBuffer;
+        }
+
+        @Override
+        public Uploader startUploading(CommandEncoder encoder) {
+            activeEncoder = encoder;
+            return new MappedUploader(encoder);
+        }
+
+        private final class MappedUploader extends Uploader {
+            MappedUploader(CommandEncoder encoder) {
+                super(encoder);
+            }
+
+            @Override
+            public void close() {
+                try {
+                    super.close();
+                    if (!closed && forceFullRotate && subAllocEnd == 0 && slotCursor > 0) {
+                        rotateBuffer();
+                    }
+                } finally {
+                    activeEncoder = null;
+                }
+            }
+        }
+
+        @Override
+        protected void copyTo(CommandEncoder encoder, GpuBuffer dst, long dstOffset, long srcOffset, long size) {
+            statMappedStagingCopies++;
+            statMappedStagingBytesCopied += size;
+            encoder.copyToBuffer(
+                currentGpuBuffer.slice(slotCursor + srcOffset, size),
+                dst.slice(dstOffset, size)
+            );
+        }
+
+        @Override
+        protected void rotateBuffer() {
+            int used = subAllocEnd;
+            subAllocEnd = 0;
+            boolean mustRotate = forceFullRotate;
+            clearForceFullRotate();
+            if (!mustRotate && used > 0) {
+                int nextCursor = (slotCursor + used + 15) & ~15;
+                int minRemaining = slotBytes >>> 1;
+                if (nextCursor > slotCursor && nextCursor <= slotBytes - minRemaining && minRemaining > 0) {
+                    slotCursor = nextCursor;
+                    currentWriteBuffer = writeBuffers[currentSlot].slice(slotCursor, slotBytes - slotCursor);
+                    statMappedStagingSubReuses++;
+                    return;
+                }
+            }
+
+            statMappedStagingRotations++;
+            CommandEncoder encoder = activeEncoder != null ? activeEncoder : device.createCommandEncoder();
+            long submitIdx = submitIndexFn.currentSubmitIndex(encoder);
+
+            if (fences[currentSlot] != null) {
+                fences[currentSlot].close();
+            }
+            fences[currentSlot] = encoder.createFence();
+            fenceSubmitEpochs[currentSlot] = submitIdx;
+
+            // 1. Prefer an already-completed or unused existing slot (zero blocking wait).
+            for (int step = 1; step < slotCount; step++) {
+                int cand = (currentSlot + step) % slotCount;
+                GpuFence f = fences[cand];
+                if (f == null) {
+                    selectSlot(cand);
+                    return;
+                }
+                if (f.awaitCompletion(0L)) {
+                    f.close();
+                    fences[cand] = null;
+                    fenceSubmitEpochs[cand] = Long.MIN_VALUE;
+                    selectSlot(cand);
+                    return;
+                }
+            }
+
+            // 2. Grow lazily up to the baseline 3-slot ring.
+            if (slotCount < INITIAL_RING_SLOTS) {
+                selectSlot(allocateSlot());
+                return;
+            }
+
+            // 3. Wait on the oldest slot from an earlier submit (never a same-submit fence).
+            int oldestWaitable = -1;
+            long oldestEpoch = Long.MAX_VALUE;
+            for (int step = 1; step < slotCount; step++) {
+                int cand = (currentSlot + step) % slotCount;
+                long epoch = fenceSubmitEpochs[cand];
+                if (submitIdx < 0L || epoch < submitIdx) {
+                    if (epoch < oldestEpoch) {
+                        oldestEpoch = epoch;
+                        oldestWaitable = cand;
+                    }
+                }
+            }
+            if (oldestWaitable >= 0) {
+                awaitAndSelectSlot(oldestWaitable);
+                return;
+            }
+
+            // 4. All existing slots were filled within the same unsubmitted command buffer:
+            //    allocate an overflow slot (up to MAX_RING_SLOTS) before ever forcing a submit.
+            if (slotCount < MAX_RING_SLOTS) {
+                statMappedStagingSameSubmitExpands++;
+                selectSlot(allocateSlot());
+                return;
+            }
+
+            // 5. Extreme single-frame burst (> MAX_RING_SLOTS rotations): submit outside render
+            //    pass so the oldest slot's fence becomes waitable without throwing.
+            int next = (currentSlot + 1) % slotCount;
+            if (overflowSubmitFn.submitIfOutsideRenderPass(encoder)) {
+                statMappedStagingSameSubmitSubmits++;
+                awaitAndSelectSlot(next);
+                return;
+            }
+            throw new IllegalStateException(
+                "MappedVulkanStagingBuffer exhausted all " + slotCount + " ring slots inside a single render pass");
+        }
+
+        private void awaitAndSelectSlot(int idx) {
+            GpuFence f = fences[idx];
+            if (f != null) {
+                long t0 = System.nanoTime();
+                f.awaitCompletion(-1L);
+                statMappedStagingFenceWaits++;
+                statMappedStagingFenceWaitNanos += System.nanoTime() - t0;
+                f.close();
+                fences[idx] = null;
+                fenceSubmitEpochs[idx] = Long.MIN_VALUE;
+            }
+            selectSlot(idx);
+        }
+
+        @Override
+        public void close() {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            clearForceFullRotate();
+            activeEncoder = null;
+            for (int i = 0; i < slotCount; i++) {
+                if (mappedViews[i] != null) {
+                    mappedViews[i].close();
+                    mappedViews[i] = null;
+                }
+                writeBuffers[i] = null;
+                if (fences[i] != null) {
+                    fences[i].close();
+                    fences[i] = null;
+                }
+                if (buffers[i] != null) {
+                    buffers[i].close();
+                    buffers[i] = null;
+                }
+            }
+            currentGpuBuffer = null;
+            currentWriteBuffer = null;
+            slotCount = 0;
         }
     }
 }

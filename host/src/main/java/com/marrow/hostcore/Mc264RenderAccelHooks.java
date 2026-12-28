@@ -12,11 +12,14 @@ import java.lang.classfile.ClassTransform;
 import java.lang.classfile.CodeBuilder;
 import java.lang.classfile.CodeElement;
 import java.lang.classfile.CodeTransform;
+import java.lang.classfile.FieldModel;
+import java.lang.classfile.Interfaces;
 import java.lang.classfile.Label;
 import java.lang.classfile.MethodModel;
 import java.lang.classfile.MethodTransform;
 import java.lang.classfile.Opcode;
 import java.lang.classfile.TypeKind;
+import java.lang.classfile.constantpool.ClassEntry;
 import java.lang.classfile.instruction.FieldInstruction;
 import java.lang.classfile.instruction.InvokeDynamicInstruction;
 import java.lang.classfile.instruction.InvokeInstruction;
@@ -26,6 +29,7 @@ import java.lang.classfile.instruction.StackInstruction;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.ConstantDescs;
 import java.lang.constant.MethodTypeDesc;
+import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -41,6 +45,15 @@ import java.util.Set;
  * {@code RenderAccelState.stateDedup} is enabled.
  */
 public final class Mc264RenderAccelHooks {
+
+    /**
+     * Direct accessor interface injected onto {@code VulkanCommandEncoder} so
+     * {@code RenderpearlVulkanAccel} can inspect {@code currentSubmitIndex} without reflection.
+     */
+    public interface VkEncoderAccess {
+        /** Returns {@code VulkanCommandEncoder.currentSubmitIndex}. */
+        long marrow$currentSubmitIndex();
+    }
 
     public static final String STATE = "com/marrow/mc264/RenderAccelState";
     public static final String VK_ACCEL = "com/marrow/mc264/RenderpearlVulkanAccel";
@@ -657,6 +670,11 @@ public final class Mc264RenderAccelHooks {
                 cur = p;
                 changed = true;
             }
+            byte[] pa = patchVulkanCommandEncoderAccess(cur, eff);
+            if (pa != null) {
+                cur = pa;
+                changed = true;
+            }
         } else if (CLS_FE_RENDER_PASS.equals(internalName)) {
             byte[] p = patchFrontendRenderPassInit(cur, eff);
             if (p != null) {
@@ -1117,6 +1135,72 @@ public final class Mc264RenderAccelHooks {
                 && "(JJ)Z".equals(mm.methodType().stringValue()),
             tx));
         return matched[0] ? out : null;
+    }
+
+    /**
+     * Injects {@link VkEncoderAccess} onto {@code VulkanCommandEncoder} for reflection-free
+     * access to {@code currentSubmitIndex}.
+     */
+    static byte[] patchVulkanCommandEncoderAccess(byte[] classBytes, ClassHierarchyResolver resolver) {
+        ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolver));
+        ClassModel model = cf.parse(classBytes);
+        boolean hasSubmitIndex = false;
+        for (FieldModel fm : model.fields()) {
+            if ("currentSubmitIndex".equals(fm.fieldName().stringValue())
+                && "J".equals(fm.fieldType().stringValue())
+                && (fm.flags().flagsMask() & ClassFile.ACC_STATIC) == 0) {
+                hasSubmitIndex = true;
+                break;
+            }
+        }
+        if (!hasSubmitIndex) {
+            throw new IllegalStateException(
+                "Mc264RenderAccelHooks: missing instance VulkanCommandEncoder.currentSubmitIndex:J anchor");
+        }
+        String ifaceInternal = "com/marrow/hostcore/Mc264RenderAccelHooks$VkEncoderAccess";
+        ClassDesc cdIface = ClassDesc.ofInternalName(ifaceInternal);
+        ClassDesc cdSelf = ClassDesc.ofInternalName(CLS_VK_CMD_ENCODER);
+        for (ClassEntry ce : model.interfaces()) {
+            if (ifaceInternal.equals(ce.asInternalName())) {
+                return null;
+            }
+        }
+        boolean[] sawIfaces = { false };
+        return cf.transformClass(model, new ClassTransform() {
+            @Override
+            public void accept(ClassBuilder cb, ClassElement ce) {
+                if (ce instanceof Interfaces inf) {
+                    sawIfaces[0] = true;
+                    List<ClassDesc> list = new ArrayList<>(inf.interfaces().size() + 1);
+                    for (ClassEntry entry : inf.interfaces()) {
+                        list.add(entry.asSymbol());
+                    }
+                    if (!list.contains(cdIface)) {
+                        list.add(cdIface);
+                    }
+                    cb.withInterfaceSymbols(list);
+                    return;
+                }
+                cb.with(ce);
+            }
+
+            @Override
+            public void atEnd(ClassBuilder cb) {
+                if (!sawIfaces[0]) {
+                    cb.withInterfaceSymbols(cdIface);
+                }
+                cb.withMethodBody(
+                    "marrow$currentSubmitIndex",
+                    MethodTypeDesc.of(ConstantDescs.CD_long),
+                    ClassFile.ACC_PUBLIC,
+                    code -> {
+                        code.aload(0);
+                        code.getfield(cdSelf, "currentSubmitIndex", ConstantDescs.CD_long);
+                        code.lreturn();
+                    }
+                );
+            }
+        });
     }
 
     /**

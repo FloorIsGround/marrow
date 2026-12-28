@@ -369,8 +369,39 @@ public final class Mc264RenderAccelHooksTest {
         }
     }
 
+    private static void testMissingSubmitIndex() {
+        String name = Mc264RenderAccelHooks.CLS_VK_CMD_ENCODER;
+        byte[] raw = ClassFile.of().build(ClassDesc.ofInternalName(name), builder -> {});
+        try {
+            Mc264RenderAccelHooks.patchVulkanCommandEncoderAccess(raw, ClassHierarchyResolver.defaultResolver());
+            throw new AssertionError("accepted encoder without currentSubmitIndex");
+        } catch (IllegalStateException failure) {
+            check(failure.getMessage().contains("currentSubmitIndex:J"), "missing submit index fails closed");
+        }
+        byte[] staticFieldRaw = ClassFile.of().build(ClassDesc.ofInternalName(name), builder ->
+            builder.withField("currentSubmitIndex", java.lang.constant.ConstantDescs.CD_long,
+                ClassFile.ACC_PRIVATE | ClassFile.ACC_STATIC));
+        try {
+            Mc264RenderAccelHooks.patchVulkanCommandEncoderAccess(
+                staticFieldRaw, ClassHierarchyResolver.defaultResolver());
+            throw new AssertionError("accepted static currentSubmitIndex");
+        } catch (IllegalStateException failure) {
+            check(failure.getMessage().contains("currentSubmitIndex:J"), "static submit index fails closed");
+        }
+        byte[] instanceFieldRaw = ClassFile.of().build(ClassDesc.ofInternalName(name), builder ->
+            builder.withField("currentSubmitIndex", java.lang.constant.ConstantDescs.CD_long,
+                ClassFile.ACC_PRIVATE));
+        byte[] once = Mc264RenderAccelHooks.patchVulkanCommandEncoderAccess(
+            instanceFieldRaw, ClassHierarchyResolver.defaultResolver());
+        check(once != null && once.length > 0, "first access patch returns bytes");
+        byte[] twice = Mc264RenderAccelHooks.patchVulkanCommandEncoderAccess(
+            once, ClassHierarchyResolver.defaultResolver());
+        check(twice == null, "retransforming already-patched encoder returns null");
+    }
+
     public static void main(String[] args) throws Exception {
         HostSuite.expectHostErrors();
+        testMissingSubmitIndex();
         testDisjointOwnershipAndSideGating();
         testExportedSignaturesAndState();
 
@@ -393,6 +424,14 @@ public final class Mc264RenderAccelHooksTest {
                     // 1. Standalone patch + verify.
                     byte[] patched = Mc264RenderAccelHooks.patchClass(internal, raw, false, resolver);
                     check(patched != null && patched.length > 0, "patched " + internal);
+                    if (internal.equals(Mc264RenderAccelHooks.CLS_VK_CMD_ENCODER)) {
+                        ClassModel model = ClassFile.of().parse(patched);
+                        check(model.interfaces().stream().anyMatch(i -> i.asInternalName().equals(
+                            "com/marrow/hostcore/Mc264RenderAccelHooks$VkEncoderAccess")), "VkEncoderAccess");
+                        check(model.methods().stream().anyMatch(m -> m.methodName().equalsString("marrow$currentSubmitIndex")
+                            && m.methodType().equalsString("()J") && m.flags().has(AccessFlag.PUBLIC)
+                            && !m.flags().has(AccessFlag.STATIC)), "public marrow$currentSubmitIndex()J");
+                    }
                     List<VerifyError> errs = ClassFileHooker.verify(patched, resolver);
                     if (hasFullCp) {
                         check(errs.isEmpty(), "ClassFile.verify errors in " + internal + ": " + errs);
