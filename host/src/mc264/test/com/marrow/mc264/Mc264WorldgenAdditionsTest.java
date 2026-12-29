@@ -3295,6 +3295,281 @@ public final class Mc264WorldgenAdditionsTest {
             }
         }
 
+        private static void testDormantCompressionCodecStandalone() {
+            // 1. Gating: strictly default-off even when worldgenAccel is active.
+            boolean origCompress = WorldgenAccelState.compressDormant;
+            try {
+                if (!WorldgenAccelState.FORCE_COMPRESS_DORMANT) {
+                    check(!WorldgenAccelState.compressDormant, "compressDormant defaults to false");
+                    check(!WorldgenAccelState.isCompressDormantEnabled(), "isCompressDormantEnabled defaults to false");
+                }
+                WorldgenAccelState.compressDormant = true;
+                WorldgenAccelState.worldgenAccel = true;
+                check(WorldgenAccelState.isCompressDormantEnabled()
+                    == (!WorldgenAccelState.DISABLE_COMPRESS_DORMANT && !WorldgenAccelState.COMPRESS_DORMANT_EXPLICIT_OFF),
+                    "isCompressDormantEnabled tracks compressDormant + worldgenAccel");
+                WorldgenAccelState.worldgenAccel = false;
+                check(!WorldgenAccelState.isCompressDormantEnabled(), "bypassed when worldgenAccel=false");
+                WorldgenAccelState.worldgenAccel = true;
+                PerfAccelConfig.applyConfig("vessel.profile", "vanilla_parity");
+                check(!WorldgenAccelState.isCompressDormantEnabled(), "bypassed under vanilla_parity");
+                PerfAccelConfig.resetFromSystemProperties();
+                check(WorldgenAccelState.statsSummary().contains("dormantComp="), "statsSummary includes dormant metrics");
+            } finally {
+                PerfAccelConfig.resetFromSystemProperties();
+                WorldgenAccelState.compressDormant = origCompress;
+                WorldgenAccelState.worldgenAccel = true;
+            }
+
+            // 2. Lz4BlockCodec boundary checks + pure long[] round-trip (zero runtime-only deps).
+            check(Lz4BlockCodec.compressLongs(null) == null, "null raw returns null");
+            check(Lz4BlockCodec.compressLongs(new long[4]) == null, "4-long biome array skipped");
+            check(Lz4BlockCodec.compressLongs(new long[63]) == null, "below MIN_COMPRESS_LONGS skipped");
+            java.util.Random rng = new java.util.Random(0xC0DEC0DEL);
+            long[] randomNoise = new long[256];
+            for (int i = 0; i < randomNoise.length; i++) {
+                randomNoise[i] = rng.nextLong();
+            }
+            check(Lz4BlockCodec.compressLongs(randomNoise) == null, "incompressible random array skipped");
+            for (int len : new int[] { 64, 256, 342, 410, 512, 1024 }) {
+                long[] strata = new long[len];
+                for (int i = 0; i < len; i++) {
+                    strata[i] = (i < len / 3) ? 0x1111111111111111L
+                        : (i < (len * 2) / 3 ? 0x2222222222222222L : (i % 16 == 0 ? (long) i : 0L));
+                }
+                byte[] comp = Lz4BlockCodec.compressLongs(strata);
+                check(comp != null && comp.length <= (len << 3) - Lz4BlockCodec.MIN_SAVINGS_BYTES,
+                    "pure long[] len=" + len + " compressed cleanly");
+                long[] decoded = Lz4BlockCodec.decompressToLongs(comp, len);
+                check(Arrays.equals(strata, decoded), "pure long[] len=" + len + " round-trip exact");
+            }
+
+            // 3. Lz4BlockCodec exact length bounds and overflow guards.
+            byte[] literal4095 = new byte[4095];
+            new java.util.Random(0x12345678L).nextBytes(literal4095);
+            short[] ht = new short[4096];
+            // Exact size for 4095 literal bytes (no 4-byte match) is 1 + (1 + (4095 - 15) / 255) + 4095 = 4113 bytes.
+            check(Lz4BlockCodec.compressBlock(literal4095, 4095, new byte[4112], 4112, ht) == -1,
+                "compressBlock rejects lastRun=4095 when maxOut==4112 without OOB");
+            byte[] out4113 = new byte[4113];
+            int exactLen = Lz4BlockCodec.compressBlock(literal4095, 4095, out4113, 4113, ht);
+            check(exactLen == 4113, "compressBlock writes exact 4113 bytes for incompressible 4095-byte block");
+            byte[] roundTrip4095 = new byte[4095];
+            Lz4BlockCodec.decompressBlock(Arrays.copyOf(out4113, exactLen), roundTrip4095, 4095);
+            check(Arrays.equals(literal4095, roundTrip4095), "compressBlock 4095-byte round-trip exact");
+
+            boolean rejectedOversize = false;
+            try {
+                Lz4BlockCodec.decompressInto(new byte[1], Lz4BlockCodec.MAX_COMPRESS_LONGS + 1, new long[1]);
+            } catch (IllegalArgumentException expected) {
+                rejectedOversize = true;
+            }
+            check(rejectedOversize, "decompressInto rejects rawLongs > MAX_COMPRESS_LONGS");
+            boolean rejectedIntMax = false;
+            try {
+                Lz4BlockCodec.decompressInto(new byte[1], Integer.MAX_VALUE, new long[1]);
+            } catch (IllegalArgumentException expected) {
+                rejectedIntMax = true;
+            }
+            check(rejectedIntMax, "decompressInto rejects Integer.MAX_VALUE without shift overflow");
+            boolean rejectedMalformedLit = false;
+            try {
+                byte[] evilLit = new byte[64];
+                evilLit[0] = (byte) 0xF0;
+                Arrays.fill(evilLit, 1, 64, (byte) 0xFF);
+                Lz4BlockCodec.decompressBlock(evilLit, new byte[32], 32);
+            } catch (IllegalStateException expected) {
+                rejectedMalformedLit = true;
+            }
+            check(rejectedMalformedLit, "decompressBlock rejects overflowing literal length");
+
+            // 4. PendingRing FIFO wrap-around, growth, clear, and runtime toggle-off helpers.
+            DormantChunkCompression.PendingRing ring = new DormantChunkCompression.PendingRing();
+            for (int i = 0; i < 600; i++) {
+                ring.enqueue(i * 17L, i + 10L);
+            }
+            check(ring.size() == 600, "PendingRing grew past initial 256 cap");
+            for (int i = 0; i < 600; i++) {
+                check(ring.peekTick() == i + 10L, "PendingRing tick order " + i);
+                check(ring.pollKey() == i * 17L, "PendingRing key order " + i);
+            }
+            check(ring.isEmpty(), "PendingRing drained empty");
+            ring.clear();
+            check(ring.isEmpty(), "PendingRing cleared");
+            DormantChunkCompression.clearServerIfPending();
+            DormantChunkCompression.clearClientIfPending();
+        }
+
+        private static void testCompressedBitStorageParity() {
+            // Structured Minecraft-like strata (4-bit, 5-bit, 6-bit, 8-bit, 12-bit, 15-bit) round-trip bit-exactly.
+            int[] bitWidths = new int[] { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 15 };
+            for (int bits : bitWidths) {
+                int maxVal = (1 << bits) - 1;
+                net.minecraft.util.SimpleBitStorage ref = new net.minecraft.util.SimpleBitStorage(bits, 4096);
+                for (int y = 0; y < 16; y++) {
+                    int layerBase = y < 6 ? 1 : (y < 10 ? 2 : (y == 10 ? 3 : 0));
+                    for (int z = 0; z < 16; z++) {
+                        for (int x = 0; x < 16; x++) {
+                            int idx = (y << 8) | (z << 4) | x;
+                            int v = (x == 7 && z == 7) ? Math.min(4, maxVal)
+                                : ((x + y * 3 + z * 5) % 29 == 0 ? ((x * 7 + z) & maxVal) : (layerBase & maxVal));
+                            ref.set(idx, v);
+                        }
+                    }
+                }
+                CompressedBitStorage cbs = CompressedBitStorage.tryCompress(ref);
+                if (ref.getRaw().length < Lz4BlockCodec.MIN_COMPRESS_LONGS) {
+                    check(cbs == null, "bits=" + bits + " below min longs skipped");
+                    continue;
+                }
+                check(cbs != null && cbs.isCompressed(), "bits=" + bits + " compressed cleanly");
+                int rawBytes = ref.getRaw().length << 3;
+                check(cbs.compressedBytes() <= rawBytes - Lz4BlockCodec.MIN_SAVINGS_BYTES,
+                    "bits=" + bits + " saved >= 256 B (" + cbs.compressedBytes() + "/" + rawBytes + ")");
+                check(cbs.getBits() == bits && cbs.getSize() == 4096 && cbs.rawLength() == ref.getRaw().length,
+                    "bits=" + bits + " metadata matches");
+
+                // Read-only unpack, getAll, readRawReadOnly must match ref bit-for-bit WITHOUT inflating.
+                int[] refUnpacked = new int[4096];
+                int[] cbsUnpacked = new int[4096];
+                ref.unpack(refUnpacked);
+                cbs.unpack(cbsUnpacked);
+                check(Arrays.equals(refUnpacked, cbsUnpacked), "bits=" + bits + " unpack parity");
+                check(cbs.isCompressed(), "bits=" + bits + " stays compressed after unpack");
+
+                int[] allBuf = new int[4096];
+                int[] allPos = new int[1];
+                cbs.getAll(v -> allBuf[allPos[0]++] = v);
+                check(allPos[0] == 4096 && Arrays.equals(refUnpacked, allBuf), "bits=" + bits + " getAll parity");
+                check(cbs.isCompressed(), "bits=" + bits + " stays compressed after getAll");
+
+                long[] roRaw = new long[cbs.rawLength()];
+                cbs.readRawReadOnly(roRaw);
+                check(Arrays.equals(ref.getRaw(), roRaw), "bits=" + bits + " readRawReadOnly parity");
+                check(cbs.isCompressed(), "bits=" + bits + " stays compressed after readRawReadOnly");
+
+                // copy() shares compressed byte[]; inflating/mutating copy leaves original compressed & untouched.
+                net.minecraft.util.BitStorage copy = cbs.copy();
+                check(copy instanceof CompressedBitStorage copyCbs && copyCbs.isCompressed(),
+                    "bits=" + bits + " copy starts compressed");
+                check(cbs.isCompressed(), "bits=" + bits + " original stays compressed after copy");
+                int newVal = 1 & maxVal;
+                int prev = copy.getAndSet(123, newVal);
+                check(prev == ref.get(123) && copy.get(123) == newVal, "bits=" + bits + " copy getAndSet parity");
+                check(cbs.isCompressed(), "bits=" + bits + " original stays compressed after copy mutation");
+                int[] origAfterCopy = new int[4096];
+                cbs.unpack(origAfterCopy);
+                check(Arrays.equals(refUnpacked, origAfterCopy), "bits=" + bits + " original unchanged after copy edit");
+
+                // In-place getRaw() mutation (mirroring PalettedContainer.read) promotes and persists.
+                net.minecraft.util.BitStorage rawCopy = cbs.copy();
+                long[] rawMut = rawCopy.getRaw();
+                check(Arrays.equals(ref.getRaw(), rawMut), "bits=" + bits + " getRaw parity");
+                rawMut[0] ^= 1L;
+                check(rawCopy.getRaw()[0] == (ref.getRaw()[0] ^ 1L), "bits=" + bits + " getRaw mutation persists");
+
+                // Point get/set/fill on promoted storage match SimpleBitStorage.
+                net.minecraft.util.SimpleBitStorage refClone = (net.minecraft.util.SimpleBitStorage) ref.copy();
+                for (int i = 0; i < 4096; i += 37) {
+                    check(cbs.get(i) == refClone.get(i), "bits=" + bits + " get(" + i + ")");
+                }
+                check(!cbs.isCompressed(), "bits=" + bits + " promoted after point get");
+                cbs.set(511, maxVal);
+                refClone.set(511, maxVal);
+                check(cbs.get(511) == refClone.get(511), "bits=" + bits + " set parity");
+                cbs.fill(0);
+                refClone.fill(0);
+                check(Arrays.equals(cbs.getRaw(), refClone.getRaw()), "bits=" + bits + " fill parity");
+            }
+
+            // 3. Multi-threaded concurrent readRawReadOnly / copy / get inflation race test.
+            net.minecraft.util.SimpleBitStorage raceSrc = new net.minecraft.util.SimpleBitStorage(4, 4096);
+            for (int i = 0; i < 4096; i++) {
+                raceSrc.set(i, (i >>> 8) & 15);
+            }
+            for (int round = 0; round < 16; round++) {
+                CompressedBitStorage shared = CompressedBitStorage.tryCompress(raceSrc);
+                check(shared != null && shared.isCompressed(), "race round=" + round + " compressed");
+                Thread[] threads = new Thread[6];
+                boolean[] ok = new boolean[threads.length];
+                for (int t = 0; t < threads.length; t++) {
+                    final int tid = t;
+                    threads[t] = new Thread(() -> {
+                        try {
+                            if (tid % 3 == 0) {
+                                int[] out = new int[4096];
+                                shared.unpack(out);
+                                for (int i = 0; i < 4096; i++) {
+                                    if (out[i] != ((i >>> 8) & 15)) return;
+                                }
+                            } else if (tid % 3 == 1) {
+                                net.minecraft.util.BitStorage cp = shared.copy();
+                                for (int i = 0; i < 4096; i += 17) {
+                                    if (cp.get(i) != ((i >>> 8) & 15)) return;
+                                }
+                            } else {
+                                for (int i = 0; i < 4096; i += 13) {
+                                    if (shared.get(i) != ((i >>> 8) & 15)) return;
+                                }
+                            }
+                            ok[tid] = true;
+                        } catch (Throwable ignored) {
+                            ok[tid] = false;
+                        }
+                    });
+                    threads[t].start();
+                }
+                for (int t = 0; t < threads.length; t++) {
+                    try {
+                        threads[t].join(5000L);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    check(ok[t], "race round=" + round + " thread=" + t + " bit-exact");
+                }
+            }
+
+            // 4. Re-entrant getAll(IntConsumer) touching another CompressedBitStorage on the same thread.
+            net.minecraft.util.SimpleBitStorage outerRef = new net.minecraft.util.SimpleBitStorage(4, 4096);
+            net.minecraft.util.SimpleBitStorage innerRef = new net.minecraft.util.SimpleBitStorage(4, 4096);
+            for (int i = 0; i < 4096; i++) {
+                outerRef.set(i, (i >>> 8) & 15);
+                innerRef.set(i, (15 - (i >>> 8)) & 15);
+            }
+            CompressedBitStorage outerCbs = CompressedBitStorage.tryCompress(outerRef);
+            CompressedBitStorage innerCbs = CompressedBitStorage.tryCompress(innerRef);
+            check(outerCbs != null && innerCbs != null, "re-entrant test storages compressed");
+            int[] outerSeen = new int[4096];
+            int[] outerPos = new int[1];
+            int[] innerCheckFails = new int[1];
+            outerCbs.getAll(v -> {
+                int idx = outerPos[0]++;
+                outerSeen[idx] = v;
+                if (idx == 100 || idx == 2048) {
+                    int[] innerOut = new int[4096];
+                    innerCbs.unpack(innerOut);
+                    for (int j = 0; j < 4096; j++) {
+                        if (innerOut[j] != ((15 - (j >>> 8)) & 15)) {
+                            innerCheckFails[0]++;
+                            break;
+                        }
+                    }
+                    int[] innerAllPos = new int[1];
+                    innerCbs.getAll(iv -> {
+                        int k = innerAllPos[0]++;
+                        if (iv != ((15 - (k >>> 8)) & 15)) {
+                            innerCheckFails[0]++;
+                        }
+                    });
+                }
+            });
+            check(outerPos[0] == 4096 && innerCheckFails[0] == 0, "re-entrant getAll inner values exact");
+            for (int i = 0; i < 4096; i++) {
+                check(outerSeen[i] == ((i >>> 8) & 15), "re-entrant getAll outer idx=" + i + " uncorrupted");
+            }
+            check(outerCbs.isCompressed() && innerCbs.isCompressed(), "re-entrant getAll keeps both compressed");
+        }
+
         private static int countActive(short[] rowActive) {
             int c = 0;
             for (short s : rowActive) c += Integer.bitCount(s & 0xFFFF);
@@ -3360,9 +3635,11 @@ public final class Mc264WorldgenAdditionsTest {
                     "disabled falls back");
                 WorldgenAccelState.worldgenAccel = true;
                 testZeroBitStorageHelpers();
+                testDormantCompressionCodecStandalone();
                 testIssue3977Packed4BitRowSkipStandalone();
                 if (hasRuntimeDeps()) {
                     testPalettedDetectorHelpers();
+                    testCompressedBitStorageParity();
                     testClimate();
                     testHeightmapPrime();
                 }

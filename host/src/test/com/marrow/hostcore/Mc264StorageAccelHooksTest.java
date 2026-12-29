@@ -285,15 +285,22 @@ public final class Mc264StorageAccelHooksTest {
 
         Path wgStateCls = base.resolve("com/marrow/mc264/WorldgenAccelState.class");
         Path wgRtCls = base.resolve("com/marrow/mc264/WorldgenAccelRuntime.class");
+        Path cbsCls = base.resolve("com/marrow/mc264/CompressedBitStorage.class");
+        Path dormantCls = base.resolve("com/marrow/mc264/DormantChunkCompression.class");
         check(Files.isRegularFile(wgStateCls), "WorldgenAccelState.class present");
         check(Files.isRegularFile(wgRtCls), "WorldgenAccelRuntime.class present");
+        check(Files.isRegularFile(cbsCls), "CompressedBitStorage.class present");
+        check(Files.isRegularFile(dormantCls), "DormantChunkCompression.class present");
         List<Path> wgProdClasses = new ArrayList<>();
         wgProdClasses.add(wgStateCls);
         wgProdClasses.add(wgRtCls);
+        wgProdClasses.add(cbsCls);
+        wgProdClasses.add(dormantCls);
         try (Stream<Path> walk = Files.list(base.resolve("com/marrow/mc264"))) {
             walk.filter(p -> {
                 String fn = p.getFileName().toString();
-                return (fn.startsWith("WorldgenAccelRuntime$") || fn.startsWith("WorldgenAccelState$"))
+                return (fn.startsWith("WorldgenAccelRuntime$") || fn.startsWith("WorldgenAccelState$")
+                        || fn.startsWith("CompressedBitStorage$") || fn.startsWith("DormantChunkCompression$"))
                     && fn.endsWith(".class");
             }).forEach(wgProdClasses::add);
         }
@@ -406,7 +413,12 @@ public final class Mc264StorageAccelHooksTest {
                         check(hasInterface(pm, Mc264WorldgenAccelHooks.PACK_BRIDGE_INTERNAL),
                             "PalettedContainer implements PackBridge");
                         int detCalls = 0, zbCalls = 0, rawDetNews = 0, rawZbNews = 0;
+                        boolean hasReplaceStorage = false;
                         for (var mm : pm.methods()) {
+                            if ("marrow$replaceStorage".equals(mm.methodName().stringValue())
+                                && "(Ljava/lang/Object;Ljava/lang/Object;)Z".equals(mm.methodType().stringValue())) {
+                                hasReplaceStorage = true;
+                            }
                             var cm = mm.code().orElse(null);
                             if (cm == null) continue;
                             for (var ce : cm) {
@@ -421,6 +433,7 @@ public final class Mc264StorageAccelHooksTest {
                                 }
                             }
                         }
+                        check(hasReplaceStorage, "PalettedContainer defines PackBridge.marrow$replaceStorage");
                         check(detCalls == 4 && rawDetNews == 0,
                             "PalettedContainer rewrote all 4 ThreadingDetector allocations: " + detCalls + "/" + rawDetNews);
                         check(zbCalls == 2 && rawZbNews == 0,

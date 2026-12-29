@@ -124,6 +124,8 @@ public final class Mc264WorldgenAccelHooks {
         ClassDesc.ofInternalName("net/minecraft/world/level/chunk/Strategy");
     private static final ClassDesc CD_CONFIGURATION =
         ClassDesc.ofInternalName("net/minecraft/world/level/chunk/Configuration");
+    private static final ClassDesc CD_BIT_STORAGE =
+        ClassDesc.ofInternalName("net/minecraft/util/BitStorage");
     private static final ClassDesc CD_RTREE =
         ClassDesc.ofInternalName(CLS_CLIMATE_RTREE);
     private static final MethodTypeDesc MTD_TRY_FILL_BIOMES = MethodTypeDesc.ofDescriptor(
@@ -144,6 +146,12 @@ public final class Mc264WorldgenAccelHooks {
         "()Lnet/minecraft/world/level/chunk/Palette;");
     private static final MethodTypeDesc MTD_DATA_STORAGE = MethodTypeDesc.ofDescriptor(
         "()Lnet/minecraft/util/BitStorage;");
+    private static final MethodTypeDesc MTD_DATA_CONFIG = MethodTypeDesc.ofDescriptor(
+        "()Lnet/minecraft/world/level/chunk/Configuration;");
+    private static final MethodTypeDesc MTD_DATA_INIT = MethodTypeDesc.ofDescriptor(
+        "(Lnet/minecraft/world/level/chunk/Configuration;"
+            + "Lnet/minecraft/util/BitStorage;"
+            + "Lnet/minecraft/world/level/chunk/Palette;)V");
     private static final String CLS_THREADING_DETECTOR = "net/minecraft/util/ThreadingDetector";
     private static final String CLS_ZERO_BIT_STORAGE = "net/minecraft/util/ZeroBitStorage";
     private static final MethodTypeDesc MTD_PALETTED_THREADING_DETECTOR =
@@ -181,6 +189,18 @@ public final class Mc264WorldgenAccelHooks {
 
         /** Calls {@code ((Strategy<?>) strategy).getConfigurationForPaletteSize(paletteSize).bitsInStorage()}. */
         int marrow$bitsInStorage(Object strategy, int paletteSize);
+
+        /**
+         * Replaces {@code this.data} with a new {@code PalettedContainer$Data} carrying
+         * {@code newStorage} when {@code this.data != null && this.data.storage() == expectedStorage}.
+         *
+         * <p>Caller MUST hold {@code PalettedContainer.acquire()} on the owning thread (server
+         * thread for {@code ServerLevel}, render thread for {@code ClientLevel}) across reading
+         * {@code expectedStorage} and calling this method.
+         */
+        default boolean marrow$replaceStorage(Object expectedStorage, Object newStorage) {
+            return false;
+        }
     }
 
     private Mc264WorldgenAccelHooks() {}
@@ -308,6 +328,34 @@ public final class Mc264WorldgenAccelHooks {
                 cb.iload(2);
                 cb.invokevirtual(CD_STRATEGY, "getConfigurationForPaletteSize", MTD_GET_CONFIG_FOR_SIZE);
                 cb.invokeinterface(CD_CONFIGURATION, "bitsInStorage", MTD_BITS_IN_STORAGE);
+                cb.ireturn();
+            }),
+            new MethodSpec(ACC_PUBLIC_SYNTHETIC, "marrow$replaceStorage", "(Ljava/lang/Object;Ljava/lang/Object;)Z", cb -> {
+                Label fail = cb.newLabel();
+                cb.aload(0);
+                cb.getfield(CD_PALETTED_CONTAINER, "data", CD_PALETTED_DATA);
+                cb.astore(3);
+                cb.aload(3);
+                cb.ifnull(fail);
+                cb.aload(3);
+                cb.invokevirtual(CD_PALETTED_DATA, "storage", MTD_DATA_STORAGE);
+                cb.aload(1);
+                cb.if_acmpne(fail);
+                cb.aload(0);
+                cb.new_(CD_PALETTED_DATA);
+                cb.dup();
+                cb.aload(3);
+                cb.invokevirtual(CD_PALETTED_DATA, "configuration", MTD_DATA_CONFIG);
+                cb.aload(2);
+                cb.checkcast(CD_BIT_STORAGE);
+                cb.aload(3);
+                cb.invokevirtual(CD_PALETTED_DATA, "palette", MTD_DATA_PALETTE);
+                cb.invokespecial(CD_PALETTED_DATA, ConstantDescs.INIT_NAME, MTD_DATA_INIT);
+                cb.putfield(CD_PALETTED_CONTAINER, "data", CD_PALETTED_DATA);
+                cb.iconst_1();
+                cb.ireturn();
+                cb.labelBinding(fail);
+                cb.iconst_0();
                 cb.ireturn();
             })
         );

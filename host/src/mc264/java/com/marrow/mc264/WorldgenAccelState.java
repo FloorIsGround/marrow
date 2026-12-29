@@ -29,6 +29,14 @@ public final class WorldgenAccelState {
     public static final boolean FORCE = !EXPLICIT_OFF
         && (Boolean.getBoolean("marrow.accel.worldgen") || Boolean.getBoolean("marrow.accel.force"));
 
+    /** Explicit JVM opt-out ({@code -Dmarrow.accel.worldgen.compress_dormant=false}). */
+    public static final boolean COMPRESS_DORMANT_EXPLICIT_OFF =
+        PerfAccelConfig.isExplicitlyFalse(System.getProperty("marrow.accel.worldgen.compress_dormant"));
+
+    /** Opt-in dormant chunk BitStorage compression (default {@code false}). */
+    public static final boolean FORCE_COMPRESS_DORMANT = !COMPRESS_DORMANT_EXPLICIT_OFF
+        && Boolean.getBoolean("marrow.accel.worldgen.compress_dormant");
+
     /** Prints {@link #statsSummary()} on JVM shutdown and enables counters when {@code true}. */
     public static final boolean STATS = Boolean.getBoolean("marrow.accel.stats");
 
@@ -39,9 +47,13 @@ public final class WorldgenAccelState {
     public static final boolean DISABLE_HEIGHTMAP_PRIME;
     public static final boolean DISABLE_PALETTED_DETECTOR;
     public static final boolean DISABLE_ZERO_BIT_STORAGE;
+    public static final boolean DISABLE_COMPRESS_DORMANT;
 
     /** Dynamic activation gate; {@code false} by default on bare Marrow. */
     public static volatile boolean worldgenAccel = FORCE;
+
+    /** Dynamic opt-in gate for dormant chunk BitStorage compression; {@code false} by default. */
+    public static volatile boolean compressDormant = FORCE_COMPRESS_DORMANT;
 
     // Optional thread-safe counters (only incremented when STATS is true).
     public static final LongAdder biomeSnapshots = new LongAdder();
@@ -60,6 +72,15 @@ public final class WorldgenAccelState {
     public static final LongAdder heightmapFastSections = new LongAdder();
     public static final LongAdder palettedDetectorsElided = new LongAdder();
     public static final LongAdder zeroBitStorageInternHits = new LongAdder();
+    public static final LongAdder dormantSectionsCompressed = new LongAdder();
+    public static final LongAdder dormantSrvComp = new LongAdder();
+    public static final LongAdder dormantCliComp = new LongAdder();
+    public static final LongAdder dormantSectionsSkipped = new LongAdder();
+    public static final LongAdder dormantBytesRaw = new LongAdder();
+    public static final LongAdder dormantBytesCompressed = new LongAdder();
+    public static final LongAdder dormantDecompressions = new LongAdder();
+    public static final LongAdder dormantSnapDecompressions = new LongAdder();
+    public static final LongAdder dormantReadOnlyDecodes = new LongAdder();
 
     private static final AtomicBoolean STATS_PRINTED = new AtomicBoolean(false);
 
@@ -73,6 +94,7 @@ public final class WorldgenAccelState {
         DISABLE_HEIGHTMAP_PRIME = all || disabled.contains("worldgen_heightmap_prime");
         DISABLE_PALETTED_DETECTOR = all || disabled.contains("worldgen_paletted_detector");
         DISABLE_ZERO_BIT_STORAGE = all || disabled.contains("worldgen_zero_bit_storage");
+        DISABLE_COMPRESS_DORMANT = all || disabled.contains("worldgen_compress_dormant");
         if (STATS) {
             Thread hook = new Thread(WorldgenAccelState::printStatsOnce, "marrow-worldgen-accel-stats");
             hook.setDaemon(true);
@@ -129,6 +151,12 @@ public final class WorldgenAccelState {
         return !DISABLE_ZERO_BIT_STORAGE && isActive();
     }
 
+    /** Returns {@code true} when opt-in dormant chunk {@code SimpleBitStorage} compression is active. */
+    public static boolean isCompressDormantEnabled() {
+        return !DISABLE_COMPRESS_DORMANT && !COMPRESS_DORMANT_EXPLICIT_OFF
+            && compressDormant && isActive();
+    }
+
     /** Parses a comma-separated {@code marrow.accel.disable} list into lowercase trimmed tokens. */
     public static Set<String> parseDisableSet(String raw) {
         Set<String> out = new HashSet<>();
@@ -162,6 +190,15 @@ public final class WorldgenAccelState {
         heightmapFastSections.reset();
         palettedDetectorsElided.reset();
         zeroBitStorageInternHits.reset();
+        dormantSectionsCompressed.reset();
+        dormantSrvComp.reset();
+        dormantCliComp.reset();
+        dormantSectionsSkipped.reset();
+        dormantBytesRaw.reset();
+        dormantBytesCompressed.reset();
+        dormantDecompressions.reset();
+        dormantSnapDecompressions.reset();
+        dormantReadOnlyDecodes.reset();
     }
 
     /** Formats a single-line summary of current activation state and counters. */
@@ -183,7 +220,15 @@ public final class WorldgenAccelState {
             + ",skipped=" + heightmapSectionsSkipped.sum()
             + ",fast=" + heightmapFastSections.sum() + ")"
             + " mem(detectors=" + palettedDetectorsElided.sum()
-            + ",zeroBit=" + zeroBitStorageInternHits.sum() + ")";
+            + ",zeroBit=" + zeroBitStorageInternHits.sum()
+            + ",dormantComp=" + dormantSectionsCompressed.sum()
+            + "(srv=" + dormantSrvComp.sum() + ",cli=" + dormantCliComp.sum() + ")"
+            + ",dormantSkip=" + dormantSectionsSkipped.sum()
+            + ",dormantRawB=" + dormantBytesRaw.sum()
+            + ",dormantCompB=" + dormantBytesCompressed.sum()
+            + ",dormantDecomp=" + dormantDecompressions.sum()
+            + ",dormantSnapDecomp=" + dormantSnapDecompressions.sum()
+            + ",dormantRoDecode=" + dormantReadOnlyDecodes.sum() + ")";
     }
 
     private static void printStatsOnce() {

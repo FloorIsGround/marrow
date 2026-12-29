@@ -974,11 +974,22 @@ public final class WorldgenAccelRuntime {
             return new PalettedContainerRO.PackedData<>(new SingleEntryList<>(v0), Optional.empty(), 0);
         }
 
-        if (storage.getClass() != SimpleBitStorage.class) {
+        int bits;
+        SimpleBitStorage simpleSrc = null;
+        CompressedBitStorage compressedSrc = null;
+        int rawWords;
+        if (storage.getClass() == SimpleBitStorage.class) {
+            simpleSrc = (SimpleBitStorage) storage;
+            bits = simpleSrc.getBits();
+            long[] sRaw = simpleSrc.getRaw();
+            rawWords = sRaw != null ? sRaw.length : -1;
+        } else if (storage instanceof CompressedBitStorage cbs) {
+            compressedSrc = cbs;
+            bits = cbs.getBits();
+            rawWords = cbs.rawLength();
+        } else {
             return recordPackFallback();
         }
-        SimpleBitStorage sbs = (SimpleBitStorage) storage;
-        int bits = sbs.getBits();
         if (bits < 1 || bits > 8) {
             return recordPackFallback();
         }
@@ -989,8 +1000,13 @@ public final class WorldgenAccelRuntime {
         }
         int valuesPerLong = 64 / bits;
         int expectedWords = (entryCount + valuesPerLong - 1) / valuesPerLong;
-        long[] raw = sbs.getRaw();
-        if (raw == null || raw.length != expectedWords) {
+        if (rawWords != expectedWords) {
+            return recordPackFallback();
+        }
+        long[] raw = compressedSrc != null
+            ? compressedSrc.readRawReadOnly(Lz4BlockCodec.borrowLongScratch(rawWords))
+            : simpleSrc.getRaw();
+        if (raw == null) {
             return recordPackFallback();
         }
 
@@ -1135,7 +1151,7 @@ public final class WorldgenAccelRuntime {
 
         int usedBitsPerFullWord = valuesPerLong * bits;
         if (identity) {
-            long[] out = raw.clone();
+            long[] out = Arrays.copyOf(raw, expectedWords);
             if (usedBitsPerFullWord < 64) {
                 long fullMask = (1L << usedBitsPerFullWord) - 1L;
                 for (int w = 0; w < lastWordIdx; w++) {
