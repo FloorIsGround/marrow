@@ -68,8 +68,9 @@ export function PrivacyPage() {
               To count aggregate daily and monthly active checks and downloads without tracking
               individuals, the update server hashes the request IP address (IPv6 shortened to{" "}
               <code>/64</code>) with your OS, architecture, and separate random salts that rotate
-              and are deleted every UTC day and every UTC month, alongside the launcher version and
-              channel. Raw IP addresses are never stored, and hashes cannot be linked past their
+              and are deleted every UTC day and every UTC month, alongside the launcher version,
+              channel, and coarse country and continent from Cloudflare (never city, postal code, or
+              coordinates). Raw IP addresses are never stored, and hashes cannot be linked past their
               UTC day or month.
             </p>
           </section>
