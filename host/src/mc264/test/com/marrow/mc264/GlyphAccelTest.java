@@ -1,8 +1,12 @@
 package com.marrow.mc264;
 
 import com.marrow.bridge.MarrowBufferBuilderAccess;
+import com.mojang.blaze3d.vertex.BufferBuilder;
+import com.mojang.blaze3d.vertex.ByteBufferBuilder;
 import com.mojang.blaze3d.vertex.DefaultVertexFormat;
 import com.mojang.blaze3d.vertex.VertexConsumer;
+import com.mojang.blaze3d.vertex.VertexFormat;
+import com.mojang.renderpearl.api.pipeline.PrimitiveTopology;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -101,6 +105,8 @@ public final class GlyphAccelTest {
         private int writeOffset;
         private boolean building = true;
         int bulkReserveCalls;
+        Matrix4fc lastPoseMatrix;
+        Runnable onFirstAddVertex;
 
         RecordingGlyphBuffer(int fmtId, Object formatObj, int maxVertices, boolean allowDirect, int alignSkew) {
             this.formatObj = formatObj;
@@ -140,6 +146,7 @@ public final class GlyphAccelTest {
             writeOffset = 0;
             building = true;
             bulkReserveCalls = 0;
+            lastPoseMatrix = null;
             if (allowDirect) {
                 MemoryUtil.memSet(MemoryUtil.memAddress(backing), 0, backing.capacity());
             } else {
@@ -174,6 +181,17 @@ public final class GlyphAccelTest {
             vertices += vertexCount;
             writeOffset += vertexCount * vertexSize;
             return ptr;
+        }
+
+        @Override
+        public VertexConsumer addVertex(Matrix4fc pose, float x, float y, float z) {
+            lastPoseMatrix = pose;
+            Runnable hook = onFirstAddVertex;
+            if (hook != null) {
+                onFirstAddVertex = null;
+                hook.run();
+            }
+            return VertexConsumer.super.addVertex(pose, x, y, z);
         }
 
         @Override
@@ -226,6 +244,21 @@ public final class GlyphAccelTest {
         @Override public VertexConsumer setUv3(float u, float v) { return this; }
         @Override public VertexConsumer setNormal(float x, float y, float z) { return this; }
         @Override public VertexConsumer setLineWidth(float width) { return this; }
+    }
+
+    /** Subclass of BufferBuilder implementing MarrowBufferBuilderAccess; must NOT hit fast path. */
+    private static final class SubBufferBuilder extends BufferBuilder implements MarrowBufferBuilderAccess {
+        int bulkReserveCalls;
+
+        SubBufferBuilder(ByteBufferBuilder buf, PrimitiveTopology topo, VertexFormat fmt) {
+            super(buf, topo, fmt);
+        }
+
+        @Override
+        public long marrow$reserveBulkVertices(Object expectedFormat, int expectedVertexSize, int vertexCount) {
+            bulkReserveCalls++;
+            return 0L;
+        }
     }
 
     /** Wrapped VertexConsumer that does NOT implement MarrowBufferBuilderAccess. */
@@ -358,14 +391,14 @@ public final class GlyphAccelTest {
         };
     }
 
-    private static void testCharAndQuadParityAllFormats(Random rng, boolean runtimeCp, boolean lwjglMem) {
+    private static void testCharAndQuadParityAllFormats(Random rng, boolean runtimeCp, boolean directKernelOk) {
         int[] fmtIds = new int[] { FMT_PTC, FMT_PTLC, FMT_PCTL };
         Matrix4f[] poses = sample3dPoses(rng);
         for (int fmtId : fmtIds) {
             Object fmtObj = resolveFormatObj(fmtId, runtimeCp);
             for (int skew = 0; skew < 8; skew++) {
                 RecordingGlyphBuffer ref = new RecordingGlyphBuffer(fmtId, fmtObj, 64, false, 0);
-                RecordingGlyphBuffer fast = lwjglMem
+                RecordingGlyphBuffer fast = directKernelOk
                     ? new RecordingGlyphBuffer(fmtId, fmtObj, 64, true, skew)
                     : null;
                 for (int pi = 0; pi < poses.length; pi++) {
@@ -379,10 +412,11 @@ public final class GlyphAccelTest {
                         float y = -8.25f + rng.nextFloat() * 80.0f;
                         int color = 0xFF000000 | rng.nextInt(0x01000000);
                         int shadowColor = hasShadow ? (0xFF000000 | rng.nextInt(0x01000000)) : 0;
-                        float boldOffset = 1.0f;
-                        float shadowOffset = 1.0f;
-                        float left = 0.0f;
-                        float right = 5.0f + rng.nextFloat() * 3.0f;
+                        // Exercise asymmetric boldOffset != shadowOffset and non-zero left bearing.
+                        float boldOffset = ((bits & 1) != 0) ? 1.5f : 1.0f;
+                        float shadowOffset = ((bits & 2) != 0) ? 0.75f : 1.0f;
+                        float left = ((pi & 1) != 0) ? -0.5f : (((bits & 4) != 0) ? 1.25f : 0.0f);
+                        float right = left + 5.0f + rng.nextFloat() * 3.0f;
                         float up = -1.0f + rng.nextFloat() * 2.0f;
                         float down = 7.0f + rng.nextFloat() * 2.0f;
                         float u0 = rng.nextFloat() * 0.5f;
@@ -395,8 +429,8 @@ public final class GlyphAccelTest {
                         vanillaRenderChar(ref, pose, light, flat, x, y, color, shadowColor,
                             italic, bold, boldOffset, shadowOffset, left, right, up, down, u0, u1, v0, v1);
 
-                        if (lwjglMem) {
-                            // Direct native emission kernel (runs on BOTH slim 18-JAR CI and full 66-JAR runtime).
+                        if (directKernelOk) {
+                            // Direct native emission kernel (runs when LWJGL MemoryUtil is available on little-endian).
                             fast.reset();
                             int passes = RenderpearlFrameAccel.emitGlyphCharDirectForTest(
                                 fast.rawWriteAddr(), fmtId, pose, light, flat, x, y, color, shadowColor,
@@ -441,7 +475,7 @@ public final class GlyphAccelTest {
         }
     }
 
-    private static void testEffectParityAllFormats(Random rng, boolean runtimeCp, boolean lwjglMem) {
+    private static void testEffectParityAllFormats(Random rng, boolean runtimeCp, boolean directKernelOk) {
         int[] fmtIds = new int[] { FMT_PTC, FMT_PTLC, FMT_PCTL };
         Matrix4f[] poses = sample3dPoses(rng);
         float[] depths = new float[] { -0.01f, 0.0f, 0.01f, 0.03f };
@@ -449,7 +483,7 @@ public final class GlyphAccelTest {
             Object fmtObj = resolveFormatObj(fmtId, runtimeCp);
             for (int skew = 0; skew < 8; skew++) {
                 RecordingGlyphBuffer ref = new RecordingGlyphBuffer(fmtId, fmtObj, 32, false, 0);
-                RecordingGlyphBuffer fast = lwjglMem
+                RecordingGlyphBuffer fast = directKernelOk
                     ? new RecordingGlyphBuffer(fmtId, fmtObj, 32, true, skew)
                     : null;
                 for (int pi = 0; pi < poses.length; pi++) {
@@ -475,7 +509,7 @@ public final class GlyphAccelTest {
                             vanillaRenderEffect(ref, pose, light, flat, x0, y0, x1, y1, depth,
                                 color, shadowColor, shadowOffset, u0, u1, v0, v1);
 
-                            if (lwjglMem) {
+                            if (directKernelOk) {
                                 fast.reset();
                                 int passes = RenderpearlFrameAccel.emitGlyphEffectDirectForTest(
                                     fast.rawWriteAddr(), fmtId, pose, light, flat, x0, y0, x1, y1, depth,
@@ -559,11 +593,13 @@ public final class GlyphAccelTest {
         @Override public float bottom() { return y + down; }
     }
 
-    private static void test2dGlyphRenderStateFastPath(Random rng, boolean runtimeCp, boolean lwjglMem) {
+    private static void test2dGlyphRenderStateFastPath(Random rng, boolean runtimeCp, boolean directKernelOk) {
         Matrix3x2f[] poses2d = sample2dPoses(rng);
         Object ptcObj = resolveFormatObj(FMT_PTC, runtimeCp);
         RecordingGlyphBuffer ref = new RecordingGlyphBuffer(FMT_PTC, ptcObj, 64, false, 0);
         RecordingGlyphBuffer fast = new RecordingGlyphBuffer(FMT_PTC, ptcObj, 64, runtimeCp, runtimeCp ? 4 : 0);
+        BakedSheetGlyph realGlyph = new BakedSheetGlyph(
+            null, null, null, 0.0625f, 0.09375f, 0.125f, 0.15625f, -0.25f, 5.0f, -1.0f, 7.0f);
 
         for (int pi = 0; pi < poses2d.length; pi++) {
             Matrix3x2f pose2d = poses2d[pi];
@@ -576,32 +612,30 @@ public final class GlyphAccelTest {
                 float y = (pi == 4 || pi == 5) ? -0.0f : (rng.nextFloat() * 60.0f - 10.0f);
                 int color = 0xFFFFFFFF;
                 int shadow = hasShadow ? 0xFF3F3F3F : 0;
-                SyntheticGlyphRenderable rFast = new SyntheticGlyphRenderable(
-                    x, y, color, shadow, italic, bold, 1.0f, 1.0f,
-                    0.0f, 5.0f, -1.0f, 7.0f, 0.0625f, 0.09375f, 0.125f, 0.15625f, runtimeCp);
 
-                ref.reset();
+                // Custom TextRenderable must fall back to vanilla so pooled Glyph2dMatrix4f never escapes.
+                SyntheticGlyphRenderable customRenderable = new SyntheticGlyphRenderable(
+                    x, y, color, shadow, italic, bold, 1.5f, 0.75f,
+                    -0.25f, 5.0f, -1.0f, 7.0f, 0.0625f, 0.09375f, 0.125f, 0.15625f, runtimeCp);
                 fast.reset();
-                vanillaRenderChar(ref, expectedMat4, 15728880, true, x, y, color, shadow,
-                    italic, bold, 1.0f, 1.0f, 0.0f, 5.0f, -1.0f, 7.0f, 0.0625f, 0.09375f, 0.125f, 0.15625f);
-                boolean ok = RenderpearlFrameAccel.tryBuildGlyphVertices(pose2d, rFast, fast);
-                check(ok, "tryBuildGlyphVertices handled pose=" + pi + " bits=" + bits);
-                check(Arrays.equals(ref.snapshotBytes(), fast.snapshotBytes()),
-                    "tryBuildGlyphVertices byte-exact pose=" + pi + " bits=" + bits);
+                check(!RenderpearlFrameAccel.tryBuildGlyphVertices(pose2d, customRenderable, fast),
+                    "custom TextRenderable falls back in tryBuildGlyphVertices pose=" + pi + " bits=" + bits);
+                check(customRenderable.lastPoseSeen == null && fast.snapshotBytes().length == 0,
+                    "pooled Glyph2dMatrix4f never escaped to custom TextRenderable");
 
-                // Direct Glyph2dMatrix4f 2D fast path across all 3 formats (both slim CI and full runtime).
-                if (lwjglMem) {
+                // Direct Glyph2dMatrix4f 2D fast path across all 3 formats (when LWJGL MemoryUtil is available on LE).
+                if (directKernelOk) {
                     for (int fmtId : new int[] { FMT_PTC, FMT_PTLC, FMT_PCTL }) {
                         Object fObj = resolveFormatObj(fmtId, runtimeCp);
                         RecordingGlyphBuffer ref2 = new RecordingGlyphBuffer(fmtId, fObj, 64, false, 0);
                         RecordingGlyphBuffer fast2 = new RecordingGlyphBuffer(fmtId, fObj, 64, true, (pi + bits) & 7);
 
                         vanillaRenderChar(ref2, expectedMat4, 15728880, true, x, y, color, shadow,
-                            italic, bold, 1.0f, 1.0f, 0.0f, 5.0f, -1.0f, 7.0f, 0.0625f, 0.09375f, 0.125f, 0.15625f);
+                            italic, bold, 1.5f, 0.75f, -0.25f, 5.0f, -1.0f, 7.0f, 0.0625f, 0.09375f, 0.125f, 0.15625f);
                         Matrix4fc g2d = RenderpearlFrameAccel.createGlyph2dPoseForTest(pose2d);
                         int passes = RenderpearlFrameAccel.emitGlyphCharDirectForTest(
                             fast2.rawWriteAddr(), fmtId, g2d, 15728880, true, x, y, color, shadow,
-                            italic, bold, 1.0f, 1.0f, 0.0f, 5.0f, -1.0f, 7.0f, 0.0625f, 0.09375f, 0.125f, 0.15625f);
+                            italic, bold, 1.5f, 0.75f, -0.25f, 5.0f, -1.0f, 7.0f, 0.0625f, 0.09375f, 0.125f, 0.15625f);
                         fast2.advanceDirect(passes * 4);
                         check(Arrays.equals(ref2.snapshotBytes(), fast2.snapshotBytes()),
                             "2D direct char byte-exact fmt=" + fmtId + " pose=" + pi + " bits=" + bits);
@@ -610,12 +644,12 @@ public final class GlyphAccelTest {
                         fast2.reset();
                         float effDepth = (bits & 1) != 0 ? -0.01f : 0.01f;
                         vanillaRenderEffect(ref2, expectedMat4, 15728880, false,
-                            x, y, x + 20.0f, y + 9.0f, effDepth, color, shadow, 1.0f,
+                            x, y, x + 20.0f, y + 9.0f, effDepth, color, shadow, 0.75f,
                             0.00390625f, 0.0078125f, 0.00390625f, 0.0078125f);
                         Matrix4fc g2dE = RenderpearlFrameAccel.createGlyph2dPoseForTest(pose2d);
                         int ePasses = RenderpearlFrameAccel.emitGlyphEffectDirectForTest(
                             fast2.rawWriteAddr(), fmtId, g2dE, 15728880, false,
-                            x, y, x + 20.0f, y + 9.0f, effDepth, color, shadow, 1.0f,
+                            x, y, x + 20.0f, y + 9.0f, effDepth, color, shadow, 0.75f,
                             0.00390625f, 0.0078125f, 0.00390625f, 0.0078125f);
                         fast2.advanceDirect(ePasses * 4);
                         check(Arrays.equals(ref2.snapshotBytes(), fast2.snapshotBytes()),
@@ -626,7 +660,7 @@ public final class GlyphAccelTest {
                             Matrix4fc g2dFull = RenderpearlFrameAccel.createGlyph2dPoseForTest(pose2d);
                             check(RenderpearlFrameAccel.tryRenderGlyphEffect(
                                 g2dFull, fast2, 15728880, false,
-                                x, y, x + 20.0f, y + 9.0f, effDepth, color, shadow, 1.0f,
+                                x, y, x + 20.0f, y + 9.0f, effDepth, color, shadow, 0.75f,
                                 0.00390625f, 0.0078125f, 0.00390625f, 0.0078125f),
                                 "2D tryRenderGlyphEffect handled");
                             check(Arrays.equals(ref2.snapshotBytes(), fast2.snapshotBytes()),
@@ -635,11 +669,11 @@ public final class GlyphAccelTest {
                             ref2.reset();
                             fast2.reset();
                             vanillaRenderQuad(ref2, expectedMat4, italic, x, y, 0.0f, color, bold, 15728880,
-                                0.0f, 5.0f, -1.0f, 7.0f, 0.0625f, 0.09375f, 0.125f, 0.15625f);
+                                -0.25f, 5.0f, -1.0f, 7.0f, 0.0625f, 0.09375f, 0.125f, 0.15625f);
                             Matrix4fc g2dQ = RenderpearlFrameAccel.createGlyph2dPoseForTest(pose2d);
                             check(RenderpearlFrameAccel.tryRenderGlyphQuad(
                                 g2dQ, fast2, italic, x, y, 0.0f, color, bold, 15728880,
-                                0.0f, 5.0f, -1.0f, 7.0f, 0.0625f, 0.09375f, 0.125f, 0.15625f),
+                                -0.25f, 5.0f, -1.0f, 7.0f, 0.0625f, 0.09375f, 0.125f, 0.15625f),
                                 "2D tryRenderGlyphQuad handled");
                             check(Arrays.equals(ref2.snapshotBytes(), fast2.snapshotBytes()),
                                 "2D tryRenderGlyphQuad byte-exact fmt=" + fmtId + " pose=" + pi);
@@ -647,11 +681,11 @@ public final class GlyphAccelTest {
                             ref2.reset();
                             fast2.reset();
                             vanillaBuildEffect(ref2, expectedMat4,
-                                x, y, x + 20.0f, y + 9.0f, 1.0f, effDepth, color, 15728880,
+                                x, y, x + 20.0f, y + 9.0f, 0.75f, effDepth, color, 15728880,
                                 0.00390625f, 0.0078125f, 0.00390625f, 0.0078125f);
                             Matrix4fc g2dB = RenderpearlFrameAccel.createGlyph2dPoseForTest(pose2d);
                             check(RenderpearlFrameAccel.tryBuildGlyphEffectQuad(
-                                g2dB, fast2, x, y, x + 20.0f, y + 9.0f, 1.0f, effDepth, color, 15728880,
+                                g2dB, fast2, x, y, x + 20.0f, y + 9.0f, 0.75f, effDepth, color, 15728880,
                                 0.00390625f, 0.0078125f, 0.00390625f, 0.0078125f),
                                 "2D tryBuildGlyphEffectQuad handled");
                             check(Arrays.equals(ref2.snapshotBytes(), fast2.snapshotBytes()),
@@ -661,9 +695,7 @@ public final class GlyphAccelTest {
                 }
 
                 // Real BakedSheetGlyph$EffectInstance via tryBuildGlyphVertices
-                // (hits EFFECT_INSTANCE_CLASS branch + lazy ensureSynced on unpatched BakedSheetGlyph).
-                BakedSheetGlyph realGlyph = new BakedSheetGlyph(
-                    null, null, null, 0.0625f, 0.09375f, 0.125f, 0.15625f, 0.0f, 5.0f, -1.0f, 7.0f);
+                // (hits lazy effectInstanceClass cache + exact bulk consumer).
                 TextRenderable realEffect = realGlyph.createEffect(
                     x, y, x + 12.0f, y + 9.0f, -0.01f, color, shadow, 1.0f);
                 ref.reset();
@@ -674,37 +706,89 @@ public final class GlyphAccelTest {
                 check(Arrays.equals(ref.snapshotBytes(), fast.snapshotBytes()),
                     "real EffectInstance via tryBuildGlyphVertices byte-exact pose=" + pi + " bits=" + bits);
 
-                // Wrapped VertexConsumer via tryBuildGlyphVertices.
+                // Wrapped VertexConsumer must fall back to vanilla even for a real EffectInstance.
                 RecordingGlyphBuffer wrapBacking = new RecordingGlyphBuffer(FMT_PTC, null, 64, false, 0);
                 WrappedConsumer wrapped = new WrappedConsumer(wrapBacking);
-                ref.reset();
-                vanillaRenderChar(ref, expectedMat4, 15728880, true, x, y, color, shadow,
-                    italic, bold, 1.0f, 1.0f, 0.0f, 5.0f, -1.0f, 7.0f, 0.0625f, 0.09375f, 0.125f, 0.15625f);
-                boolean wOk = RenderpearlFrameAccel.tryBuildGlyphVertices(pose2d, rFast, wrapped);
-                check(wOk, "tryBuildGlyphVertices handles wrapped consumer pose=" + pi);
-                check(wrapped.addVertexCalls == ((hasShadow ? 2 : 1) * (bold ? 2 : 1) * 4),
-                    "wrapped consumer received exact vanilla addVertex calls");
-                check(Arrays.equals(ref.snapshotBytes(), wrapBacking.snapshotBytes()),
-                    "tryBuildGlyphVertices + wrapped consumer byte-exact pose=" + pi + " bits=" + bits);
+                check(!RenderpearlFrameAccel.tryBuildGlyphVertices(pose2d, realEffect, wrapped),
+                    "wrapped consumer falls back in tryBuildGlyphVertices pose=" + pi);
+                check(wrapped.addVertexCalls == 0 && wrapBacking.snapshotBytes().length == 0,
+                    "wrapped consumer received zero vertices from tryBuildGlyphVertices");
             }
         }
 
-        // Verify scratch Matrix4f reuse (zero per-call allocation on consecutive calls on same thread).
-        SyntheticGlyphRenderable probe1 = new SyntheticGlyphRenderable(
-            1.0f, 2.0f, 0xFFFFFFFF, 0, false, false, 1.0f, 1.0f,
-            0.0f, 5.0f, 0.0f, 7.0f, 0.0f, 0.1f, 0.0f, 0.1f, runtimeCp);
-        SyntheticGlyphRenderable probe2 = new SyntheticGlyphRenderable(
-            3.0f, 4.0f, 0xFFFFFFFF, 0, false, false, 1.0f, 1.0f,
-            0.0f, 5.0f, 0.0f, 7.0f, 0.0f, 0.1f, 0.0f, 0.1f, runtimeCp);
+        // Verify non-finite x/y with a finite 2D pose propagates NaN into z identically to vanilla
+        // (covers both translation and general affine 2D paths in emitGlyphQuad2d / emitEffectQuad2d).
+        if (directKernelOk) {
+            Matrix3x2f[] finite2dPoses = new Matrix3x2f[] {
+                new Matrix3x2f(),
+                new Matrix3x2f().translate(12.0f, -8.0f),
+                new Matrix3x2f().translate(12.0f, -8.0f).scale(2.0f, 1.5f),
+                new Matrix3x2f().translate(6.0f, 4.0f).rotate(0.5f).scale(1.25f, 0.75f)
+            };
+            float[] nonFiniteCoords = new float[] {
+                Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY
+            };
+            for (Matrix3x2f fp : finite2dPoses) {
+                Matrix4f expMat = new Matrix4f().mul(fp);
+                for (float bad : nonFiniteCoords) {
+                    for (int axis = 0; axis < 2; axis++) {
+                        float gx = (axis == 0) ? bad : 4.0f;
+                        float gy = (axis == 1) ? bad : 6.0f;
+                        for (int fmtId : new int[] { FMT_PTC, FMT_PTLC, FMT_PCTL }) {
+                            Object fObj = resolveFormatObj(fmtId, runtimeCp);
+                            RecordingGlyphBuffer rBuf = new RecordingGlyphBuffer(fmtId, fObj, 64, false, 0);
+                            RecordingGlyphBuffer fBuf = new RecordingGlyphBuffer(fmtId, fObj, 64, true, 0);
+
+                            vanillaRenderChar(rBuf, expMat, 15728880, true, gx, gy, 0xFFFFFFFF, 0xFF222222,
+                                true, true, 1.5f, 0.75f, -0.5f, 5.0f, -1.0f, 7.0f, 0.0f, 0.1f, 0.0f, 0.1f);
+                            Matrix4fc g2d = RenderpearlFrameAccel.createGlyph2dPoseForTest(fp);
+                            int passes = RenderpearlFrameAccel.emitGlyphCharDirectForTest(
+                                fBuf.rawWriteAddr(), fmtId, g2d, 15728880, true, gx, gy, 0xFFFFFFFF, 0xFF222222,
+                                true, true, 1.5f, 0.75f, -0.5f, 5.0f, -1.0f, 7.0f, 0.0f, 0.1f, 0.0f, 0.1f);
+                            fBuf.advanceDirect(passes * 4);
+                            check(Arrays.equals(rBuf.snapshotBytes(), fBuf.snapshotBytes()),
+                                "finite 2D pose + non-finite char x/y NaN-in-z parity fmt=" + fmtId
+                                    + " bad=" + bad + " axis=" + axis);
+
+                            rBuf.reset();
+                            fBuf.reset();
+                            vanillaRenderEffect(rBuf, expMat, 15728880, false,
+                                gx, gy, gx + 10.0f, gy + 4.0f, 0.01f, 0xFFFFFFFF, 0xFF222222, 0.75f,
+                                0.0f, 0.1f, 0.0f, 0.1f);
+                            Matrix4fc g2dE = RenderpearlFrameAccel.createGlyph2dPoseForTest(fp);
+                            int ePasses = RenderpearlFrameAccel.emitGlyphEffectDirectForTest(
+                                fBuf.rawWriteAddr(), fmtId, g2dE, 15728880, false,
+                                gx, gy, gx + 10.0f, gy + 4.0f, 0.01f, 0xFFFFFFFF, 0xFF222222, 0.75f,
+                                0.0f, 0.1f, 0.0f, 0.1f);
+                            fBuf.advanceDirect(ePasses * 4);
+                            check(Arrays.equals(rBuf.snapshotBytes(), fBuf.snapshotBytes()),
+                                "finite 2D pose + non-finite effect x/y NaN-in-z parity fmt=" + fmtId
+                                    + " bad=" + bad + " axis=" + axis);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify scratch Glyph2dMatrix4f reuse across consecutive real EffectInstance calls on same thread.
+        TextRenderable eff1 = realGlyph.createEffect(1.0f, 2.0f, 10.0f, 6.0f, 0.0f, 0xFFFFFFFF, 0, 1.0f);
+        TextRenderable eff2 = realGlyph.createEffect(3.0f, 4.0f, 12.0f, 8.0f, 0.0f, 0xFFFFFFFF, 0, 1.0f);
         fast.reset();
-        RenderpearlFrameAccel.tryBuildGlyphVertices(new Matrix3x2f().translate(1.0f, 2.0f), probe1, fast);
-        RenderpearlFrameAccel.tryBuildGlyphVertices(new Matrix3x2f().translate(3.0f, 4.0f), probe2, fast);
-        check(probe1.lastPoseSeen != null && probe1.lastPoseSeen == probe2.lastPoseSeen,
-            "tryBuildGlyphVertices reuses scratch Matrix4f across consecutive glyphs");
+        check(RenderpearlFrameAccel.tryBuildGlyphVertices(new Matrix3x2f().translate(1.0f, 2.0f), eff1, fast),
+            "first real EffectInstance handled");
+        Matrix4fc firstPose = fast.lastPoseMatrix;
+        fast.reset();
+        check(RenderpearlFrameAccel.tryBuildGlyphVertices(new Matrix3x2f().translate(3.0f, 4.0f), eff2, fast),
+            "second real EffectInstance handled");
+        Matrix4fc secondPose = fast.lastPoseMatrix;
+        check(firstPose != null && firstPose == secondPose,
+            "tryBuildGlyphVertices reuses scratch Glyph2dMatrix4f across consecutive real renderables");
     }
 
     private static void testReentrantAndMultithreaded2d(boolean runtimeCp) throws Exception {
         Object ptcObj = resolveFormatObj(FMT_PTC, runtimeCp);
+        BakedSheetGlyph realGlyph = new BakedSheetGlyph(
+            null, null, null, 0.0625f, 0.09375f, 0.125f, 0.15625f, 0.0f, 5.0f, 0.0f, 7.0f);
         Matrix3x2f outerPose = new Matrix3x2f().translate(10.0f, 20.0f);
         Matrix3x2f innerPose = new Matrix3x2f().translate(99.0f, -44.0f).scale(2.0f, 2.0f);
         RecordingGlyphBuffer innerBuf = new RecordingGlyphBuffer(FMT_PTC, ptcObj, 16, runtimeCp, 0);
@@ -712,44 +796,26 @@ public final class GlyphAccelTest {
         RecordingGlyphBuffer expectedOuter = new RecordingGlyphBuffer(FMT_PTC, null, 16, false, 0);
         RecordingGlyphBuffer expectedInner = new RecordingGlyphBuffer(FMT_PTC, null, 16, false, 0);
 
-        SyntheticGlyphRenderable innerRenderable = new SyntheticGlyphRenderable(
-            2.0f, 3.0f, 0xFF112233, 0, false, false, 1.0f, 1.0f,
-            0.0f, 4.0f, 0.0f, 6.0f, 0.1f, 0.2f, 0.3f, 0.4f, runtimeCp);
-        TextRenderable outerRenderable = new TextRenderable() {
-            @Override
-            public void render(Matrix4fc pose, VertexConsumer consumer, int light, boolean flat) {
-                RenderpearlFrameAccel.tryBuildGlyphVertices(innerPose, innerRenderable, innerBuf);
-                if (!runtimeCp || !RenderpearlFrameAccel.tryRenderGlyphChar(pose, consumer, light, flat,
-                    5.0f, 6.0f, 0xFFAABBCC, 0, false, false, 1.0f, 1.0f,
-                    0.0f, 5.0f, 0.0f, 7.0f, 0.0f, 0.1f, 0.0f, 0.1f)) {
-                    vanillaRenderChar(consumer, pose, light, flat,
-                        5.0f, 6.0f, 0xFFAABBCC, 0, false, false, 1.0f, 1.0f,
-                        0.0f, 5.0f, 0.0f, 7.0f, 0.0f, 0.1f, 0.0f, 0.1f);
-                }
+        TextRenderable innerEffect = realGlyph.createEffect(
+            2.0f, 3.0f, 6.0f, 9.0f, 0.0f, 0xFF112233, 0, 1.0f);
+        TextRenderable outerEffect = realGlyph.createEffect(
+            5.0f, 6.0f, 15.0f, 12.0f, 0.0f, 0xFFAABBCC, 0, 1.0f);
+        // Trigger a nested tryBuildGlyphVertices when outerEffect calls outerBuf.addVertex(pose, ...).
+        outerBuf.onFirstAddVertex = () -> {
+            if (!RenderpearlFrameAccel.tryBuildGlyphVertices(innerPose, innerEffect, innerBuf)) {
+                throw new AssertionError("reentrant inner tryBuildGlyphVertices returned false");
             }
-
-            @Override public RenderType renderType(Font.DisplayMode mode) { return null; }
-            @Override public GpuTextureView textureView() { return null; }
-            @Override public GuiPipeline guiPipeline() { return null; }
-            @Override public float left() { return 0; }
-            @Override public float top() { return 0; }
-            @Override public float right() { return 0; }
-            @Override public float bottom() { return 0; }
         };
 
-        vanillaRenderChar(expectedOuter, new Matrix4f().mul(outerPose), 15728880, true,
-            5.0f, 6.0f, 0xFFAABBCC, 0, false, false, 1.0f, 1.0f,
-            0.0f, 5.0f, 0.0f, 7.0f, 0.0f, 0.1f, 0.0f, 0.1f);
-        vanillaRenderChar(expectedInner, new Matrix4f().mul(innerPose), 15728880, true,
-            2.0f, 3.0f, 0xFF112233, 0, false, false, 1.0f, 1.0f,
-            0.0f, 4.0f, 0.0f, 6.0f, 0.1f, 0.2f, 0.3f, 0.4f);
+        outerEffect.render(new Matrix4f().mul(outerPose), expectedOuter, 15728880, true);
+        innerEffect.render(new Matrix4f().mul(innerPose), expectedInner, 15728880, true);
 
-        check(RenderpearlFrameAccel.tryBuildGlyphVertices(outerPose, outerRenderable, outerBuf),
-            "reentrant tryBuildGlyphVertices succeeds");
+        check(RenderpearlFrameAccel.tryBuildGlyphVertices(outerPose, outerEffect, outerBuf),
+            "reentrant tryBuildGlyphVertices succeeds on real EffectInstance");
         check(Arrays.equals(expectedInner.snapshotBytes(), innerBuf.snapshotBytes()),
-            "reentrant inner glyph byte-exact");
+            "reentrant inner effect byte-exact");
         check(Arrays.equals(expectedOuter.snapshotBytes(), outerBuf.snapshotBytes()),
-            "reentrant outer glyph not clobbered by inner call");
+            "reentrant outer effect not clobbered by inner call");
 
         Throwable[] workerErr = new Throwable[1];
         Thread worker = new Thread(() -> {
@@ -757,13 +823,10 @@ public final class GlyphAccelTest {
                 RecordingGlyphBuffer wBuf = new RecordingGlyphBuffer(FMT_PTC, ptcObj, 16, runtimeCp, 0);
                 RecordingGlyphBuffer wRef = new RecordingGlyphBuffer(FMT_PTC, null, 16, false, 0);
                 Matrix3x2f wp = new Matrix3x2f().translate(7.0f, 11.0f).scale(3.0f, 3.0f);
-                SyntheticGlyphRenderable wr = new SyntheticGlyphRenderable(
-                    1.0f, 2.0f, 0xFF445566, 0xFF111111, true, true, 1.0f, 1.0f,
-                    0.0f, 5.0f, -1.0f, 7.0f, 0.0f, 0.25f, 0.0f, 0.25f, runtimeCp);
-                vanillaRenderChar(wRef, new Matrix4f().mul(wp), 15728880, true,
-                    1.0f, 2.0f, 0xFF445566, 0xFF111111, true, true, 1.0f, 1.0f,
-                    0.0f, 5.0f, -1.0f, 7.0f, 0.0f, 0.25f, 0.0f, 0.25f);
-                if (!RenderpearlFrameAccel.tryBuildGlyphVertices(wp, wr, wBuf)
+                TextRenderable we = realGlyph.createEffect(
+                    1.0f, 2.0f, 14.0f, 9.0f, 0.0f, 0xFF445566, 0xFF111111, 1.0f);
+                we.render(new Matrix4f().mul(wp), wRef, 15728880, true);
+                if (!RenderpearlFrameAccel.tryBuildGlyphVertices(wp, we, wBuf)
                     || !Arrays.equals(wRef.snapshotBytes(), wBuf.snapshotBytes())) {
                     throw new AssertionError("worker thread 2D glyph mismatch");
                 }
@@ -818,6 +881,60 @@ public final class GlyphAccelTest {
                 id, tinyBuf, 0xF000F0, true, 0f, 0f, -1, 0xFF222222, false, false, 1f, 1f,
                 0f, 5f, 0f, 7f, 0f, 0.1f, 0f, 0.1f), "capacity overflow (8 > 4) falls back cleanly");
             check(tinyBuf.snapshotBytes().length == 0, "capacity overflow wrote 0 bytes");
+
+            // 2b. Unpatched BufferBuilder (without MarrowBufferBuilderAccess) and BufferBuilder subclass
+            // must return false without throwing ClassCastException.
+            BakedSheetGlyph fallbackGlyph = new BakedSheetGlyph(
+                null, null, null, 0.0f, 0.1f, 0.0f, 0.1f, 0.0f, 5.0f, 0.0f, 7.0f);
+            TextRenderable fallbackEffect = fallbackGlyph.createEffect(
+                0f, 0f, 10f, 1f, 0.0f, -1, 0, 1.0f);
+            try (ByteBufferBuilder bbb = new ByteBufferBuilder(4096)) {
+                BufferBuilder unpatched = new BufferBuilder(
+                    bbb, PrimitiveTopology.QUADS, DefaultVertexFormat.POSITION_TEX_COLOR);
+                if (!(unpatched instanceof MarrowBufferBuilderAccess)) {
+                    check(!RenderpearlFrameAccel.tryRenderGlyphChar(
+                        id, unpatched, 0xF000F0, true, 0f, 0f, -1, 0, false, false, 1f, 1f,
+                        0f, 5f, 0f, 7f, 0f, 0.1f, 0f, 0.1f),
+                        "unpatched BufferBuilder falls back in tryRenderGlyphChar without CCE");
+                    check(!RenderpearlFrameAccel.tryRenderGlyphQuad(
+                        id, unpatched, false, 0f, 0f, 0f, -1, false, 0xF000F0,
+                        0f, 5f, 0f, 7f, 0f, 0.1f, 0f, 0.1f),
+                        "unpatched BufferBuilder falls back in tryRenderGlyphQuad without CCE");
+                    check(!RenderpearlFrameAccel.tryRenderGlyphEffect(
+                        id, unpatched, 0xF000F0, true, 0f, 0f, 10f, 1f, 0.01f, -1, 0, 1f,
+                        0f, 0.1f, 0f, 0.1f),
+                        "unpatched BufferBuilder falls back in tryRenderGlyphEffect without CCE");
+                    check(!RenderpearlFrameAccel.tryBuildGlyphEffectQuad(
+                        id, unpatched, 0f, 0f, 10f, 1f, 0f, 0.01f, -1, 0xF000F0,
+                        0f, 0.1f, 0f, 0.1f),
+                        "unpatched BufferBuilder falls back in tryBuildGlyphEffectQuad without CCE");
+                    check(!RenderpearlFrameAccel.tryBuildGlyphVertices(
+                        new Matrix3x2f(), fallbackEffect, unpatched),
+                        "unpatched BufferBuilder falls back in tryBuildGlyphVertices without CCE");
+                }
+                SubBufferBuilder sub = new SubBufferBuilder(
+                    bbb, PrimitiveTopology.QUADS, DefaultVertexFormat.POSITION_TEX_COLOR);
+                check(!RenderpearlFrameAccel.tryRenderGlyphChar(
+                    id, sub, 0xF000F0, true, 0f, 0f, -1, 0, false, false, 1f, 1f,
+                    0f, 5f, 0f, 7f, 0f, 0.1f, 0f, 0.1f),
+                    "BufferBuilder subclass falls back in tryRenderGlyphChar");
+                check(!RenderpearlFrameAccel.tryRenderGlyphQuad(
+                    id, sub, false, 0f, 0f, 0f, -1, false, 0xF000F0,
+                    0f, 5f, 0f, 7f, 0f, 0.1f, 0f, 0.1f),
+                    "BufferBuilder subclass falls back in tryRenderGlyphQuad");
+                check(!RenderpearlFrameAccel.tryRenderGlyphEffect(
+                    id, sub, 0xF000F0, true, 0f, 0f, 10f, 1f, 0.01f, -1, 0, 1f,
+                    0f, 0.1f, 0f, 0.1f),
+                    "BufferBuilder subclass falls back in tryRenderGlyphEffect");
+                check(!RenderpearlFrameAccel.tryBuildGlyphEffectQuad(
+                    id, sub, 0f, 0f, 10f, 1f, 0f, 0.01f, -1, 0xF000F0,
+                    0f, 0.1f, 0f, 0.1f),
+                    "BufferBuilder subclass falls back in tryBuildGlyphEffectQuad");
+                check(!RenderpearlFrameAccel.tryBuildGlyphVertices(
+                    new Matrix3x2f(), fallbackEffect, sub),
+                    "BufferBuilder subclass falls back in tryBuildGlyphVertices");
+                check(sub.bulkReserveCalls == 0, "BufferBuilder subclass never called marrow$reserveBulkVertices");
+            }
         }
 
         // 3. Bare Marrow (stateDedup == false) leaves all entrypoints inactive.
@@ -853,6 +970,7 @@ public final class GlyphAccelTest {
     public static void main(String[] args) throws Exception {
         boolean runtimeCp = hasRuntimeCp();
         boolean lwjglMem = hasLwjglMemoryUtil();
+        boolean directKernelOk = lwjglMem && ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN;
         boolean prevDedup = RenderAccelState.stateDedup;
         long prevFast = RenderAccelState.glyphQuadsFast;
         long prevBulk = RenderAccelState.glyphQuadsBulk;
@@ -866,9 +984,9 @@ public final class GlyphAccelTest {
                 return;
             }
             Random rng = new Random(0x2641_6719L);
-            testCharAndQuadParityAllFormats(rng, runtimeCp, lwjglMem);
-            testEffectParityAllFormats(rng, runtimeCp, lwjglMem);
-            test2dGlyphRenderStateFastPath(rng, runtimeCp, lwjglMem);
+            testCharAndQuadParityAllFormats(rng, runtimeCp, directKernelOk);
+            testEffectParityAllFormats(rng, runtimeCp, directKernelOk);
+            test2dGlyphRenderStateFastPath(rng, runtimeCp, directKernelOk);
             testReentrantAndMultithreaded2d(runtimeCp);
             testFallbacksAndDefaultOff(runtimeCp);
             check(RenderAccelState.glyph2dFast > prev2d, "glyph2dFast counter incremented");
@@ -882,6 +1000,6 @@ public final class GlyphAccelTest {
             RenderAccelState.stateDedup = prevDedup;
         }
         System.out.println("[GlyphAccelTest] PASS (" + checks + " checks, runtimeCp=" + runtimeCp
-            + ", lwjglMem=" + lwjglMem + ")");
+            + ", lwjglMem=" + lwjglMem + ", directKernelOk=" + directKernelOk + ")");
     }
 }

@@ -2437,18 +2437,30 @@ public final class RenderpearlFrameAccel {
     private static final int GLYPH_FMT_PCTL = 4;
     private static final int FLOAT_ONE_BITS = 0x3F800000;
     private static volatile int glyphLayoutMask = -1; // -1 = unchecked, >= 0 = verified bitmask
+    private static volatile Class<?> glyphInstanceClass;
+    private static volatile Class<?> effectInstanceClass;
 
-    private static final Class<?> GLYPH_INSTANCE_CLASS = resolveNestedClass(
-        "net.minecraft.client.gui.font.glyphs.BakedSheetGlyph$GlyphInstance");
-    private static final Class<?> EFFECT_INSTANCE_CLASS = resolveNestedClass(
-        "net.minecraft.client.gui.font.glyphs.BakedSheetGlyph$EffectInstance");
-
-    private static Class<?> resolveNestedClass(String name) {
-        try {
-            return Class.forName(name, false, BakedSheetGlyph.class.getClassLoader());
-        } catch (ClassNotFoundException | LinkageError e) {
-            return null;
+    private static boolean isFastGlyphRenderable(TextRenderable renderable) {
+        Class<?> rc = renderable.getClass();
+        if (rc == glyphInstanceClass || rc == effectInstanceClass) {
+            return true;
         }
+        return isFastGlyphRenderableSlow(rc);
+    }
+
+    private static boolean isFastGlyphRenderableSlow(Class<?> rc) {
+        String name = rc.getName();
+        if ("net.minecraft.client.gui.font.glyphs.BakedSheetGlyph$GlyphInstance".equals(name)
+            && rc.getClassLoader() == BakedSheetGlyph.class.getClassLoader()) {
+            glyphInstanceClass = rc;
+            return true;
+        }
+        if ("net.minecraft.client.gui.font.glyphs.BakedSheetGlyph$EffectInstance".equals(name)
+            && rc.getClassLoader() == BakedSheetGlyph.class.getClassLoader()) {
+            effectInstanceClass = rc;
+            return true;
+        }
+        return false;
     }
 
     /**
@@ -2566,8 +2578,8 @@ public final class RenderpearlFrameAccel {
     }
 
     /**
-     * Package-private test helper exercising the exact native char emission kernel without
-     * requiring {@code DefaultVertexFormat.<clinit>} on the slim 18-JAR compile classpath.
+     * Package-private test helper exercising the native little-endian char emission kernel
+     * directly against an off-heap address (requires LWJGL native {@code MemoryUtil}).
      */
     static int emitGlyphCharDirectForTest(
         long ptr, int fmt, Matrix4fc pose, int light, boolean flat,
@@ -2584,8 +2596,8 @@ public final class RenderpearlFrameAccel {
     }
 
     /**
-     * Package-private test helper exercising the exact native effect emission kernel without
-     * requiring {@code DefaultVertexFormat.<clinit>} on the slim 18-JAR compile classpath.
+     * Package-private test helper exercising the native little-endian effect emission kernel
+     * directly against an off-heap address (requires LWJGL native {@code MemoryUtil}).
      */
     static int emitGlyphEffectDirectForTest(
         long ptr, int fmt, Matrix4fc pose, int light, boolean flat,
@@ -2651,26 +2663,20 @@ public final class RenderpearlFrameAccel {
     /**
      * {@code HEAD_VETO} on {@code GlyphRenderState.buildVertices(VertexConsumer)}.
      * Eliminates per-glyph {@link Matrix4f} heap allocation and skips 4x4 matrix multiplication
-     * when {@code renderable} is a {@code BakedSheetGlyph} glyph or effect instance.
+     * when {@code renderable} is a {@code BakedSheetGlyph} glyph or effect instance writing to an
+     * exact bulk-capable {@link BufferBuilder}. Returns {@code false} for custom renderables or
+     * wrapped consumers so the pooled {@link Glyph2dMatrix4f} never escapes.
      */
     public static boolean tryBuildGlyphVertices(
         Matrix3x2fc pose, TextRenderable renderable, VertexConsumer consumer
     ) {
-        if (!isFastGlyphsEnabled() || pose == null || renderable == null || consumer == null) {
+        if (!isFastGlyphsEnabled() || pose == null || renderable == null || consumer == null
+            || !isFastGlyphRenderable(renderable) || !isExactBulkConsumer(consumer)) {
             return false;
         }
         Glyph2dMatrix4f m = acquireGlyph2dMatrix();
         try {
-            Class<?> rc = renderable.getClass();
-            if ((rc == GLYPH_INSTANCE_CLASS || rc == EFFECT_INSTANCE_CLASS)
-                && isExactBulkConsumer(consumer)) {
-                m.prepare2d(pose);
-            } else {
-                m.srcPose = pose;
-                m.valid2d = false;
-                m.identity().mul(pose);
-                m.synced = true;
-            }
+            m.prepare2d(pose);
             renderable.render(m, consumer, GLYPH_FULL_BRIGHT, true);
             RenderAccelState.glyph2dFast++;
             return true;
@@ -2697,36 +2703,8 @@ public final class RenderpearlFrameAccel {
     }
 
     private static boolean isExactBulkConsumer(VertexConsumer consumer) {
-        return consumer.getClass() == BufferBuilder.class
-            || (consumer instanceof MarrowBufferBuilderAccess && !(consumer instanceof BufferBuilder));
-    }
-
-    private static long reserveGlyphSlow(
-        MarrowBufferBuilderAccess acc, int mask, int vertexCount, boolean preferGuiFmt, int[] outFmt
-    ) {
-        long ptr;
-        if (preferGuiFmt) {
-            if ((mask & GLYPH_FMT_PTLC) != 0
-                && (ptr = acc.marrow$reserveBulkVertices(
-                    DefaultVertexFormat.POSITION_TEX_LIGHTMAP_COLOR, GLYPH_PTLC_VERTEX_SIZE, vertexCount)) != 0L) {
-                outFmt[0] = GLYPH_FMT_PTLC;
-                return ptr;
-            }
-        } else {
-            if ((mask & GLYPH_FMT_PTC) != 0
-                && (ptr = acc.marrow$reserveBulkVertices(
-                    DefaultVertexFormat.POSITION_TEX_COLOR, GLYPH_PTC_VERTEX_SIZE, vertexCount)) != 0L) {
-                outFmt[0] = GLYPH_FMT_PTC;
-                return ptr;
-            }
-        }
-        if ((mask & GLYPH_FMT_PCTL) != 0
-            && (ptr = acc.marrow$reserveBulkVertices(
-                DefaultVertexFormat.POSITION_COLOR_TEX_LIGHTMAP, GLYPH_PCTL_VERTEX_SIZE, vertexCount)) != 0L) {
-            outFmt[0] = GLYPH_FMT_PCTL;
-            return ptr;
-        }
-        return 0L;
+        return consumer instanceof MarrowBufferBuilderAccess
+            && (!(consumer instanceof BufferBuilder) || consumer.getClass() == BufferBuilder.class);
     }
 
     /**
@@ -2753,36 +2731,66 @@ public final class RenderpearlFrameAccel {
         MarrowBufferBuilderAccess acc = (MarrowBufferBuilderAccess) consumer;
         boolean preferGuiFmt = flat || (pose instanceof Glyph2dMatrix4f);
 
+        int fmt = GLYPH_FMT_NONE;
+        long ptr = 0L;
+        if (preferGuiFmt) {
+            if ((mask & GLYPH_FMT_PTC) != 0) {
+                ptr = acc.marrow$reserveBulkVertices(
+                    DefaultVertexFormat.POSITION_TEX_COLOR, GLYPH_PTC_VERTEX_SIZE, vertexCount);
+                fmt = GLYPH_FMT_PTC;
+            }
+        } else if ((mask & GLYPH_FMT_PTLC) != 0) {
+            ptr = acc.marrow$reserveBulkVertices(
+                DefaultVertexFormat.POSITION_TEX_LIGHTMAP_COLOR, GLYPH_PTLC_VERTEX_SIZE, vertexCount);
+            fmt = GLYPH_FMT_PTLC;
+        }
+        if (ptr == 0L) {
+            return tryRenderGlyphCharSlow(acc, mask, preferGuiFmt, passCount, vertexCount, pose, light, flat,
+                x, y, color, shadowColor, italic, bold, boldOffset, shadowOffset,
+                left, right, up, down, u0, u1, v0, v1, hasShadow);
+        }
+        emitGlyphCharInternal(ptr, fmt, pose, light, flat, x, y, color, shadowColor,
+            italic, bold, boldOffset, shadowOffset, left, right, up, down, u0, u1, v0, v1, hasShadow);
+        RenderAccelState.glyphQuadsFast += passCount;
+        RenderAccelState.glyphQuadsBulk += passCount;
+        return true;
+    }
+
+    private static boolean tryRenderGlyphCharSlow(
+        MarrowBufferBuilderAccess acc, int mask, boolean preferGuiFmt, int passCount, int vertexCount,
+        Matrix4fc pose, int light, boolean flat,
+        float x, float y, int color, int shadowColor,
+        boolean italic, boolean bold, float boldOffset, float shadowOffset,
+        float left, float right, float up, float down,
+        float u0, float u1, float v0, float v1, boolean hasShadow
+    ) {
         int fmt;
         long ptr;
         if (preferGuiFmt) {
-            if ((mask & GLYPH_FMT_PTC) != 0
-                && (ptr = acc.marrow$reserveBulkVertices(
-                    DefaultVertexFormat.POSITION_TEX_COLOR, GLYPH_PTC_VERTEX_SIZE, vertexCount)) != 0L) {
-                fmt = GLYPH_FMT_PTC;
-            } else {
-                int[] box = new int[1];
-                ptr = reserveGlyphSlow(acc, mask, vertexCount, true, box);
-                if (ptr == 0L) {
-                    return fallbackGlyph(pose);
-                }
-                fmt = box[0];
-            }
-        } else {
             if ((mask & GLYPH_FMT_PTLC) != 0
                 && (ptr = acc.marrow$reserveBulkVertices(
                     DefaultVertexFormat.POSITION_TEX_LIGHTMAP_COLOR, GLYPH_PTLC_VERTEX_SIZE, vertexCount)) != 0L) {
                 fmt = GLYPH_FMT_PTLC;
+            } else if ((mask & GLYPH_FMT_PCTL) != 0
+                && (ptr = acc.marrow$reserveBulkVertices(
+                    DefaultVertexFormat.POSITION_COLOR_TEX_LIGHTMAP, GLYPH_PCTL_VERTEX_SIZE, vertexCount)) != 0L) {
+                fmt = GLYPH_FMT_PCTL;
             } else {
-                int[] box = new int[1];
-                ptr = reserveGlyphSlow(acc, mask, vertexCount, false, box);
-                if (ptr == 0L) {
-                    return fallbackGlyph(pose);
-                }
-                fmt = box[0];
+                return fallbackGlyph(pose);
+            }
+        } else {
+            if ((mask & GLYPH_FMT_PTC) != 0
+                && (ptr = acc.marrow$reserveBulkVertices(
+                    DefaultVertexFormat.POSITION_TEX_COLOR, GLYPH_PTC_VERTEX_SIZE, vertexCount)) != 0L) {
+                fmt = GLYPH_FMT_PTC;
+            } else if ((mask & GLYPH_FMT_PCTL) != 0
+                && (ptr = acc.marrow$reserveBulkVertices(
+                    DefaultVertexFormat.POSITION_COLOR_TEX_LIGHTMAP, GLYPH_PCTL_VERTEX_SIZE, vertexCount)) != 0L) {
+                fmt = GLYPH_FMT_PCTL;
+            } else {
+                return fallbackGlyph(pose);
             }
         }
-
         emitGlyphCharInternal(ptr, fmt, pose, light, flat, x, y, color, shadowColor,
             italic, bold, boldOffset, shadowOffset, left, right, up, down, u0, u1, v0, v1, hasShadow);
         RenderAccelState.glyphQuadsFast += passCount;
@@ -3304,9 +3312,7 @@ public final class RenderpearlFrameAccel {
         float yTop, float yBot, float z,
         long uv00, long uv01, long uv11, long uv10, int abgr, int light
     ) {
-        if (g2d.is2dTranslation && Float.isFinite(vx0) && Float.isFinite(vx1)
-            && Float.isFinite(vx2) && Float.isFinite(vx3)
-            && Float.isFinite(yTop) && Float.isFinite(yBot)) {
+        if (g2d.is2dTranslation && Float.isFinite(vx0 + vx1 + vx2 + vx3 + yTop + yBot)) {
             float p20 = g2d.p20;
             float p21 = g2d.p21;
             float vz = z + 0.0f;
@@ -3330,6 +3336,11 @@ public final class RenderpearlFrameAccel {
         float yTop, float yBot, float z,
         long uv00, long uv01, long uv11, long uv10, int abgr, int light
     ) {
+        if (!Float.isFinite(vx0 + vx1 + vx2 + vx3 + yTop + yBot)) {
+            emitGlyphQuad2dFallback3d(ptr, fmt, g2d, vx0, vx1, vx2, vx3, yTop, yBot, z,
+                uv00, uv01, uv11, uv10, abgr, light);
+            return;
+        }
         float vz = z + 0.0f;
         float p00 = g2d.p00, p01 = g2d.p01;
         float p10 = g2d.p10, p11 = g2d.p11;
@@ -3346,14 +3357,29 @@ public final class RenderpearlFrameAccel {
             abgr, light);
     }
 
+    private static void emitGlyphQuad2dFallback3d(
+        long ptr, int fmt, Glyph2dMatrix4f g2d,
+        float vx0, float vx1, float vx2, float vx3,
+        float yTop, float yBot, float z,
+        long uv00, long uv01, long uv11, long uv10, int abgr, int light
+    ) {
+        g2d.ensureSynced();
+        emitGlyphQuad3d(ptr, fmt, g2d.properties(),
+            g2d.m00(), g2d.m01(), g2d.m02(),
+            g2d.m10(), g2d.m11(), g2d.m12(),
+            g2d.m20(), g2d.m21(), g2d.m22(),
+            g2d.m30(), g2d.m31(), g2d.m32(),
+            vx0, vx1, vx2, vx3, yTop, yBot, z,
+            uv00, uv01, uv11, uv10, abgr, light);
+    }
+
     private static void emitEffectQuad2d(
         long ptr, int fmt, Glyph2dMatrix4f g2d,
         float rx0, float ry0, float rx1, float ry1, float z,
         long uv00, long uv01, long uv11, long uv10, int abgr, int light
     ) {
         // Effect quad order: v0=(rx0,ry1), v1=(rx1,ry1), v2=(rx1,ry0), v3=(rx0,ry0).
-        if (g2d.is2dTranslation && Float.isFinite(rx0) && Float.isFinite(ry0)
-            && Float.isFinite(rx1) && Float.isFinite(ry1)) {
+        if (g2d.is2dTranslation && Float.isFinite(rx0 + ry0 + rx1 + ry1)) {
             float p20 = g2d.p20;
             float p21 = g2d.p21;
             float vz = z + 0.0f;
@@ -3378,6 +3404,11 @@ public final class RenderpearlFrameAccel {
         float rx0, float ry0, float rx1, float ry1, float z,
         long uv00, long uv01, long uv11, long uv10, int abgr, int light
     ) {
+        if (!Float.isFinite(rx0 + ry0 + rx1 + ry1)) {
+            emitEffectQuad2dFallback3d(ptr, fmt, g2d, rx0, ry0, rx1, ry1, z,
+                uv00, uv01, uv11, uv10, abgr, light);
+            return;
+        }
         float vz = z + 0.0f;
         float p00 = g2d.p00, p01 = g2d.p01;
         float p10 = g2d.p10, p11 = g2d.p11;
@@ -3392,6 +3423,21 @@ public final class RenderpearlFrameAccel {
             org.joml.Math.fma(p00, rx1, topX), org.joml.Math.fma(p01, rx1, topY), vz, uv11,
             org.joml.Math.fma(p00, rx0, topX), org.joml.Math.fma(p01, rx0, topY), vz, uv10,
             abgr, light);
+    }
+
+    private static void emitEffectQuad2dFallback3d(
+        long ptr, int fmt, Glyph2dMatrix4f g2d,
+        float rx0, float ry0, float rx1, float ry1, float z,
+        long uv00, long uv01, long uv11, long uv10, int abgr, int light
+    ) {
+        g2d.ensureSynced();
+        emitEffectQuad3d(ptr, fmt, g2d.properties(),
+            g2d.m00(), g2d.m01(), g2d.m02(),
+            g2d.m10(), g2d.m11(), g2d.m12(),
+            g2d.m20(), g2d.m21(), g2d.m22(),
+            g2d.m30(), g2d.m31(), g2d.m32(),
+            rx0, ry0, rx1, ry1, z,
+            uv00, uv01, uv11, uv10, abgr, light);
     }
 
     private static void emitGlyphQuad3d(
