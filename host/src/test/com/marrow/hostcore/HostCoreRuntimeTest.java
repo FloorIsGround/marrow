@@ -9189,6 +9189,71 @@ public final class HostCoreRuntimeTest {
             check(!tracker.isOverflowing(), "i470-ot: resetEpisode clears overflowing");
             check(!tracker.observe(q, diag), "i470-ot: resetEpisode does not re-trigger on old counters");
             checkEq(6, countDiag(diag, ChunkIngestQueue.DIAG_CHUNK_MIRROR_FULL), "i470-ot: no spurious diag");
+
+            // 6. Extended -Dmarrow.max_render_distance scales the default mirror budget automatically,
+            // while an explicit -Dmarrow.chunk_mirror.max_sections still takes precedence.
+            String prevMaxRd = System.getProperty(Mc264RenderDistanceHooks.PROP_MAX_RENDER_DISTANCE);
+            try {
+                System.clearProperty(ChunkIngestQueue.PROP_MAX_MIRROR_SECTIONS);
+                System.setProperty(Mc264RenderDistanceHooks.PROP_MAX_RENDER_DISTANCE, "64");
+                MockBackend bRd64 = new MockBackend();
+                final String[] seenRd64 = new String[1];
+                bRd64.onInit = () -> seenRd64[0] = bRd64.configs.get(HostCoreRuntime.CFG_CHUNK_MIRROR_MAX_SECTIONS);
+                HostCoreRuntime rtRd64 = new HostCoreRuntime(
+                    bRd64, dir.resolve("rd64-cli"), HostAbi.MC_26_4_1, true, false, false);
+                try {
+                    int want64 = ChunkIngestQueue.defaultMaxMirrorSections(false, 64);
+                    checkEq(want64, rtRd64.chunkMirrorMaxSections(), "rd64: client budget auto-scaled");
+                    check(rtRd64.init(0L), "rd64: init succeeds");
+                    checkEq(Integer.toString(want64), seenRd64[0], "rd64: auto-scaled cap forwarded before init");
+                } finally {
+                    rtRd64.shutdown();
+                }
+
+                // Explicit max_sections overrides RD-scaled default even when smaller.
+                MockBackend bRd64Override = new MockBackend();
+                final String[] seenOverride = new String[1];
+                bRd64Override.onInit = () -> seenOverride[0] =
+                    bRd64Override.configs.get(HostCoreRuntime.CFG_CHUNK_MIRROR_MAX_SECTIONS);
+                HostCoreRuntime rtRd64Override = new HostCoreRuntime(
+                    bRd64Override, dir.resolve("rd64-override"), HostAbi.MC_26_4_1, true, false, false);
+                try {
+                    java.util.Properties p = new java.util.Properties();
+                    p.setProperty(ChunkIngestQueue.PROP_MAX_MIRROR_SECTIONS, "65536");
+                    p.setProperty(Mc264RenderDistanceHooks.PROP_MAX_RENDER_DISTANCE, "96");
+                    rtRd64Override.forwardSystemProperties(p);
+                    checkEq(65_536, rtRd64Override.chunkMirrorMaxSections(), "rd64: explicit override wins");
+                    check(rtRd64Override.init(0L), "rd64: override init succeeds");
+                    checkEq("65536", seenOverride[0], "rd64: explicit override preserved across init");
+                } finally {
+                    rtRd64Override.shutdown();
+                }
+
+                // forwardSystemProperties with max_render_distance alone scales before init.
+                System.clearProperty(Mc264RenderDistanceHooks.PROP_MAX_RENDER_DISTANCE);
+                MockBackend bRd125 = new MockBackend();
+                final String[] seenRd125 = new String[1];
+                bRd125.onInit = () -> seenRd125[0] = bRd125.configs.get(HostCoreRuntime.CFG_CHUNK_MIRROR_MAX_SECTIONS);
+                HostCoreRuntime rtRd125 = new HostCoreRuntime(
+                    bRd125, dir.resolve("rd125-srv"), HostAbi.MC_26_4_1, true, false, true);
+                try {
+                    java.util.Properties p = new java.util.Properties();
+                    p.setProperty(Mc264RenderDistanceHooks.PROP_MAX_RENDER_DISTANCE, "125");
+                    rtRd125.forwardSystemProperties(p);
+                    int want125 = ChunkIngestQueue.defaultMaxMirrorSections(true, 125);
+                    checkEq(want125, rtRd125.chunkMirrorMaxSections(), "rd125: forwardSystemProperties scales cap");
+                    check(rtRd125.init(0L), "rd125: init succeeds");
+                    checkEq(Integer.toString(want125), seenRd125[0], "rd125: scaled cap forwarded before init");
+                } finally {
+                    rtRd125.shutdown();
+                }
+            } finally {
+                if (prevMaxRd != null) {
+                    System.setProperty(Mc264RenderDistanceHooks.PROP_MAX_RENDER_DISTANCE, prevMaxRd);
+                } else {
+                    System.clearProperty(Mc264RenderDistanceHooks.PROP_MAX_RENDER_DISTANCE);
+                }
+            }
         } finally {
             System.setErr(origErr);
             if (prevProp != null) {

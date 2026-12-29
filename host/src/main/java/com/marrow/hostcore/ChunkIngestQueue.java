@@ -240,6 +240,32 @@ public final class ChunkIngestQueue {
     }
 
     /**
+     * Returns the default resident section budget for a dedicated server or client/singleplayer
+     * host configured with {@code maxRenderDistance}.
+     *
+     * <p>For vanilla render distances ({@code <= 32}), this returns
+     * {@link #defaultMaxMirrorSections(boolean)}. When extended render distances are enabled via
+     * {@link Mc264RenderDistanceHooks#PROP_MAX_RENDER_DISTANCE}, the default scales up to cover a
+     * {@code (2 * rd + 5)^2 * 24} Overworld-height neighborhood (clamped to
+     * {@link #MAX_CONFIGURABLE_MIRROR_SECTIONS}) so high-RD worlds do not enter
+     * {@link #DIAG_CHUNK_MIRROR_FULL} eviction thrashing out of the box. Native storage starts at
+     * 64 slots and grows on demand.
+     */
+    public static int defaultMaxMirrorSections(boolean dedicatedServer, int maxRenderDistance) {
+        int base = defaultMaxMirrorSections(dedicatedServer);
+        if (maxRenderDistance <= Mc264RenderDistanceHooks.DEFAULT_MAX_RENDER_DISTANCE) {
+            return base;
+        }
+        int cappedRd = Math.min(maxRenderDistance, Mc264RenderDistanceHooks.HARD_MAX_RENDER_DISTANCE);
+        long side = 2L * cappedRd + 5L;
+        long needed = side * side * 24L;
+        if (needed <= base) {
+            return base;
+        }
+        return (int) Math.min(needed, MAX_CONFIGURABLE_MIRROR_SECTIONS);
+    }
+
+    /**
      * Parses a strict unsigned decimal {@link #PROP_MAX_MIRROR_SECTIONS} value in
      * {@code [MIN_CONFIGURABLE_MIRROR_SECTIONS, MAX_CONFIGURABLE_MIRROR_SECTIONS]}, returning
      * {@code -1} when {@code raw} is null, malformed, or out of range.

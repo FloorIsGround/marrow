@@ -3111,7 +3111,9 @@ public final class HostCoreRuntime {
         this.headless = headless;
         this.agentEnabled = agentEnabled;
         this.dedicatedServer = dedicatedServer;
-        this.chunkMirrorMaxSections = ChunkIngestQueue.defaultMaxMirrorSections(dedicatedServer);
+        int initialMaxRd = Mc264RenderDistanceHooks.parseMaxRenderDistance(
+            System.getProperty(Mc264RenderDistanceHooks.PROP_MAX_RENDER_DISTANCE), null);
+        this.chunkMirrorMaxSections = ChunkIngestQueue.defaultMaxMirrorSections(dedicatedServer, initialMaxRd);
         this.devMode = parseBoolProperty(System.getProperty(PROP_DEV));
         this.devAutoConfirm = parseBoolProperty(System.getProperty(PROP_DEV_AUTO_CONFIRM));
         this.allowSourceMods = parseStrictTrueProperty(System.getProperty(PROP_ALLOW_SOURCE_MODS));
@@ -4025,6 +4027,14 @@ public final class HostCoreRuntime {
             String rawMaxSec = System.getProperty(ChunkIngestQueue.PROP_MAX_MIRROR_SECTIONS);
             if (rawMaxSec != null) {
                 applyChunkMirrorMaxSectionsProperty(rawMaxSec);
+            } else if (!chunkMirrorMaxSectionsExplicit) {
+                int parsedRd = Mc264RenderDistanceHooks.parseMaxRenderDistance(
+                    System.getProperty(Mc264RenderDistanceHooks.PROP_MAX_RENDER_DISTANCE), null);
+                int scaled = ChunkIngestQueue.defaultMaxMirrorSections(dedicatedServer, parsedRd);
+                if (scaled != this.chunkMirrorMaxSections) {
+                    this.chunkMirrorMaxSections = scaled;
+                    this.chunkMirrorMaxSectionsForwarded = false;
+                }
             }
         }
         if (!chunkMirrorMaxSectionsForwarded
@@ -4270,6 +4280,7 @@ public final class HostCoreRuntime {
     private boolean logLevelForwarded;
     private volatile int chunkMirrorMaxSections;
     private boolean chunkMirrorMaxSectionsChecked;
+    private boolean chunkMirrorMaxSectionsExplicit;
     private boolean chunkMirrorMaxSectionsForwarded;
 
     /**
@@ -4298,6 +4309,7 @@ public final class HostCoreRuntime {
             return -1;
         }
         this.chunkMirrorMaxSections = parsed;
+        this.chunkMirrorMaxSectionsExplicit = true;
         this.chunkMirrorMaxSectionsForwarded = false;
         return parsed;
     }
@@ -4418,6 +4430,17 @@ public final class HostCoreRuntime {
         String rawMaxMirrorSections = props.getProperty(ChunkIngestQueue.PROP_MAX_MIRROR_SECTIONS);
         if (rawMaxMirrorSections != null) {
             validatedMaxMirrorSections = applyChunkMirrorMaxSectionsProperty(rawMaxMirrorSections);
+        } else if (!this.chunkMirrorMaxSectionsExplicit) {
+            String rawMaxRd = props.getProperty(Mc264RenderDistanceHooks.PROP_MAX_RENDER_DISTANCE);
+            if (rawMaxRd != null) {
+                this.chunkMirrorMaxSectionsChecked = true;
+                int parsedRd = Mc264RenderDistanceHooks.parseMaxRenderDistance(rawMaxRd, null);
+                int scaled = ChunkIngestQueue.defaultMaxMirrorSections(dedicatedServer, parsedRd);
+                if (scaled != this.chunkMirrorMaxSections) {
+                    this.chunkMirrorMaxSections = scaled;
+                    this.chunkMirrorMaxSectionsForwarded = false;
+                }
+            }
         }
         PerfAccelConfig.applyProperties(props);
         if (accelStatusEmitted) {
