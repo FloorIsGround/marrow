@@ -20,7 +20,7 @@ final class Lz4BlockCodec {
     /** Minimum {@code long[]} length worth compressing (512 B = 1-bit x 4096; skips biome arrays). */
     static final int MIN_COMPRESS_LONGS = 64;
 
-    /** Maximum {@code long[]} length supported by the 16-bit hash table (16 KiB = 32-bit x 4096). */
+    /** Maximum {@code long[]} length supported by the section codec (16 KiB = 32-bit x 4096). */
     static final int MAX_COMPRESS_LONGS = 2048;
 
     /** Minimum byte savings required to keep a compressed buffer instead of raw {@code long[]}. */
@@ -45,7 +45,7 @@ final class Lz4BlockCodec {
     private static final class Scratch {
         byte[] inBuf = new byte[4096];
         byte[] outBuf = new byte[4352];
-        final short[] hashTable = new short[HASH_SIZE];
+        final int[] hashTable = new int[HASH_SIZE];
         long[] longBuf = new long[512];
         boolean longBufInUse;
 
@@ -130,7 +130,7 @@ final class Lz4BlockCodec {
             LONG_LE.set(in, i << 3, raw[i]);
         }
         byte[] out = sc.ensureOut(srcLen + 64);
-        int compLen = compressBlock(in, srcLen, out, maxOut, sc.hashTable);
+        int compLen = compressBytes(in, srcLen, out, maxOut);
         if (compLen <= 0 || compLen > maxOut) {
             return null;
         }
@@ -165,8 +165,18 @@ final class Lz4BlockCodec {
         }
     }
 
-    static int compressBlock(byte[] in, int srcLen, byte[] out, int maxOut, short[] hashTable) {
-        Arrays.fill(hashTable, (short) -1);
+    /**
+     * Compresses an arbitrary byte buffer {@code in[0..srcLen-1]} into {@code out[0..maxOut-1]}
+     * using the standard LZ4 block format (supporting buffers larger than 64 KiB via an {@code int[]}
+     * hash table). Returns compressed length, or {@code -1} if output would exceed {@code maxOut}.
+     */
+    static int compressBytes(byte[] in, int srcLen, byte[] out, int maxOut) {
+        if (in == null || out == null || in == out || srcLen <= 0 || srcLen > in.length
+                || maxOut <= 0 || maxOut > out.length) {
+            return -1;
+        }
+        int[] hashTable = TL_SCRATCH.get().hashTable;
+        Arrays.fill(hashTable, -1);
         int ip = 0;
         int anchor = 0;
         int op = 0;
@@ -191,9 +201,9 @@ final class Lz4BlockCodec {
                     }
                     int seq = readIntLE(in, ip);
                     int h = hash4(seq);
-                    ref = hashTable[h] & 0xFFFF;
-                    hashTable[h] = (short) ip;
-                    if (ref < ip && (ip - ref) <= MAX_DISTANCE && readIntLE(in, ref) == seq) {
+                    ref = hashTable[h];
+                    hashTable[h] = ip;
+                    if (ref >= 0 && ref < ip && (ip - ref) <= MAX_DISTANCE && readIntLE(in, ref) == seq) {
                         break;
                     }
                 }
@@ -254,12 +264,12 @@ final class Lz4BlockCodec {
                         break outer;
                     }
 
-                    hashTable[hash4(readIntLE(in, ip - 2))] = (short) (ip - 2);
+                    hashTable[hash4(readIntLE(in, ip - 2))] = ip - 2;
                     int seq = readIntLE(in, ip);
                     int h = hash4(seq);
-                    ref = hashTable[h] & 0xFFFF;
-                    hashTable[h] = (short) ip;
-                    if (!(ref < ip && (ip - ref) <= MAX_DISTANCE && readIntLE(in, ref) == seq)) {
+                    ref = hashTable[h];
+                    hashTable[h] = ip;
+                    if (!(ref >= 0 && ref < ip && (ip - ref) <= MAX_DISTANCE && readIntLE(in, ref) == seq)) {
                         ip++;
                         break;
                     }
@@ -286,9 +296,16 @@ final class Lz4BlockCodec {
     }
 
     static void decompressBlock(byte[] src, byte[] dst, int dstLen) {
+        decompressBlock(src, src.length, dst, dstLen);
+    }
+
+    static void decompressBlock(byte[] src, int srcLen, byte[] dst, int dstLen) {
+        if (src == null || dst == null || src == dst || srcLen <= 0 || srcLen > src.length
+                || dstLen < 0 || dstLen > dst.length) {
+            throw new IllegalArgumentException("Invalid LZ4 buffer bounds");
+        }
         int ip = 0;
         int op = 0;
-        int srcLen = src.length;
         while (ip < srcLen) {
             int token = src[ip++] & 0xFF;
             int litLen = token >>> 4;
@@ -339,6 +356,9 @@ final class Lz4BlockCodec {
             }
             if (matchLen > dstLen - op) {
                 throw new IllegalStateException("LZ4 match out of bounds");
+            }
+            if (ip == srcLen) {
+                throw new IllegalStateException("Missing final LZ4 literals");
             }
             if (offset >= matchLen) {
                 System.arraycopy(dst, op - offset, dst, op, matchLen);

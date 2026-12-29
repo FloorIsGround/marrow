@@ -37,6 +37,18 @@ public final class WorldgenAccelState {
     public static final boolean FORCE_COMPRESS_DORMANT = !COMPRESS_DORMANT_EXPLICIT_OFF
         && Boolean.getBoolean("marrow.accel.worldgen.compress_dormant");
 
+    /** Explicit JVM opt-out ({@code -Dmarrow.accel.worldgen.cold_spill=false}). */
+    public static final boolean COLD_SPILL_EXPLICIT_OFF =
+        PerfAccelConfig.isExplicitlyFalse(System.getProperty("marrow.accel.worldgen.cold_spill"));
+
+    /** Opt-in Ring 2 whole-chunk NVMe mmap cold spill (default {@code false}). */
+    public static final boolean FORCE_COLD_SPILL = !COLD_SPILL_EXPLICIT_OFF
+        && Boolean.getBoolean("marrow.accel.worldgen.cold_spill");
+
+    /** Opt-in {@code MemorySegment.unload()} ({@code madvise(MADV_DONTNEED)}) on sealed cold slabs. */
+    public static final boolean COLD_SPILL_UNLOAD =
+        Boolean.getBoolean("marrow.accel.worldgen.cold_spill.unload");
+
     /** Prints {@link #statsSummary()} on JVM shutdown and enables counters when {@code true}. */
     public static final boolean STATS = Boolean.getBoolean("marrow.accel.stats");
 
@@ -50,6 +62,7 @@ public final class WorldgenAccelState {
     public static final boolean DISABLE_IMPOSTER_SECTIONS;
     public static final boolean DISABLE_INTERN_UNIFORM;
     public static final boolean DISABLE_COMPRESS_DORMANT;
+    public static final boolean DISABLE_COLD_SPILL;
 
     /** Dynamic activation gate; {@code false} by default on bare Marrow. */
     public static volatile boolean worldgenAccel = FORCE;
@@ -83,6 +96,16 @@ public final class WorldgenAccelState {
     public static final LongAdder dormantDecompressions = new LongAdder();
     public static final LongAdder dormantSnapDecompressions = new LongAdder();
     public static final LongAdder dormantReadOnlyDecodes = new LongAdder();
+    public static final LongAdder coldChunksSpilled = new LongAdder();
+    public static final LongAdder coldSrvSpilled = new LongAdder();
+    public static final LongAdder coldCliSpilled = new LongAdder();
+    public static final LongAdder coldSpillRawBytes = new LongAdder();
+    public static final LongAdder coldSpillStoredBytes = new LongAdder();
+    public static final LongAdder coldFaultIns = new LongAdder();
+    public static final LongAdder coldFaultInTotalNs = new LongAdder();
+    public static final LongAdder coldZeroFaultFastHits = new LongAdder();
+    public static final LongAdder coldSaveSnapshots = new LongAdder();
+    public static final LongAdder coldPrefetches = new LongAdder();
 
     private static final AtomicBoolean STATS_PRINTED = new AtomicBoolean(false);
 
@@ -99,6 +122,7 @@ public final class WorldgenAccelState {
         DISABLE_IMPOSTER_SECTIONS = all || disabled.contains("worldgen_imposter_sections");
         DISABLE_INTERN_UNIFORM = all || disabled.contains("worldgen_intern_uniform");
         DISABLE_COMPRESS_DORMANT = all || disabled.contains("worldgen_compress_dormant");
+        DISABLE_COLD_SPILL = all || disabled.contains("worldgen_cold_spill");
         if (STATS) {
             Thread hook = new Thread(WorldgenAccelState::printStatsOnce, "marrow-worldgen-accel-stats");
             hook.setDaemon(true);
@@ -169,6 +193,12 @@ public final class WorldgenAccelState {
             && compressDormant && isActive();
     }
 
+    /** Returns {@code true} when opt-in Ring 2 whole-chunk NVMe mmap cold spill is active. */
+    public static boolean isColdSpillEnabled() {
+        return !DISABLE_COLD_SPILL && !COLD_SPILL_EXPLICIT_OFF
+            && FORCE_COLD_SPILL && isActive();
+    }
+
     /** Parses a comma-separated {@code marrow.accel.disable} list into lowercase trimmed tokens. */
     public static Set<String> parseDisableSet(String raw) {
         Set<String> out = new HashSet<>();
@@ -211,6 +241,16 @@ public final class WorldgenAccelState {
         dormantDecompressions.reset();
         dormantSnapDecompressions.reset();
         dormantReadOnlyDecodes.reset();
+        coldChunksSpilled.reset();
+        coldSrvSpilled.reset();
+        coldCliSpilled.reset();
+        coldSpillRawBytes.reset();
+        coldSpillStoredBytes.reset();
+        coldFaultIns.reset();
+        coldFaultInTotalNs.reset();
+        coldZeroFaultFastHits.reset();
+        coldSaveSnapshots.reset();
+        coldPrefetches.reset();
     }
 
     /** Formats a single-line summary of current activation state and counters. */
@@ -240,7 +280,17 @@ public final class WorldgenAccelState {
             + ",dormantCompB=" + dormantBytesCompressed.sum()
             + ",dormantDecomp=" + dormantDecompressions.sum()
             + ",dormantSnapDecomp=" + dormantSnapDecompressions.sum()
-            + ",dormantRoDecode=" + dormantReadOnlyDecodes.sum() + ")";
+            + ",dormantRoDecode=" + dormantReadOnlyDecodes.sum()
+            + ",coldSpill=" + coldChunksSpilled.sum()
+            + "(srv=" + coldSrvSpilled.sum() + ",cli=" + coldCliSpilled.sum() + ")"
+            + ",coldRawB=" + coldSpillRawBytes.sum()
+            + ",coldStoredB=" + coldSpillStoredBytes.sum()
+            + ",coldFaultIn=" + coldFaultIns.sum()
+            + ",coldFaultNs=" + coldFaultInTotalNs.sum()
+            + ",coldZeroFault=" + coldZeroFaultFastHits.sum()
+            + ",coldSaveSnap=" + coldSaveSnapshots.sum()
+            + ",coldPrefetch=" + coldPrefetches.sum()
+            + ")";
     }
 
     private static void printStatsOnce() {

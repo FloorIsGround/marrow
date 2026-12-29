@@ -9801,7 +9801,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (mc.level != null) {
             ad.runtime.setClientDimension(dimensionId(asLevel(mc.level)));
         }
-        if (WorldgenAccelState.isCompressDormantEnabled()) {
+        if (DormantChunkCompression.isAnyPolicyEnabled()) {
             Entity cam = mc.getCameraEntity();
             if (cam == null && mc.player != null) {
                 cam = asPlayer(mc.player);
@@ -13995,7 +13995,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (loaded && Mc264BlockExtras.hasAnyLightImitates()) {
             Mc264BlockExtras.onChunkLoaded(chunk);
         }
-        if (loaded && WorldgenAccelState.isCompressDormantEnabled()
+        if (loaded && DormantChunkCompression.isAnyPolicyEnabled()
                 && chunk.getLevel() instanceof ServerLevel sl) {
             DormantChunkCompression.onServerChunkLoaded(sl, chunk.getPos());
         }
@@ -14151,7 +14151,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.warnIfChunkQueueOverflowed();
             return;
         }
-        if (status.isOrAfter(FullChunkStatus.FULL) && WorldgenAccelState.isCompressDormantEnabled()) {
+        if (status.isOrAfter(FullChunkStatus.FULL) && DormantChunkCompression.isAnyPolicyEnabled()) {
             DormantChunkCompression.onServerChunkLoaded(level, pos);
         }
         if (!ad.shouldEnqueueChunkIngest() || ad.chunkIngestQueue.isColumnActiveOrQueued(dim, cx, cz)) {
@@ -14814,7 +14814,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (bs != null) {
             bs.onChunkDirty(pos.x(), pos.z());
         }
-        if (WorldgenAccelState.isCompressDormantEnabled()) {
+        if (DormantChunkCompression.isAnyPolicyEnabled()) {
             DormantChunkCompression.onClientChunkLoaded(asLevel(level), pos);
         }
         if (!ad.isClientChunkOwner()) {
@@ -16713,7 +16713,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             Mc264BlockCollider.beginServerTick();
             Mc264ChunkTickets.onServerTickBefore(ad, srv);
             Mc264ExplosionAnimalOps.tickActivePanics();
-            if (WorldgenAccelState.isCompressDormantEnabled()) {
+            if (DormantChunkCompression.isAnyPolicyEnabled()) {
                 DormantChunkCompression.onServerTick(srv);
             } else {
                 DormantChunkCompression.clearServerIfPending();
