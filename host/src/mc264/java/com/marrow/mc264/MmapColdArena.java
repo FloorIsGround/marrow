@@ -6,7 +6,13 @@ import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 import java.lang.ref.Cleaner;
 import java.lang.ref.Reference;
+import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.file.LinkOption;
+import java.nio.file.OpenOption;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.util.Set;
+import java.util.UUID;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
@@ -19,15 +25,20 @@ final class MmapColdArena {
     static final int SLAB_SIZE = 32 * 1024 * 1024;
     static final int MAX_RECORD_BYTES = 4 * 1024 * 1024;
     private static final Cleaner CLEANER = Cleaner.create();
-    static final MmapColdArena INSTANCE = new MmapColdArena();
+    static final MmapColdArena INSTANCE = new MmapColdArena(
+        Integer.getInteger("marrow.accel.worldgen.cold_spill.max_slabs", 32));
 
     private static final class MappedSlab {
+        final MmapColdArena owner;
+        final FileChannel channel;
         final Arena arena;
         final MemorySegment segment;
         final AtomicInteger references = new AtomicInteger(1);
         int writePos;
 
-        MappedSlab(Arena arena, MemorySegment segment) {
+        MappedSlab(MmapColdArena owner, FileChannel channel, Arena arena, MemorySegment segment) {
+            this.owner = owner;
+            this.channel = channel;
             this.arena = arena;
             this.segment = segment;
         }
@@ -35,7 +46,7 @@ final class MmapColdArena {
         void release() {
             if (references.decrementAndGet() == 0) {
                 arena.close();
-                INSTANCE.liveSlabs.decrement();
+                owner.liveSlabs.decrement();
             }
         }
     }
@@ -84,75 +95,125 @@ final class MmapColdArena {
         public synchronized void run() {
             if (released) return;
             released = true;
-            INSTANCE.liveBytes.add(-length);
+            slab.owner.liveBytes.add(-length);
             slab.release();
         }
     }
 
-    private MappedSlab active;
+    // One writer per side, with a shared cap including partially occupied sealed slabs.
+    private final MappedSlab[] active = new MappedSlab[2];
+    private final int maxSlabs;
     private boolean failed;
+    private volatile com.marrow.hostcore.HostDiagRing diagnostics;
+    private Path game = Path.of("");
+
+    synchronized void configure(Path gameDir, com.marrow.hostcore.HostDiagRing ring) {
+        seal();
+        game = gameDir == null ? Path.of("") : gameDir;
+        diagnostics = ring;
+        failed = false;
+    }
     final LongAdder liveSlabs = new LongAdder();
     final LongAdder unloadCalls = new LongAdder();
     final LongAdder liveBytes = new LongAdder();
 
-    private MmapColdArena() {}
-
-    synchronized SlabSlice write(byte[] src, int len) {
-        if (failed || src == null || len <= 0 || len > src.length || len > MAX_RECORD_BYTES) return null;
-        if (active == null || len > SLAB_SIZE - active.writePos) {
-            seal();
-            try {
-                active = openSlab();
-                liveSlabs.increment();
-            } catch (IOException | RuntimeException e) {
-                failed = true;
-                System.err.println("[marrow-cold-spill] Cannot map spill file: " + e);
-                return null;
-            }
-        }
-        int offset = active.writePos;
-        MemorySegment.copy(src, 0, active.segment, ValueLayout.JAVA_BYTE, offset, len);
-        active.writePos += len;
-        active.references.incrementAndGet();
-        liveBytes.add(len);
-        return new SlabSlice(active, offset, len);
+    MmapColdArena(int maxSlabs) {
+        this.maxSlabs = Math.max(0, maxSlabs);
     }
 
-    /** Drop the writer reference only after the optional page eviction advice completes. */
-    synchronized void seal() {
-        MappedSlab slab = active;
-        if (slab == null) return;
-        active = null;
+    SlabSlice write(byte[] src, int len) {
+        return write(src, len, true);
+    }
+
+    synchronized SlabSlice write(byte[] src, int len, boolean server) {
+        if (failed || src == null || len <= 0 || len > src.length || len > MAX_RECORD_BYTES) return null;
+        int index = server ? 0 : 1;
+        MappedSlab slab = active[index];
         try {
+            if (slab == null || len > SLAB_SIZE - slab.writePos) {
+                seal(server);
+                if (liveSlabs.sum() >= maxSlabs) return null;
+                slab = openSlab();
+                active[index] = slab;
+                liveSlabs.increment();
+            }
+            // Publish only bytes successfully written through the channel. Never dirty a sparse mapping.
+            int offset = slab.writePos;
+            ByteBuffer data = ByteBuffer.wrap(src, 0, len);
+            while (data.hasRemaining()) {
+                if (slab.channel.write(data, offset + data.position()) <= 0) {
+                    throw new IOException("Short spill write");
+                }
+            }
+            slab.writePos += len;
+            slab.references.incrementAndGet();
+            liveBytes.add(len);
+            return new SlabSlice(slab, offset, len);
+        } catch (IOException | RuntimeException failure) {
+            failed = true;
+            seal();
+            warn("Disabled new spills", failure);
+            return null;
+        }
+    }
+
+    synchronized void seal() {
+        seal(true);
+        seal(false);
+    }
+
+    synchronized void seal(boolean server) {
+        int index = server ? 0 : 1;
+        MappedSlab slab = active[index];
+        if (slab == null) return;
+        active[index] = null;
+        try {
+            slab.channel.close();
             if (WorldgenAccelState.COLD_SPILL_UNLOAD && slab.references.get() > 1) {
                 slab.segment.unload();
                 unloadCalls.increment();
             }
-        } catch (RuntimeException e) {
-            System.err.println("[marrow-cold-spill] Cannot unload sealed slab: " + e);
+        } catch (IOException | RuntimeException failure) {
+            warn("Cannot close or unload spill slab", failure);
         } finally {
             slab.release();
         }
     }
 
-    private static MappedSlab openSlab() throws IOException {
+    private void warn(String message, Exception failure) {
+        if (diagnostics != null) diagnostics.warn("COLD_SPILL_IO", message + ": " + failure);
+    }
+
+    private MappedSlab openSlab() throws IOException {
         String dir = System.getProperty("marrow.accel.worldgen.cold_spill.dir", "").trim();
-        Path base = dir.isEmpty() ? Path.of(System.getProperty("java.io.tmpdir")) : Path.of(dir);
+        Path base = dir.isEmpty() ? game.resolve(".marrow/cache/cold-spill") : Path.of(dir);
         Files.createDirectories(base);
+        var store = Files.getFileStore(base);
+        if ("tmpfs".equalsIgnoreCase(store.type()) || "ramfs".equalsIgnoreCase(store.type())) {
+            throw new IOException("Select a disk-backed spill directory");
+        }
+        if (store.getUsableSpace() < 2L * SLAB_SIZE) throw new IOException("Low spill disk space");
         boolean posix = Files.getFileAttributeView(base, PosixFileAttributeView.class) != null;
-        Path path = Files.createTempFile(base, "marrow-cold-", ".mmap");
+        Path path = base.resolve("marrow-cold-" + UUID.randomUUID() + ".mmap");
+        Set<OpenOption> options = Set.of(StandardOpenOption.CREATE_NEW, StandardOpenOption.READ,
+            StandardOpenOption.WRITE, StandardOpenOption.DELETE_ON_CLOSE, LinkOption.NOFOLLOW_LINKS);
+        // DELETE_ON_CLOSE unlinks immediately on the Unix provider. Never reopen the name.
+        FileChannel channel = posix
+            ? FileChannel.open(path, options, PosixFilePermissions.asFileAttribute(
+                PosixFilePermissions.fromString("rw-------")))
+            : FileChannel.open(path, options);
         Arena arena = Arena.ofShared();
-        // The mapping outlives the channel. Close it immediately to bound descriptor use.
-        try (FileChannel channel = posix
-                ? FileChannel.open(path, StandardOpenOption.READ, StandardOpenOption.WRITE)
-                : FileChannel.open(path, StandardOpenOption.READ, StandardOpenOption.WRITE,
-                    StandardOpenOption.DELETE_ON_CLOSE)) {
-            if (posix) Files.delete(path);
-            return new MappedSlab(arena, channel.map(FileChannel.MapMode.READ_WRITE, 0, SLAB_SIZE, arena));
+        try {
+            // Reserve address space only. Append through the channel before any mapped read.
+            if (channel.write(ByteBuffer.allocate(1), SLAB_SIZE - 1L) != 1) {
+                throw new IOException("Cannot extend spill slab");
+            }
+            return new MappedSlab(this, channel, arena,
+                channel.map(FileChannel.MapMode.READ_ONLY, 0, SLAB_SIZE, arena));
         } catch (IOException | RuntimeException | Error failure) {
             arena.close();
             try {
-                Files.deleteIfExists(path);
+                channel.close();
             } catch (IOException cleanup) {
                 failure.addSuppressed(cleanup);
             }

@@ -25,19 +25,20 @@ import net.minecraft.world.level.material.Fluids;
 
 /** Spills section arrays on the owning thread. Readers share a single fault per handle. */
 public final class ColdChunkStore {
+    private static final Object UNLOADED = new Object();
     private static final Map<Level, ColdSectionCodec.DimStrategies> LEVEL_STRATEGIES =
         new WeakHashMap<>();
 
     private record ColdSpillHandle(
         ColdSectionCodec.DimStrategies dim, MmapColdArena.SlabSlice slice,
-        int rawLen, byte compressedFlag, byte sectionCount, long nonAirMask, long nonFluidMask
+        long digest, int rawLen, byte compressedFlag, byte sectionCount, long nonAirMask, long nonFluidMask
     ) {}
 
     private ColdChunkStore() {}
 
     /** Returns {@code true} when {@code chunk} currently has its sections spilled to mmap. */
     static boolean isSpilled(ChunkAccess chunk) {
-        return chunk instanceof ColdChunkBridge cb && cb.marrow$getColdSpill() != null;
+        return chunk instanceof ColdChunkBridge cb && cb.marrow$getColdSpill() instanceof ColdSpillHandle;
     }
 
     /**
@@ -48,7 +49,8 @@ public final class ColdChunkStore {
      * {@code ServerLevel}) or render thread (for {@code ClientLevel}).
      */
     static boolean spillChunk(LevelChunk chunk, boolean isServer) {
-        if (!WorldgenAccelState.isColdSpillEnabled() || !(chunk instanceof ColdLevelBridge)
+        if (!WorldgenAccelState.isColdSpillEnabled() || chunk == null || chunk.getClass() != LevelChunk.class
+                || !(chunk instanceof ColdLevelBridge)
                 || !(chunk instanceof ColdChunkBridge cb) || chunk.isEmpty()) {
             return false;
         }
@@ -71,13 +73,14 @@ public final class ColdChunkStore {
         if (encoded == null) {
             return false;
         }
-        MmapColdArena.SlabSlice slice = MmapColdArena.INSTANCE.write(encoded.payload(), encoded.storedLen());
+        MmapColdArena.SlabSlice slice = MmapColdArena.INSTANCE.write(encoded.payload(), encoded.storedLen(), isServer);
         if (slice == null) {
             return false;
         }
         ColdSpillHandle handle = new ColdSpillHandle(
             dim,
             slice,
+            encoded.digest(),
             encoded.rawLen(),
             encoded.compressedFlag(),
             encoded.sectionCount(),
@@ -101,6 +104,17 @@ public final class ColdChunkStore {
         return true;
     }
 
+    /** Both level unload tails run after the server has taken any required save snapshot. */
+    public static void onUnload(LevelChunk chunk) {
+        if (chunk instanceof ColdChunkBridge cb && cb.marrow$getColdSpill() instanceof ColdSpillHandle handle) {
+            synchronized (handle) {
+                if (cb.marrow$getColdSpill() != handle) return;
+                cb.marrow$setColdSpill(UNLOADED);
+                handle.slice.release();
+            }
+        }
+    }
+
     /**
      * Linearizable transparent fault-in invoked whenever code accesses {@code ChunkAccess.sections}
      * on a spilled chunk. Safe to call concurrently from any thread.
@@ -111,20 +125,27 @@ public final class ColdChunkStore {
 
     private static LevelChunkSection[] sections(ChunkAccess chunk, boolean snapshot) {
         ColdChunkBridge cb = (ColdChunkBridge) chunk;
+        int missing = 0;
         while (true) {
             LevelChunkSection[] sections = (LevelChunkSection[]) cb.marrow$getSectionsRaw();
             if (sections != null) return sections;
-            if (!(cb.marrow$getColdSpill() instanceof ColdSpillHandle handle)) {
-                // A fault published sections and cleared the handle between our two reads.
+            Object current = cb.marrow$getColdSpill();
+            if (current == UNLOADED) throw new IllegalStateException("Read after cold chunk unload");
+            if (!(current instanceof ColdSpillHandle handle)) {
+                // A fault can publish sections and clear the handle between our two reads.
+                if (++missing > 16) throw new IllegalStateException("Missing chunk sections and spill handle");
+                Thread.onSpinWait();
                 continue;
             }
+            missing = 0;
             synchronized (handle) {
                 sections = (LevelChunkSection[]) cb.marrow$getSectionsRaw();
                 if (sections != null) return sections;
                 // A completed fault and a new spill may have replaced this handle.
                 if (cb.marrow$getColdSpill() != handle) continue;
                 long start = WorldgenAccelState.STATS ? System.nanoTime() : 0L;
-                sections = ColdSectionCodec.decode(handle.slice, handle.rawLen, handle.compressedFlag, handle.dim);
+                sections = ColdSectionCodec.decode(handle.slice, handle.digest, handle.rawLen,
+                    handle.compressedFlag, handle.dim);
                 if (snapshot) {
                     if (WorldgenAccelState.STATS) WorldgenAccelState.coldSaveSnapshots.increment();
                     return sections;
@@ -155,7 +176,7 @@ public final class ColdChunkStore {
         if (chunk == null || !(chunk instanceof ColdChunkBridge cb)) {
             return false;
         }
-        if (cb.marrow$getColdSpill() == null) {
+        if (!(cb.marrow$getColdSpill() instanceof ColdSpillHandle)) {
             return false;
         }
         faultIn(chunk);
@@ -300,11 +321,24 @@ public final class ColdChunkStore {
             return null;
         }
         Object[] fd = new Object[4];
-        spb.marrow$readFullData(fd);
-        Strategy<BlockState> blockStrategy = (Strategy<BlockState>) fd[0];
-        fd[0] = fd[1] = fd[2] = fd[3] = null;
-        bpb.marrow$readFullData(fd);
-        Strategy<Holder<Biome>> biomeStrategy = (Strategy<Holder<Biome>>) fd[0];
+        Strategy<BlockState> blockStrategy;
+        Strategy<Holder<Biome>> biomeStrategy;
+        var states = sample.getStates();
+        if (!(sample.getBiomes() instanceof net.minecraft.world.level.chunk.PalettedContainer<?> biomes)) return null;
+        states.acquire();
+        try {
+            spb.marrow$readFullData(fd);
+            blockStrategy = (Strategy<BlockState>) fd[0];
+        } finally {
+            states.release();
+        }
+        biomes.acquire();
+        try {
+            bpb.marrow$readFullData(fd);
+            biomeStrategy = (Strategy<Holder<Biome>>) fd[0];
+        } finally {
+            biomes.release();
+        }
         if (blockStrategy == null || biomeStrategy == null) {
             return null;
         }

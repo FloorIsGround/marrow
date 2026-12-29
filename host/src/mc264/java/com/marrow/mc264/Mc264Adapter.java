@@ -1417,6 +1417,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         runtime.setRedstoneWireResetHook(Mc264RedstoneWire::reset);
         runtime.installIntoBridge();
         syncHostPerfAccel();
+        if (WorldgenAccelState.FORCE_COLD_SPILL) {
+            MmapColdArena.INSTANCE.configure(runtime.gameDir(), runtime.diagnostics());
+        }
         active = this;
     }
 
@@ -1584,6 +1587,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     @Override
     public void uninstall() {
+        DormantChunkCompression.clearServerIfPending();
+        DormantChunkCompression.clearClientIfPending();
+        if (WorldgenAccelState.FORCE_COLD_SPILL) MmapColdArena.INSTANCE.configure(null, null);
         lastSyncedHostAccelMask = -1;
         LightAccelState.syncFromVessel(false);
         WorldgenAccelState.syncFromVessel(false);
@@ -11714,6 +11720,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
      * flushes and clears any active remote-server or leftover {@code world_dir}.
      */
     public static void onClientDisconnect(Minecraft mc) {
+        DormantChunkCompression.clearClientIfPending();
         Mc264Adapter ad = active;
         if (ad == null) {
             return;
@@ -14843,6 +14850,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     }
 
     public static void onClientChunkUnloaded(ClientLevel level, LevelChunk chunk) {
+        ColdChunkStore.onUnload(chunk);
         Mc264Adapter ad = active;
         if (ad == null || level == null || chunk == null || chunk.isEmpty()) {
             return;
@@ -16924,6 +16932,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad == null || (srv != null && ad.server != null && ad.server != srv)) {
             return;
         }
+        DormantChunkCompression.clearServerIfPending();
         if (!ad.deferredChunkGen.isEmpty()) {
             ad.runtime.diagnostics().warn(
                 "CHUNK_GEN_DROPPED",

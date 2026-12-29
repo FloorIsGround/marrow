@@ -527,6 +527,12 @@ public final class Mc264WorldgenAdditionsTest {
                 Strategy.createForNoiseBiomes(registry.asHolderIdMap()), null, biomes, null);
             set(chunk.getLevel(), net.minecraft.world.level.Level.class, "palettedContainerFactory", factory);
             var bridge = (Mc264WorldgenAccelHooks.ColdChunkBridge) chunk;
+            try {
+                ColdChunkStore.faultIn(chunk);
+                throw new AssertionError("accepted a missing cold handle");
+            } catch (IllegalStateException expected) {
+                check(expected.getMessage().contains("Missing chunk sections"), "bounded missing handle");
+            }
             bridge.marrow$setSectionsRaw(original);
             var imposter = new ImposterProtoChunk(chunk);
             check(ColdChunkStore.spillChunk(chunk, true), "spill");
@@ -600,6 +606,22 @@ public final class Mc264WorldgenAdditionsTest {
             check(chunk.getSection(0).getBlockState(0, 0, 0) == stone, "disabled records still readable");
             check(!ColdChunkStore.spillChunk(chunk, true), "disabled store refuses new spills");
             PerfAccelConfig.resetFromSystemProperties();
+
+            check(ColdChunkStore.spillChunk(chunk, true), "spill before unload");
+            chunk.setLoaded(false);
+            compare(replacement, ColdChunkStore.sectionsSnapshotForSave(chunk));
+            check(ColdChunkStore.isSpilled(chunk), "still readable for save after setLoaded(false)");
+            ColdChunkStore.onUnload(chunk);
+            ColdChunkStore.onUnload(chunk);
+            check(MmapColdArena.INSTANCE.liveBytes.sum() == 0, "unload releases mapping once");
+            MmapColdArena.INSTANCE.seal(true);
+            check(MmapColdArena.INSTANCE.liveSlabs.sum() == 0, "unload drops last slab pin");
+            try {
+                chunk.getSections();
+                throw new AssertionError("accepted stale read");
+            } catch (IllegalStateException expected) {
+                check(expected.getMessage().contains("after cold chunk unload"), "reject stale read");
+            }
 
             var scan = new DormantChunkCompression.Prefetch();
             scan.move(7, -4, 13);
@@ -4113,6 +4135,46 @@ public final class Mc264WorldgenAdditionsTest {
                 throw new AssertionError("Oversized compressed length accepted");
             } catch (IllegalArgumentException expected) {
                 check(true, "invalid compressed buffer bounds");
+            }
+
+            var bounded = new MmapColdArena(2);
+            byte[] record = new byte[8];
+            var server = bounded.write(record, record.length, true);
+            var client = bounded.write(record, record.length, false);
+            check(server != null && client != null && bounded.liveSlabs.sum() == 2, "two independent writers");
+            bounded.seal(false);
+            check(bounded.write(record, record.length, false) == null, "pinned slab counts toward cap");
+            bounded.write(record, record.length, true).release();
+            client.release();
+            var fresh = bounded.write(record, record.length, false);
+            check(fresh != null, "released slab restores capacity");
+            long digest = Xxh64.hash(record, 0, record.length, 0);
+            for (boolean checksum : List.of(true, false)) {
+                try {
+                    ColdSectionCodec.decode(fresh, checksum ? digest ^ 1 : digest, record.length, (byte) 0, null);
+                    throw new AssertionError("accepted corrupt spill");
+                } catch (IllegalStateException expected) {
+                    check(expected.getMessage().contains(checksum ? "checksum" : "magic"), "reject corrupt record");
+                }
+            }
+            server.release();
+            fresh.release();
+            bounded.seal();
+            check(bounded.liveSlabs.sum() == 0 && bounded.liveBytes.sum() == 0, "independent writers closed");
+            var scratch = new ColdSectionCodec.CodecScratch();
+            for (int bad : new int[]{-1, Integer.MAX_VALUE}) {
+                try {
+                    scratch.ensureRaw(bad);
+                    throw new AssertionError("unbounded raw buffer");
+                } catch (IllegalArgumentException expected) {
+                    check(true, "raw buffer bound");
+                }
+                try {
+                    scratch.ensureComp(bad);
+                    throw new AssertionError("unbounded compressed buffer");
+                } catch (IllegalArgumentException expected) {
+                    check(true, "compressed buffer bound");
+                }
             }
 
             var arena = MmapColdArena.INSTANCE;

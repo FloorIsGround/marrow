@@ -210,6 +210,7 @@ public final class HostCoreIntegrationTest {
         props.setProperty("marrow.accel.worldgen.cold_spill", "true");
         props.setProperty("marrow.accel.worldgen.cold_spill.unload", "true");
         props.setProperty("marrow.accel.worldgen.cold_spill.dir", "spill");
+        props.setProperty("marrow.accel.worldgen.cold_spill.max_slabs", "8");
         props.setProperty("marrow.accel.features", "true");
         props.setProperty("marrow.accel.features.parallel", "true");
         props.setProperty("marrow.accel.net_sync", "true");
@@ -261,7 +262,7 @@ public final class HostCoreIntegrationTest {
             "marrow.accel.lightPollMaxBurst does not warn IGNORED_PROPERTY");
         check(!backend.configs.containsKey("accel.worldgen"), "marrow.accel.worldgen stays host-only");
         check(!errText.contains("marrow.accel.worldgen"), "marrow.accel.worldgen does not warn IGNORED_PROPERTY");
-        for (String suffix : java.util.List.of("", ".unload", ".dir")) {
+        for (String suffix : java.util.List.of("", ".unload", ".dir", ".max_slabs")) {
             String key = "accel.worldgen.cold_spill" + suffix;
             check(!backend.configs.containsKey(key), key + " stays host-only");
             check(!errText.contains("marrow." + key), key + " is recognized");

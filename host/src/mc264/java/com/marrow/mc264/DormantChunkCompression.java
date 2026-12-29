@@ -60,7 +60,7 @@ final class DormantChunkCompression {
     private static final WeakHashMap<ServerLevel, PendingRing> SERVER_RINGS = new WeakHashMap<>();
     private static final WeakHashMap<ServerPlayer, Prefetch> SERVER_PREFETCH = new WeakHashMap<>();
     private static volatile boolean serverHasPending;
-    private static boolean serverSpillActive;
+    private static volatile boolean serverSpillActive;
     private static long serverTick;
 
     // Only the render thread drains the requeue buffer or changes the active level.
@@ -156,7 +156,7 @@ final class DormantChunkCompression {
     private static synchronized void clearServerRings() {
         SERVER_RINGS.clear();
         SERVER_PREFETCH.clear();
-        if (serverSpillActive) MmapColdArena.INSTANCE.seal();
+        if (serverSpillActive) MmapColdArena.INSTANCE.seal(true);
         serverSpillActive = false;
         serverHasPending = false;
     }
@@ -164,7 +164,7 @@ final class DormantChunkCompression {
     static void clearClientIfPending() {
         if (clientHasPending || activeClientLevel.get() != null || CLIENT_PREFETCH.initialized) {
             resetClient(null);
-            if (WorldgenAccelState.FORCE_COLD_SPILL) MmapColdArena.INSTANCE.seal();
+            if (WorldgenAccelState.FORCE_COLD_SPILL) MmapColdArena.INSTANCE.seal(false);
         }
     }
 
@@ -361,7 +361,9 @@ final class DormantChunkCompression {
             resetClient(level);
         }
         CLIENT_RING.enqueue(pos.pack(), clientTick + CLIENT_GRACE_TICKS);
-        clientHasPending = true;
+        synchronized (CLIENT_REQUEUE) {
+            clientHasPending = true;
+        }
     }
 
     static void onClientTick(Level level, int camCx, int camCz, boolean hasCam) {
@@ -387,7 +389,7 @@ final class DormantChunkCompression {
             CLIENT_PREFETCH.run(src, CLIENT_PREFETCH_RADIUS, System.nanoTime() + PREFETCH_BUDGET_NS);
         }
         if (CLIENT_RING.isEmpty()) {
-            clientHasPending = false;
+            updateClientPending();
             return;
         }
 
@@ -431,7 +433,13 @@ final class DormantChunkCompression {
                 break;
             }
         }
-        clientHasPending = !CLIENT_RING.isEmpty();
+        updateClientPending();
+    }
+
+    private static void updateClientPending() {
+        synchronized (CLIENT_REQUEUE) {
+            clientHasPending = !CLIENT_RING.isEmpty() || !CLIENT_REQUEUE.isEmpty();
+        }
     }
 
     private static boolean hasAllFourNeighbors(ChunkSource src, int cx, int cz) {

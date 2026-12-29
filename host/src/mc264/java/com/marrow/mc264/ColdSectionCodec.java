@@ -2,6 +2,7 @@ package com.marrow.mc264;
 
 import com.marrow.hostcore.Mc264WorldgenAccelHooks.ColdContainerBridge;
 import com.marrow.hostcore.Mc264WorldgenAccelHooks.SectionBridge;
+import com.marrow.hostcore.Xxh64;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
@@ -33,6 +34,7 @@ import net.minecraft.world.level.chunk.Strategy;
  */
 final class ColdSectionCodec {
 
+    private static final int MAGIC = 0x32444c43; // CLD2, little endian
     private static final byte VERSION = 1;
     private static final byte SEC_TAG_EMPTY_UNIFORM = 0;
     private static final byte SEC_TAG_GENERAL = 1;
@@ -51,7 +53,18 @@ final class ColdSectionCodec {
         final short[] counts = new short[4];
         long[] longScratch = new long[512];
 
+        private static void checkSize(int length) {
+            if (length < 0 || length > MmapColdArena.MAX_RECORD_BYTES) {
+                throw new IllegalArgumentException("Cold buffer exceeds record limit");
+            }
+        }
+
+        void trim() {
+            if (rawBuf.length > 262_144 || compBuf.length > 262_144) TL_SCRATCH.remove();
+        }
+
         byte[] ensureRaw(int minLen) {
+            checkSize(minLen);
             if (rawBuf.length < minLen) {
                 int cap = rawBuf.length;
                 while (cap < minLen) {
@@ -63,6 +76,7 @@ final class ColdSectionCodec {
         }
 
         byte[] ensureComp(int minLen) {
+            checkSize(minLen);
             if (compBuf.length < minLen) {
                 int cap = compBuf.length;
                 while (cap < minLen) {
@@ -74,6 +88,7 @@ final class ColdSectionCodec {
         }
 
         long[] ensureLongs(int minLongs) {
+            if (minLongs < 0 || minLongs > 4096) throw new IllegalArgumentException("Cold word count");
             if (longScratch.length < minLongs) {
                 longScratch = new long[minLongs];
             }
@@ -92,7 +107,11 @@ final class ColdSectionCodec {
     record EncodedChunk(
         byte[] payload, int storedLen, int rawLen, byte compressedFlag,
         byte sectionCount, long nonAirMask, long nonFluidMask
-    ) {}
+    ) {
+        long digest() {
+            return Xxh64.hash(payload, 0, storedLen, 0);
+        }
+    }
 
     private ColdSectionCodec() {}
 
@@ -109,8 +128,18 @@ final class ColdSectionCodec {
             return null;
         }
         CodecScratch sc = TL_SCRATCH.get();
-        int pos = 0;
+        try {
+            return encode(sections, dim, sc);
+        } finally {
+            sc.trim();
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static EncodedChunk encode(LevelChunkSection[] sections, DimStrategies dim, CodecScratch sc) {
         byte[] out = sc.ensureRaw(4096);
+        ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN).putInt(MAGIC);
+        int pos = Integer.BYTES;
         out[pos++] = VERSION;
         out[pos++] = (byte) sections.length;
 
@@ -126,75 +155,87 @@ final class ColdSectionCodec {
             }
             PalettedContainer<BlockState> states = sec.getStates();
             PalettedContainerRO<Holder<Biome>> biomesRo = sec.getBiomes();
-            if (!(states instanceof ColdContainerBridge spb) || !(biomesRo instanceof ColdContainerBridge bpb)) {
+            if (!(states instanceof ColdContainerBridge spb) || !(biomesRo instanceof ColdContainerBridge bpb)
+                    || !(biomesRo instanceof PalettedContainer<?> biomes)) {
                 return null;
             }
-            sb.marrow$readCounts(counts);
-            short nonEmpty = counts[0];
-            short fluid = counts[1];
-            short ticking = counts[2];
-            short tickingFluid = counts[3];
-            if (nonEmpty != 0) {
-                nonAirMask |= (1L << i);
-            }
-            if (fluid != 0) {
-                nonFluidMask |= (1L << i);
-            }
+            if (pos > MmapColdArena.MAX_RECORD_BYTES - 16) return null;
+            states.acquire();
+            try {
+                biomes.acquire();
+                try {
+                    sb.marrow$readCounts(counts);
+                    short nonEmpty = counts[0];
+                    short fluid = counts[1];
+                    short ticking = counts[2];
+                    short tickingFluid = counts[3];
+                    if (nonEmpty != 0) {
+                        nonAirMask |= (1L << i);
+                    }
+                    if (fluid != 0) {
+                        nonFluidMask |= (1L << i);
+                    }
 
-            // Read states metadata.
-            spb.marrow$readFullData(fd);
-            Object sStrat = fd[0];
-            Configuration sCfg = (Configuration) fd[1];
-            Palette<BlockState> sPal = (Palette<BlockState>) fd[2];
-            BitStorage sSto = (BitStorage) fd[3];
-            fd[0] = fd[1] = fd[2] = fd[3] = null;
-            if (sStrat != dim.blockStrategy || sCfg == null || sPal == null || sSto == null) {
-                return null;
-            }
+                    // Read states metadata.
+                    spb.marrow$readFullData(fd);
+                    Object sStrat = fd[0];
+                    Configuration sCfg = (Configuration) fd[1];
+                    Palette<BlockState> sPal = (Palette<BlockState>) fd[2];
+                    BitStorage sSto = (BitStorage) fd[3];
+                    fd[0] = fd[1] = fd[2] = fd[3] = null;
+                    if (sStrat != dim.blockStrategy || sCfg == null || sPal == null || sSto == null) {
+                        return null;
+                    }
 
-            // Read biomes metadata.
-            bpb.marrow$readFullData(fd);
-            Object bStrat = fd[0];
-            Configuration bCfg = (Configuration) fd[1];
-            Palette<Holder<Biome>> bPal = (Palette<Holder<Biome>>) fd[2];
-            BitStorage bSto = (BitStorage) fd[3];
-            fd[0] = fd[1] = fd[2] = fd[3] = null;
-            if (bStrat != dim.biomeStrategy || bCfg == null || bPal == null || bSto == null) {
-                return null;
-            }
+                    // Read biomes metadata.
+                    bpb.marrow$readFullData(fd);
+                    Object bStrat = fd[0];
+                    Configuration bCfg = (Configuration) fd[1];
+                    Palette<Holder<Biome>> bPal = (Palette<Holder<Biome>>) fd[2];
+                    BitStorage bSto = (BitStorage) fd[3];
+                    fd[0] = fd[1] = fd[2] = fd[3] = null;
+                    if (bStrat != dim.biomeStrategy || bCfg == null || bPal == null || bSto == null) {
+                        return null;
+                    }
 
-            // Fast path: empty uniform section (all 4 counts == 0 and both palettes SingleValuePalette).
-            if (nonEmpty == 0 && fluid == 0 && ticking == 0 && tickingFluid == 0
-                    && sCfg.bitsInMemory() == 0 && sPal instanceof SingleValuePalette
-                    && bCfg.bitsInMemory() == 0 && bPal instanceof SingleValuePalette) {
-                int sId = dim.blockStrategy.globalMap().getId(sPal.valueFor(0));
-                int bId = dim.biomeStrategy.globalMap().getId(bPal.valueFor(0));
-                if (sId < 0 || bId < 0) {
-                    return null;
+                    // Fast path: empty uniform section (all 4 counts == 0 and both palettes SingleValuePalette).
+                    if (nonEmpty == 0 && fluid == 0 && ticking == 0 && tickingFluid == 0
+                            && sCfg.bitsInMemory() == 0 && sPal instanceof SingleValuePalette
+                            && bCfg.bitsInMemory() == 0 && bPal instanceof SingleValuePalette) {
+                        int sId = dim.blockStrategy.globalMap().getId(sPal.valueFor(0));
+                        int bId = dim.biomeStrategy.globalMap().getId(bPal.valueFor(0));
+                        if (sId < 0 || bId < 0) {
+                            return null;
+                        }
+                        out = sc.ensureRaw(pos + 12);
+                        out[pos++] = SEC_TAG_EMPTY_UNIFORM;
+                        pos = writeVarInt(out, pos, sId);
+                        pos = writeVarInt(out, pos, bId);
+                        continue;
+                    }
+
+                    out = sc.ensureRaw(pos + 16);
+                    out[pos++] = SEC_TAG_GENERAL;
+                    pos = writeShortLE(out, pos, nonEmpty);
+                    pos = writeShortLE(out, pos, fluid);
+                    pos = writeShortLE(out, pos, ticking);
+                    pos = writeShortLE(out, pos, tickingFluid);
+
+                    pos = writeContainer(sc, pos, dim.blockStrategy, sCfg, sPal, sSto);
+                    if (pos < 0) {
+                        return null;
+                    }
+                    pos = writeContainer(sc, pos, dim.biomeStrategy, bCfg, bPal, bSto);
+                    if (pos < 0) {
+                        return null;
+                    }
+                    out = sc.rawBuf;
+                } finally {
+                    biomes.release();
                 }
-                out = sc.ensureRaw(pos + 12);
-                out[pos++] = SEC_TAG_EMPTY_UNIFORM;
-                pos = writeVarInt(out, pos, sId);
-                pos = writeVarInt(out, pos, bId);
-                continue;
+            } finally {
+                states.release();
             }
-
-            out = sc.ensureRaw(pos + 16);
-            out[pos++] = SEC_TAG_GENERAL;
-            pos = writeShortLE(out, pos, nonEmpty);
-            pos = writeShortLE(out, pos, fluid);
-            pos = writeShortLE(out, pos, ticking);
-            pos = writeShortLE(out, pos, tickingFluid);
-
-            pos = writeContainer(sc, pos, dim.blockStrategy, sCfg, sPal, sSto);
-            if (pos < 0) {
-                return null;
-            }
-            pos = writeContainer(sc, pos, dim.biomeStrategy, bCfg, bPal, bSto);
-            if (pos < 0) {
-                return null;
-            }
-            out = sc.rawBuf;
         }
 
         if (pos > MmapColdArena.MAX_RECORD_BYTES) return null;
@@ -218,6 +259,7 @@ final class ColdSectionCodec {
         BitStorage storage
     ) {
         // Global palettes can use a different bit width on disk and in memory.
+        if (pos < 0 || pos > MmapColdArena.MAX_RECORD_BYTES - 16) return -1;
         int bits = cfg.bitsInStorage();
         IdMap<T> globalMap = strategy.globalMap();
         if (bits == 0 || storage instanceof ZeroBitStorage) {
@@ -241,6 +283,7 @@ final class ColdSectionCodec {
             rawLongs = words.length;
         } else if (storage instanceof CompressedBitStorage cbs) {
             rawLongs = cbs.rawLength();
+            if (rawLongs < 1 || rawLongs > strategy.entryCount()) return -1;
             words = sc.ensureLongs(rawLongs);
             cbs.readRawReadOnly(words);
         } else {
@@ -249,7 +292,10 @@ final class ColdSectionCodec {
 
         boolean global = palette instanceof GlobalPalette;
         int size = global ? 0 : palette.getSize();
-        byte[] out = sc.ensureRaw(pos + 16 + size * 5 + (rawLongs << 3));
+        long limit = pos + 16L + size * 5L + rawLongs * 8L;
+        if (size < 0 || size > strategy.entryCount() || rawLongs < 1 || rawLongs > strategy.entryCount()
+                || limit > MmapColdArena.MAX_RECORD_BYTES) return -1;
+        byte[] out = sc.ensureRaw((int) limit);
         out[pos++] = (byte) bits;
         out[pos++] = global ? PALETTE_GLOBAL : PALETTE_INDIRECT;
         if (!global) {
@@ -272,27 +318,32 @@ final class ColdSectionCodec {
      */
     static LevelChunkSection[] decode(
         MmapColdArena.SlabSlice slice,
+        long digest,
         int rawLen,
         byte compressedFlag,
         DimStrategies dim
     ) {
-        if (rawLen < 2 || rawLen > MmapColdArena.MAX_RECORD_BYTES
+        if (rawLen < Integer.BYTES + 2 || rawLen > MmapColdArena.MAX_RECORD_BYTES
                 || (compressedFlag == 0 ? slice.length != rawLen : compressedFlag != 1)) {
             throw new IllegalStateException("Invalid cold record length or flags");
         }
         CodecScratch sc = TL_SCRATCH.get();
-        byte[] raw;
-        if (compressedFlag == 1) {
-            byte[] comp = sc.ensureComp(slice.length);
-            slice.readInto(comp);
-            raw = sc.ensureRaw(rawLen);
-            Lz4BlockCodec.decompressBlock(comp, slice.length, raw, rawLen);
-        } else {
-            raw = sc.ensureRaw(rawLen);
-            slice.readInto(raw);
+        try {
+            byte[] raw = sc.ensureRaw(rawLen);
+            byte[] stored = compressedFlag == 1 ? sc.ensureComp(slice.length) : raw;
+            slice.readInto(stored);
+            if (Xxh64.hash(stored, 0, slice.length, 0) != digest) {
+                throw new IllegalStateException("Cold record checksum mismatch");
+            }
+            if (compressedFlag == 1) Lz4BlockCodec.decompressBlock(stored, slice.length, raw, rawLen);
+            return decodeRaw(ByteBuffer.wrap(raw, 0, rawLen).order(ByteOrder.LITTLE_ENDIAN), dim);
+        } finally {
+            sc.trim();
         }
+    }
 
-        ByteBuffer in = ByteBuffer.wrap(raw, 0, rawLen).order(ByteOrder.LITTLE_ENDIAN);
+    private static LevelChunkSection[] decodeRaw(ByteBuffer in, DimStrategies dim) {
+        if (in.getInt() != MAGIC) throw new IllegalStateException("Invalid cold record magic");
         byte version = in.get();
         if (version != VERSION) {
             throw new IllegalStateException("Unsupported ColdSectionCodec version: " + version);
