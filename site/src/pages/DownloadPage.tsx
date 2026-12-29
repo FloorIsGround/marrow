@@ -189,7 +189,7 @@ export function DownloadPage() {
           </div>
           {launcherOs === "mac" ? (
             <p className="dl-launcher-note">
-              macOS 15+, Apple Silicon (.app.zip). Unsigned preview: open via Privacy &amp; Security, or run:{" "}
+              macOS 15+, Apple Silicon (.dmg). Unsigned preview: open via Privacy &amp; Security, or run:{" "}
               <code>xattr -dr com.apple.quarantine /Applications/Marrow.app</code>
             </p>
           ) : null}
