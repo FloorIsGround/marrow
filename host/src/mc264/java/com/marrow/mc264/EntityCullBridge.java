@@ -1,8 +1,14 @@
 package com.marrow.mc264;
 
+import com.marrow.bridge.MarrowBufferBuilderAccess;
+import com.mojang.blaze3d.vertex.BufferBuilder;
+import com.mojang.blaze3d.vertex.DefaultVertexFormat;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.QuadInstance;
 import com.mojang.blaze3d.vertex.VertexConsumer;
+import com.mojang.blaze3d.vertex.VertexFormat;
+import com.mojang.blaze3d.vertex.VertexFormatElement;
+import com.mojang.renderpearl.api.GpuFormat;
 import it.unimi.dsi.fastutil.ints.Int2LongOpenHashMap;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
@@ -19,6 +25,7 @@ import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
+import java.util.RandomAccess;
 import java.util.Set;
 import java.util.SortedSet;
 import java.util.concurrent.atomic.AtomicLong;
@@ -70,6 +77,7 @@ import org.joml.Matrix4f;
 import org.joml.Quaternionf;
 import org.joml.Vector3f;
 import org.joml.Vector3fc;
+import org.lwjgl.system.MemoryUtil;
 
 /**
  * Generic, fail-open entity and block-entity visibility culling plus zero-allocation model
@@ -77,7 +85,8 @@ import org.joml.Vector3fc;
  *
  * <p>Disabled by default on bare Marrow. Enabled when a loaded mod subscribes to hook bit 42
  * (setting {@link #enabled}) or when {@code -Dmarrow.accel.force=true} is passed. Individual
- * sub-features can be ablated via {@code -Dmarrow.accel.disable=entity_cull,entity_dda,be_cull,fast_model}.
+ * sub-features can be ablated via
+ * {@code -Dmarrow.accel.disable=entity_cull,entity_dda,be_cull,fast_model,fast_entity_bulk}.
  */
 public final class EntityCullBridge {
     /** Canonical hook bit backing this bridge ({@code HOOK_ENTITY_CULL}). */
@@ -107,6 +116,9 @@ public final class EntityCullBridge {
     private static final int MAX_BATCH_CANDIDATES = 4096;
     private static final long DDA_CACHE_TTL_TICKS = 1L;
     private static final float INV_16 = 0.0625f;
+    static final int ENTITY_VERTEX_SIZE = 36;
+    private static final int MAX_BUFFER_BUILDER_VERTICES = 16777215;
+    private static final boolean IS_LITTLE_ENDIAN = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN;
 
     private static final boolean FORCE = Boolean.getBoolean("marrow.accel.force");
     private static final boolean STATS = Boolean.getBoolean("marrow.accel.stats");
@@ -118,6 +130,8 @@ public final class EntityCullBridge {
     private static volatile boolean disableEntityDda;
     private static volatile boolean disableBeCull;
     private static volatile boolean disableFastModel;
+    private static volatile boolean disableFastEntityBulk;
+    private static volatile int entityLayoutState; // 0 = unchecked, 1 = verified, -1 = incompatible
 
     /**
      * Optional native batch-cull callback invoked once per frame when registered at integration.
@@ -219,7 +233,12 @@ public final class EntityCullBridge {
     private static long beCulledFrustum;
     private static long beExtracted;
     private static long fastCubesCompiled;
+    private static long fastCubesBulk;
+    private static long fastPartsBulk;
     private static long fastQuadsEmitted;
+    private static long fastQuadsBulk;
+    private static long fastEntityVertsBulk;
+    private static long fastEntityBulkFallbacks;
     private static long fastTransforms;
     private static long fastShouldRender;
     private static long handleErrors;
@@ -308,6 +327,7 @@ public final class EntityCullBridge {
         disableEntityDda = hasToken(raw, "entity_dda");
         disableBeCull = hasToken(raw, "be_cull");
         disableFastModel = hasToken(raw, "fast_model");
+        disableFastEntityBulk = hasToken(raw, "fast_entity_bulk");
     }
 
     static boolean hasToken(String csv, String token) {
@@ -350,6 +370,61 @@ public final class EntityCullBridge {
     /** Returns {@code true} when zero-allocation model/quad compilation is active. */
     public static boolean isFastModelActive() {
         return isActive() && !disableFastModel;
+    }
+
+    /** Returns {@code true} when bulk direct-memory {@code DefaultVertexFormat.ENTITY} emission is active. */
+    public static boolean isFastEntityBulkActive() {
+        return isFastModelActive() && !disableFastEntityBulk;
+    }
+
+    /**
+     * Verifies once that the host is little-endian and {@link DefaultVertexFormat#ENTITY} matches
+     * the exact 36-byte layout emitted by {@code BufferBuilder.addVertex(11 args)}.
+     */
+    static boolean isEntityFastLayoutOk() {
+        int st = entityLayoutState;
+        if (st != 0) {
+            return st > 0;
+        }
+        boolean ok = false;
+        if (IS_LITTLE_ENDIAN) {
+            VertexFormat ef = DefaultVertexFormat.ENTITY;
+            if (ef != null && ef.getVertexSize() == ENTITY_VERTEX_SIZE) {
+                VertexFormatElement pos = ef.getElement("Position");
+                VertexFormatElement col = ef.getElement("Color");
+                VertexFormatElement uv0 = ef.getElement("UV0");
+                VertexFormatElement uv1 = ef.getElement("UV1");
+                VertexFormatElement uv2 = ef.getElement("UV2");
+                VertexFormatElement norm = ef.getElement("Normal");
+                ok = pos != null && pos.offset() == 0 && pos.format() == GpuFormat.RGB32_FLOAT
+                    && col != null && col.offset() == 12 && col.format() == GpuFormat.RGBA8_UNORM
+                    && uv0 != null && uv0.offset() == 16 && uv0.format() == GpuFormat.RG32_FLOAT
+                    && uv1 != null && uv1.offset() == 24 && uv1.format() == GpuFormat.RG16_SINT
+                    && uv2 != null && uv2.offset() == 28 && uv2.format() == GpuFormat.RG16_SINT
+                    && norm != null && norm.offset() == 32 && norm.format() == GpuFormat.RGBA8_SNORM;
+            }
+        }
+        entityLayoutState = ok ? 1 : -1;
+        return ok;
+    }
+
+    /**
+     * Converts packed ARGB to ABGR identically to {@link ARGB#toABGR(int)} without forcing
+     * {@code ARGB} class initialization on minimal test classpaths.
+     */
+    static int toAbgr(int color) {
+        return (color & 0xFF00FF00) | ((color & 0x00FF0000) >>> 16) | ((color & 0xFF) << 16);
+    }
+
+    /**
+     * Packs a face normal identically to {@code BufferBuilder.putNormals} ({@code normalIntValue}
+     * per component in bytes 0..2, deterministic zero padding in byte 3).
+     */
+    static int packNormal(float nx, float ny, float nz) {
+        int bx = ((int) (Math.clamp(nx, -1.0f, 1.0f) * 127.0f)) & 0xFF;
+        int by = ((int) (Math.clamp(ny, -1.0f, 1.0f) * 127.0f)) & 0xFF;
+        int bz = ((int) (Math.clamp(nz, -1.0f, 1.0f) * 127.0f)) & 0xFF;
+        return bx | (by << 8) | (bz << 16);
     }
 
     /** Registers or clears the optional native batch-cull callback. */
@@ -1504,8 +1579,101 @@ public final class EntityCullBridge {
     }
 
     /**
+     * Hooked at {@code ModelPart.compile} head (veto).
+     * Hoists matrix extraction and, for compatible {@link BufferBuilder} targets using
+     * {@link DefaultVertexFormat#ENTITY}, reserves all vertices across all plain cubes in the
+     * part in a single contiguous bulk reservation.
+     */
+    public static boolean compilePart(
+        List<ModelPart.Cube> cubes,
+        PoseStack.Pose pose,
+        VertexConsumer consumer,
+        int lightCoords,
+        int overlayCoords,
+        int color
+    ) {
+        if (!isFastModelActive() || cubes == null || pose == null || consumer == null) {
+            return false;
+        }
+        int cubeCount = cubes.size();
+        if (cubeCount == 0) {
+            return true;
+        }
+        if (cubeCount == 1) {
+            ModelPart.Cube cube = cubes.get(0);
+            if (cube == null || cube.getClass() != ModelPart.Cube.class) {
+                return false;
+            }
+            return compileCubeInternal(cube, pose, consumer, lightCoords, overlayCoords, color);
+        }
+        if (!(cubes instanceof RandomAccess)) {
+            return false;
+        }
+        boolean tryBulk = isFastEntityBulkActive();
+        if (tryBulk
+            && consumer.getClass() == BufferBuilder.class
+            && consumer instanceof MarrowBufferBuilderAccess acc
+            && isEntityFastLayoutOk()) {
+            long totalVertsLong = 0L;
+            for (int c = 0; c < cubeCount; c++) {
+                ModelPart.Cube cube = cubes.get(c);
+                if (cube == null || cube.getClass() != ModelPart.Cube.class) {
+                    return false;
+                }
+                ModelPart.Polygon[] polygons = cube.polygons;
+                if (polygons == null) {
+                    return false;
+                }
+                for (int i = 0, pn = polygons.length; i < pn; i++) {
+                    ModelPart.Polygon poly = polygons[i];
+                    if (poly == null) {
+                        return false;
+                    }
+                    ModelPart.Vertex[] verts = poly.vertices();
+                    if (verts == null) {
+                        return false;
+                    }
+                    totalVertsLong += verts.length;
+                }
+            }
+            if (totalVertsLong == 0L) {
+                fastCubesCompiled += cubeCount;
+                return true;
+            }
+            if (totalVertsLong <= MAX_BUFFER_BUILDER_VERTICES) {
+                long ptr = acc.marrow$reserveBulkVertices(
+                    DefaultVertexFormat.ENTITY, ENTITY_VERTEX_SIZE, (int) totalVertsLong);
+                if (ptr != 0L) {
+                    emitCubesDirect(ptr, cubes, cubeCount, pose, lightCoords, overlayCoords, color);
+                    fastCubesCompiled += cubeCount;
+                    fastCubesBulk += cubeCount;
+                    fastPartsBulk++;
+                    fastEntityVertsBulk += totalVertsLong;
+                    return true;
+                }
+            }
+            fastEntityBulkFallbacks++;
+        } else {
+            for (int c = 0; c < cubeCount; c++) {
+                ModelPart.Cube cube = cubes.get(c);
+                if (cube == null || cube.getClass() != ModelPart.Cube.class || cube.polygons == null) {
+                    return false;
+                }
+            }
+            if (tryBulk) {
+                fastEntityBulkFallbacks++;
+            }
+        }
+        emitCubesConsumer(cubes, cubeCount, pose, consumer, lightCoords, overlayCoords, color);
+        fastCubesCompiled += cubeCount;
+        return true;
+    }
+
+    /**
      * Hooked at {@code ModelPart$Cube.compile} head (veto).
-     * Replaces per-cube {@code new Vector3f()} and repeated JOML method calls with inline float math.
+     * Replaces per-cube {@code new Vector3f()} and repeated JOML method calls with inline float
+     * math, and emits 36-byte {@link DefaultVertexFormat#ENTITY} vertices via a single bulk native
+     * reservation when writing directly to {@link BufferBuilder}.
      */
     public static boolean compileCube(
         ModelPart.Cube cube,
@@ -1515,14 +1683,427 @@ public final class EntityCullBridge {
         int overlayCoords,
         int color
     ) {
-        if (!isFastModelActive()) {
+        if (!isFastModelActive() || cube == null || pose == null || consumer == null) {
             return false;
         }
+        return compileCubeInternal(cube, pose, consumer, lightCoords, overlayCoords, color);
+    }
+
+    private static boolean compileCubeInternal(
+        ModelPart.Cube cube,
+        PoseStack.Pose pose,
+        VertexConsumer consumer,
+        int lightCoords,
+        int overlayCoords,
+        int color
+    ) {
         ModelPart.Polygon[] polygons = cube.polygons;
+        if (polygons == null) {
+            return false;
+        }
         int polyCount = polygons.length;
         if (polyCount == 0) {
             return true;
         }
+        if (isFastEntityBulkActive()) {
+            if (consumer.getClass() == BufferBuilder.class
+                && consumer instanceof MarrowBufferBuilderAccess acc
+                && isEntityFastLayoutOk()) {
+                long totalVertsLong = 0L;
+                for (int i = 0; i < polyCount; i++) {
+                    ModelPart.Polygon poly = polygons[i];
+                    if (poly == null) {
+                        return false;
+                    }
+                    ModelPart.Vertex[] verts = poly.vertices();
+                    if (verts == null) {
+                        return false;
+                    }
+                    totalVertsLong += verts.length;
+                }
+                if (totalVertsLong == 0L) {
+                    fastCubesCompiled++;
+                    return true;
+                }
+                if (totalVertsLong <= MAX_BUFFER_BUILDER_VERTICES) {
+                    long ptr = acc.marrow$reserveBulkVertices(
+                        DefaultVertexFormat.ENTITY, ENTITY_VERTEX_SIZE, (int) totalVertsLong);
+                    if (ptr != 0L) {
+                        emitCubeDirect(ptr, polygons, polyCount, pose, lightCoords, overlayCoords, color);
+                        fastCubesCompiled++;
+                        fastCubesBulk++;
+                        fastEntityVertsBulk += totalVertsLong;
+                        return true;
+                    }
+                }
+            }
+            fastEntityBulkFallbacks++;
+        }
+        emitPolygonsConsumer(polygons, polyCount, pose, consumer, lightCoords, overlayCoords, color);
+        fastCubesCompiled++;
+        return true;
+    }
+
+    /**
+     * Test seam exercising the exact single-cube reservation + direct native writer against any
+     * {@link MarrowBufferBuilderAccess} (used by slim-CP parity tests where {@link BufferBuilder}
+     * cannot be instantiated).
+     */
+    static boolean tryCompileCubeBulk(
+        ModelPart.Cube cube,
+        PoseStack.Pose pose,
+        MarrowBufferBuilderAccess acc,
+        int lightCoords,
+        int overlayCoords,
+        int color
+    ) {
+        if (!isFastEntityBulkActive() || cube == null || pose == null || acc == null || !isEntityFastLayoutOk()) {
+            return false;
+        }
+        ModelPart.Polygon[] polygons = cube.polygons;
+        if (polygons == null) {
+            return false;
+        }
+        int polyCount = polygons.length;
+        if (polyCount == 0) {
+            return true;
+        }
+        long totalVertsLong = 0L;
+        for (int i = 0; i < polyCount; i++) {
+            ModelPart.Polygon poly = polygons[i];
+            if (poly == null || poly.vertices() == null) {
+                return false;
+            }
+            totalVertsLong += poly.vertices().length;
+        }
+        if (totalVertsLong == 0L) {
+            fastCubesCompiled++;
+            return true;
+        }
+        if (totalVertsLong > MAX_BUFFER_BUILDER_VERTICES) {
+            fastEntityBulkFallbacks++;
+            return false;
+        }
+        long ptr = acc.marrow$reserveBulkVertices(
+            DefaultVertexFormat.ENTITY, ENTITY_VERTEX_SIZE, (int) totalVertsLong);
+        if (ptr == 0L) {
+            fastEntityBulkFallbacks++;
+            return false;
+        }
+        emitCubeDirect(ptr, polygons, polyCount, pose, lightCoords, overlayCoords, color);
+        fastCubesCompiled++;
+        fastCubesBulk++;
+        fastEntityVertsBulk += totalVertsLong;
+        return true;
+    }
+
+    /**
+     * Test seam exercising the exact multi-cube part reservation + direct native writer against
+     * any {@link MarrowBufferBuilderAccess}.
+     */
+    static boolean tryCompilePartBulk(
+        List<ModelPart.Cube> cubes,
+        PoseStack.Pose pose,
+        MarrowBufferBuilderAccess acc,
+        int lightCoords,
+        int overlayCoords,
+        int color
+    ) {
+        if (!isFastEntityBulkActive() || cubes == null || pose == null || acc == null || !isEntityFastLayoutOk()) {
+            return false;
+        }
+        int cubeCount = cubes.size();
+        if (cubeCount == 0) {
+            return true;
+        }
+        if (cubeCount == 1) {
+            ModelPart.Cube cube = cubes.get(0);
+            if (cube == null || cube.getClass() != ModelPart.Cube.class) {
+                return false;
+            }
+            return tryCompileCubeBulk(cube, pose, acc, lightCoords, overlayCoords, color);
+        }
+        if (!(cubes instanceof RandomAccess)) {
+            return false;
+        }
+        long totalVertsLong = 0L;
+        for (int c = 0; c < cubeCount; c++) {
+            ModelPart.Cube cube = cubes.get(c);
+            if (cube == null || cube.getClass() != ModelPart.Cube.class || cube.polygons == null) {
+                return false;
+            }
+            ModelPart.Polygon[] polygons = cube.polygons;
+            for (int i = 0, pn = polygons.length; i < pn; i++) {
+                ModelPart.Polygon poly = polygons[i];
+                if (poly == null || poly.vertices() == null) {
+                    return false;
+                }
+                totalVertsLong += poly.vertices().length;
+            }
+        }
+        if (totalVertsLong == 0L) {
+            fastCubesCompiled += cubeCount;
+            return true;
+        }
+        if (totalVertsLong > MAX_BUFFER_BUILDER_VERTICES) {
+            fastEntityBulkFallbacks++;
+            return false;
+        }
+        long ptr = acc.marrow$reserveBulkVertices(
+            DefaultVertexFormat.ENTITY, ENTITY_VERTEX_SIZE, (int) totalVertsLong);
+        if (ptr == 0L) {
+            fastEntityBulkFallbacks++;
+            return false;
+        }
+        emitCubesDirect(ptr, cubes, cubeCount, pose, lightCoords, overlayCoords, color);
+        fastCubesCompiled += cubeCount;
+        fastCubesBulk += cubeCount;
+        fastPartsBulk++;
+        fastEntityVertsBulk += totalVertsLong;
+        return true;
+    }
+
+    private static void emitCubeDirect(
+        long ptr,
+        ModelPart.Polygon[] polygons,
+        int polyCount,
+        PoseStack.Pose pose,
+        int lightCoords,
+        int overlayCoords,
+        int color
+    ) {
+        Matrix4f m = pose.pose();
+        float m00 = m.m00();
+        float m01 = m.m01();
+        float m02 = m.m02();
+        float m10 = m.m10();
+        float m11 = m.m11();
+        float m12 = m.m12();
+        float m20 = m.m20();
+        float m21 = m.m21();
+        float m22 = m.m22();
+        float m30 = m.m30();
+        float m31 = m.m31();
+        float m32 = m.m32();
+
+        Matrix3f nm = pose.normal();
+        float n00 = nm.m00();
+        float n01 = nm.m01();
+        float n02 = nm.m02();
+        float n10 = nm.m10();
+        float n11 = nm.m11();
+        float n12 = nm.m12();
+        float n20 = nm.m20();
+        float n21 = nm.m21();
+        float n22 = nm.m22();
+        boolean trusted = VH_POSE_TRUSTED_NORMALS != null && (boolean) VH_POSE_TRUSTED_NORMALS.get(pose);
+        int abgr = toAbgr(color);
+        long overlayLight = (overlayCoords & 0xFFFFFFFFL) | ((long) lightCoords << 32);
+
+        for (int i = 0; i < polyCount; i++) {
+            ModelPart.Polygon poly = polygons[i];
+            ModelPart.Vertex[] verts = poly.vertices();
+            int vCount = verts.length;
+            if (vCount == 0) {
+                continue;
+            }
+            Vector3fc pn = poly.normal();
+            float pnx = pn.x();
+            float pny = pn.y();
+            float pnz = pn.z();
+            float nx = org.joml.Math.fma(n00, pnx, org.joml.Math.fma(n10, pny, n20 * pnz));
+            float ny = org.joml.Math.fma(n01, pnx, org.joml.Math.fma(n11, pny, n21 * pnz));
+            float nz = org.joml.Math.fma(n02, pnx, org.joml.Math.fma(n12, pny, n22 * pnz));
+            if (!trusted) {
+                float invLen = 1.0f / (float) Math.sqrt(org.joml.Math.fma(nx, nx, org.joml.Math.fma(ny, ny, nz * nz)));
+                nx *= invLen;
+                ny *= invLen;
+                nz *= invLen;
+            }
+            int packedNormal = packNormal(nx, ny, nz);
+            for (int j = 0; j < vCount; j++) {
+                ModelPart.Vertex v = verts[j];
+                float vx = v.x() * INV_16;
+                float vy = v.y() * INV_16;
+                float vz = v.z() * INV_16;
+                float rx = org.joml.Math.fma(m00, vx, org.joml.Math.fma(m10, vy, org.joml.Math.fma(m20, vz, m30)));
+                float ry = org.joml.Math.fma(m01, vx, org.joml.Math.fma(m11, vy, org.joml.Math.fma(m21, vz, m31)));
+                float rz = org.joml.Math.fma(m02, vx, org.joml.Math.fma(m12, vy, org.joml.Math.fma(m22, vz, m32)));
+                MemoryUtil.memPutFloatUnaligned(ptr, rx);
+                MemoryUtil.memPutFloatUnaligned(ptr + 4L, ry);
+                MemoryUtil.memPutFloatUnaligned(ptr + 8L, rz);
+                MemoryUtil.memPutIntUnaligned(ptr + 12L, abgr);
+                MemoryUtil.memPutFloatUnaligned(ptr + 16L, v.u());
+                MemoryUtil.memPutFloatUnaligned(ptr + 20L, v.v());
+                MemoryUtil.memPutLongUnaligned(ptr + 24L, overlayLight);
+                MemoryUtil.memPutIntUnaligned(ptr + 32L, packedNormal);
+                ptr += ENTITY_VERTEX_SIZE;
+            }
+        }
+    }
+
+    private static void emitCubesDirect(
+        long ptr,
+        List<ModelPart.Cube> cubes,
+        int cubeCount,
+        PoseStack.Pose pose,
+        int lightCoords,
+        int overlayCoords,
+        int color
+    ) {
+        Matrix4f m = pose.pose();
+        float m00 = m.m00();
+        float m01 = m.m01();
+        float m02 = m.m02();
+        float m10 = m.m10();
+        float m11 = m.m11();
+        float m12 = m.m12();
+        float m20 = m.m20();
+        float m21 = m.m21();
+        float m22 = m.m22();
+        float m30 = m.m30();
+        float m31 = m.m31();
+        float m32 = m.m32();
+
+        Matrix3f nm = pose.normal();
+        float n00 = nm.m00();
+        float n01 = nm.m01();
+        float n02 = nm.m02();
+        float n10 = nm.m10();
+        float n11 = nm.m11();
+        float n12 = nm.m12();
+        float n20 = nm.m20();
+        float n21 = nm.m21();
+        float n22 = nm.m22();
+        boolean trusted = VH_POSE_TRUSTED_NORMALS != null && (boolean) VH_POSE_TRUSTED_NORMALS.get(pose);
+        int abgr = toAbgr(color);
+        long overlayLight = (overlayCoords & 0xFFFFFFFFL) | ((long) lightCoords << 32);
+
+        for (int c = 0; c < cubeCount; c++) {
+            ModelPart.Polygon[] polygons = cubes.get(c).polygons;
+            for (int i = 0, polyCount = polygons.length; i < polyCount; i++) {
+                ModelPart.Polygon poly = polygons[i];
+                ModelPart.Vertex[] verts = poly.vertices();
+                int vCount = verts.length;
+                if (vCount == 0) {
+                    continue;
+                }
+                Vector3fc pn = poly.normal();
+                float pnx = pn.x();
+                float pny = pn.y();
+                float pnz = pn.z();
+                float nx = org.joml.Math.fma(n00, pnx, org.joml.Math.fma(n10, pny, n20 * pnz));
+                float ny = org.joml.Math.fma(n01, pnx, org.joml.Math.fma(n11, pny, n21 * pnz));
+                float nz = org.joml.Math.fma(n02, pnx, org.joml.Math.fma(n12, pny, n22 * pnz));
+                if (!trusted) {
+                    float invLen = 1.0f / (float) Math.sqrt(org.joml.Math.fma(nx, nx, org.joml.Math.fma(ny, ny, nz * nz)));
+                    nx *= invLen;
+                    ny *= invLen;
+                    nz *= invLen;
+                }
+                int packedNormal = packNormal(nx, ny, nz);
+                for (int j = 0; j < vCount; j++) {
+                    ModelPart.Vertex v = verts[j];
+                    float vx = v.x() * INV_16;
+                    float vy = v.y() * INV_16;
+                    float vz = v.z() * INV_16;
+                    float rx = org.joml.Math.fma(m00, vx, org.joml.Math.fma(m10, vy, org.joml.Math.fma(m20, vz, m30)));
+                    float ry = org.joml.Math.fma(m01, vx, org.joml.Math.fma(m11, vy, org.joml.Math.fma(m21, vz, m31)));
+                    float rz = org.joml.Math.fma(m02, vx, org.joml.Math.fma(m12, vy, org.joml.Math.fma(m22, vz, m32)));
+                    MemoryUtil.memPutFloatUnaligned(ptr, rx);
+                    MemoryUtil.memPutFloatUnaligned(ptr + 4L, ry);
+                    MemoryUtil.memPutFloatUnaligned(ptr + 8L, rz);
+                    MemoryUtil.memPutIntUnaligned(ptr + 12L, abgr);
+                    MemoryUtil.memPutFloatUnaligned(ptr + 16L, v.u());
+                    MemoryUtil.memPutFloatUnaligned(ptr + 20L, v.v());
+                    MemoryUtil.memPutLongUnaligned(ptr + 24L, overlayLight);
+                    MemoryUtil.memPutIntUnaligned(ptr + 32L, packedNormal);
+                    ptr += ENTITY_VERTEX_SIZE;
+                }
+            }
+        }
+    }
+
+    private static void emitCubesConsumer(
+        List<ModelPart.Cube> cubes,
+        int cubeCount,
+        PoseStack.Pose pose,
+        VertexConsumer consumer,
+        int lightCoords,
+        int overlayCoords,
+        int color
+    ) {
+        Matrix4f m = pose.pose();
+        float m00 = m.m00();
+        float m01 = m.m01();
+        float m02 = m.m02();
+        float m10 = m.m10();
+        float m11 = m.m11();
+        float m12 = m.m12();
+        float m20 = m.m20();
+        float m21 = m.m21();
+        float m22 = m.m22();
+        float m30 = m.m30();
+        float m31 = m.m31();
+        float m32 = m.m32();
+
+        Matrix3f nm = pose.normal();
+        float n00 = nm.m00();
+        float n01 = nm.m01();
+        float n02 = nm.m02();
+        float n10 = nm.m10();
+        float n11 = nm.m11();
+        float n12 = nm.m12();
+        float n20 = nm.m20();
+        float n21 = nm.m21();
+        float n22 = nm.m22();
+        boolean trusted = VH_POSE_TRUSTED_NORMALS != null && (boolean) VH_POSE_TRUSTED_NORMALS.get(pose);
+
+        for (int c = 0; c < cubeCount; c++) {
+            ModelPart.Polygon[] polygons = cubes.get(c).polygons;
+            for (int i = 0, pn = polygons.length; i < pn; i++) {
+                ModelPart.Polygon poly = polygons[i];
+                ModelPart.Vertex[] verts = poly.vertices();
+                int vCount = verts.length;
+                if (vCount == 0) {
+                    continue;
+                }
+                Vector3fc pnVec = poly.normal();
+                float pnx = pnVec.x();
+                float pny = pnVec.y();
+                float pnz = pnVec.z();
+                float nx = org.joml.Math.fma(n00, pnx, org.joml.Math.fma(n10, pny, n20 * pnz));
+                float ny = org.joml.Math.fma(n01, pnx, org.joml.Math.fma(n11, pny, n21 * pnz));
+                float nz = org.joml.Math.fma(n02, pnx, org.joml.Math.fma(n12, pny, n22 * pnz));
+                if (!trusted) {
+                    float invLen = 1.0f / (float) Math.sqrt(org.joml.Math.fma(nx, nx, org.joml.Math.fma(ny, ny, nz * nz)));
+                    nx *= invLen;
+                    ny *= invLen;
+                    nz *= invLen;
+                }
+                for (int j = 0; j < vCount; j++) {
+                    ModelPart.Vertex v = verts[j];
+                    float vx = v.x() * INV_16;
+                    float vy = v.y() * INV_16;
+                    float vz = v.z() * INV_16;
+                    float rx = org.joml.Math.fma(m00, vx, org.joml.Math.fma(m10, vy, org.joml.Math.fma(m20, vz, m30)));
+                    float ry = org.joml.Math.fma(m01, vx, org.joml.Math.fma(m11, vy, org.joml.Math.fma(m21, vz, m31)));
+                    float rz = org.joml.Math.fma(m02, vx, org.joml.Math.fma(m12, vy, org.joml.Math.fma(m22, vz, m32)));
+                    consumer.addVertex(rx, ry, rz, color, v.u(), v.v(), overlayCoords, lightCoords, nx, ny, nz);
+                }
+            }
+        }
+    }
+
+    static void emitPolygonsConsumer(
+        ModelPart.Polygon[] polygons,
+        int polyCount,
+        PoseStack.Pose pose,
+        VertexConsumer consumer,
+        int lightCoords,
+        int overlayCoords,
+        int color
+    ) {
         Matrix4f m = pose.pose();
         float m00 = m.m00();
         float m01 = m.m01();
@@ -1551,39 +2132,42 @@ public final class EntityCullBridge {
 
         for (int i = 0; i < polyCount; i++) {
             ModelPart.Polygon poly = polygons[i];
+            ModelPart.Vertex[] verts = poly.vertices();
+            int vCount = verts.length;
+            if (vCount == 0) {
+                continue;
+            }
             Vector3fc pn = poly.normal();
             float pnx = pn.x();
             float pny = pn.y();
             float pnz = pn.z();
-            float nx = Math.fma(n00, pnx, Math.fma(n10, pny, n20 * pnz));
-            float ny = Math.fma(n01, pnx, Math.fma(n11, pny, n21 * pnz));
-            float nz = Math.fma(n02, pnx, Math.fma(n12, pny, n22 * pnz));
+            float nx = org.joml.Math.fma(n00, pnx, org.joml.Math.fma(n10, pny, n20 * pnz));
+            float ny = org.joml.Math.fma(n01, pnx, org.joml.Math.fma(n11, pny, n21 * pnz));
+            float nz = org.joml.Math.fma(n02, pnx, org.joml.Math.fma(n12, pny, n22 * pnz));
             if (!trusted) {
-                float invLen = 1.0f / (float) Math.sqrt(Math.fma(nx, nx, Math.fma(ny, ny, nz * nz)));
+                float invLen = 1.0f / (float) Math.sqrt(org.joml.Math.fma(nx, nx, org.joml.Math.fma(ny, ny, nz * nz)));
                 nx *= invLen;
                 ny *= invLen;
                 nz *= invLen;
             }
-            ModelPart.Vertex[] verts = poly.vertices();
-            int vCount = verts.length;
             for (int j = 0; j < vCount; j++) {
                 ModelPart.Vertex v = verts[j];
                 float vx = v.x() * INV_16;
                 float vy = v.y() * INV_16;
                 float vz = v.z() * INV_16;
-                float rx = Math.fma(m00, vx, Math.fma(m10, vy, Math.fma(m20, vz, m30)));
-                float ry = Math.fma(m01, vx, Math.fma(m11, vy, Math.fma(m21, vz, m31)));
-                float rz = Math.fma(m02, vx, Math.fma(m12, vy, Math.fma(m22, vz, m32)));
+                float rx = org.joml.Math.fma(m00, vx, org.joml.Math.fma(m10, vy, org.joml.Math.fma(m20, vz, m30)));
+                float ry = org.joml.Math.fma(m01, vx, org.joml.Math.fma(m11, vy, org.joml.Math.fma(m21, vz, m31)));
+                float rz = org.joml.Math.fma(m02, vx, org.joml.Math.fma(m12, vy, org.joml.Math.fma(m22, vz, m32)));
                 consumer.addVertex(rx, ry, rz, color, v.u(), v.v(), overlayCoords, lightCoords, nx, ny, nz);
             }
         }
-        fastCubesCompiled++;
-        return true;
     }
 
     /**
      * Hooked at {@code VertexConsumer.putBakedQuad} head (veto).
-     * Eliminates the 5 per-quad {@code new Vector3f()} allocations in moving-block, item, and BE rendering.
+     * Eliminates the 5 per-quad {@code new Vector3f()} allocations in moving-block, item, and BE
+     * rendering, and uses the verified 36-byte {@link DefaultVertexFormat#ENTITY} bulk writer when
+     * emitting directly to {@link BufferBuilder}.
      */
     public static boolean putBakedQuad(
         VertexConsumer consumer,
@@ -1591,7 +2175,7 @@ public final class EntityCullBridge {
         BakedQuad quad,
         QuadInstance instance
     ) {
-        if (!isFastModelActive()) {
+        if (!isFastModelActive() || consumer == null || pose == null || quad == null || instance == null) {
             return false;
         }
         Vector3fc dir = quad.direction().getUnitVec3f();
@@ -1603,11 +2187,11 @@ public final class EntityCullBridge {
             float dx = dir.x();
             float dy = dir.y();
             float dz = dir.z();
-            nx = Math.fma(nm.m00(), dx, Math.fma(nm.m10(), dy, nm.m20() * dz));
-            ny = Math.fma(nm.m01(), dx, Math.fma(nm.m11(), dy, nm.m21() * dz));
-            nz = Math.fma(nm.m02(), dx, Math.fma(nm.m12(), dy, nm.m22() * dz));
+            nx = org.joml.Math.fma(nm.m00(), dx, org.joml.Math.fma(nm.m10(), dy, nm.m20() * dz));
+            ny = org.joml.Math.fma(nm.m01(), dx, org.joml.Math.fma(nm.m11(), dy, nm.m21() * dz));
+            nz = org.joml.Math.fma(nm.m02(), dx, org.joml.Math.fma(nm.m12(), dy, nm.m22() * dz));
             if (!(boolean) VH_POSE_TRUSTED_NORMALS.get(pose)) {
-                float invLen = 1.0f / (float) Math.sqrt(Math.fma(nx, nx, Math.fma(ny, ny, nz * nz)));
+                float invLen = 1.0f / (float) Math.sqrt(org.joml.Math.fma(nx, nx, org.joml.Math.fma(ny, ny, nz * nz)));
                 nx *= invLen;
                 ny *= invLen;
                 nz *= invLen;
@@ -1636,6 +2220,22 @@ public final class EntityCullBridge {
         int baseColor = instance.getColor();
         int overlay = instance.overlayCoords();
 
+        if (isFastEntityBulkActive()) {
+            if (consumer.getClass() == BufferBuilder.class
+                && consumer instanceof MarrowBufferBuilderAccess acc
+                && isEntityFastLayoutOk()) {
+                long ptr = acc.marrow$reserveBulkVertices(DefaultVertexFormat.ENTITY, ENTITY_VERTEX_SIZE, 4);
+                if (ptr != 0L) {
+                    emitBakedQuadDirect(ptr, m, nx, ny, nz, quad, instance, emission, baseColor, overlay);
+                    fastQuadsEmitted++;
+                    fastQuadsBulk++;
+                    fastEntityVertsBulk += 4L;
+                    return true;
+                }
+            }
+            fastEntityBulkFallbacks++;
+        }
+
         for (int i = 0; i < 4; i++) {
             Vector3fc p = quad.position(i);
             long packedUv = quad.packedUV(i);
@@ -1644,15 +2244,120 @@ public final class EntityCullBridge {
             float px = p.x();
             float py = p.y();
             float pz = p.z();
-            float rx = Math.fma(m00, px, Math.fma(m10, py, Math.fma(m20, pz, m30)));
-            float ry = Math.fma(m01, px, Math.fma(m11, py, Math.fma(m21, pz, m31)));
-            float rz = Math.fma(m02, px, Math.fma(m12, py, Math.fma(m22, pz, m32)));
+            float rx = org.joml.Math.fma(m00, px, org.joml.Math.fma(m10, py, org.joml.Math.fma(m20, pz, m30)));
+            float ry = org.joml.Math.fma(m01, px, org.joml.Math.fma(m11, py, org.joml.Math.fma(m21, pz, m31)));
+            float rz = org.joml.Math.fma(m02, px, org.joml.Math.fma(m12, py, org.joml.Math.fma(m22, pz, m32)));
             consumer.addVertex(
                 rx, ry, rz, c, UVPair.unpackU(packedUv), UVPair.unpackV(packedUv), overlay, light, nx, ny, nz
             );
         }
         fastQuadsEmitted++;
         return true;
+    }
+
+    /** Test seam exercising bulk baked-quad emission against any {@link MarrowBufferBuilderAccess}. */
+    static boolean tryPutBakedQuadBulk(
+        MarrowBufferBuilderAccess acc,
+        PoseStack.Pose pose,
+        BakedQuad quad,
+        QuadInstance instance
+    ) {
+        if (!isFastEntityBulkActive() || acc == null || pose == null || quad == null || instance == null
+            || !isEntityFastLayoutOk()) {
+            return false;
+        }
+        long ptr = acc.marrow$reserveBulkVertices(DefaultVertexFormat.ENTITY, ENTITY_VERTEX_SIZE, 4);
+        if (ptr == 0L) {
+            fastEntityBulkFallbacks++;
+            return false;
+        }
+        Vector3fc dir = quad.direction().getUnitVec3f();
+        float nx;
+        float ny;
+        float nz;
+        if (VH_POSE_TRUSTED_NORMALS != null) {
+            Matrix3f nm = pose.normal();
+            float dx = dir.x();
+            float dy = dir.y();
+            float dz = dir.z();
+            nx = org.joml.Math.fma(nm.m00(), dx, org.joml.Math.fma(nm.m10(), dy, nm.m20() * dz));
+            ny = org.joml.Math.fma(nm.m01(), dx, org.joml.Math.fma(nm.m11(), dy, nm.m21() * dz));
+            nz = org.joml.Math.fma(nm.m02(), dx, org.joml.Math.fma(nm.m12(), dy, nm.m22() * dz));
+            if (!(boolean) VH_POSE_TRUSTED_NORMALS.get(pose)) {
+                float invLen = 1.0f / (float) Math.sqrt(org.joml.Math.fma(nx, nx, org.joml.Math.fma(ny, ny, nz * nz)));
+                nx *= invLen;
+                ny *= invLen;
+                nz *= invLen;
+            }
+        } else {
+            Vector3f tmp = Thread.currentThread() == renderThread ? RENDER_VEC : TL_VEC.get();
+            pose.transformNormal(dir, tmp);
+            nx = tmp.x();
+            ny = tmp.y();
+            nz = tmp.z();
+        }
+        Matrix4f m = pose.pose();
+        emitBakedQuadDirect(
+            ptr,
+            m,
+            nx, ny, nz,
+            quad, instance,
+            quad.materialInfo().lightEmission(),
+            instance.getColor(),
+            instance.overlayCoords()
+        );
+        fastQuadsEmitted++;
+        fastQuadsBulk++;
+        fastEntityVertsBulk += 4L;
+        return true;
+    }
+
+    private static void emitBakedQuadDirect(
+        long ptr,
+        Matrix4f m,
+        float nx, float ny, float nz,
+        BakedQuad quad,
+        QuadInstance instance,
+        int emission,
+        int baseColor,
+        int overlay
+    ) {
+        float m00 = m.m00();
+        float m01 = m.m01();
+        float m02 = m.m02();
+        float m10 = m.m10();
+        float m11 = m.m11();
+        float m12 = m.m12();
+        float m20 = m.m20();
+        float m21 = m.m21();
+        float m22 = m.m22();
+        float m30 = m.m30();
+        float m31 = m.m31();
+        float m32 = m.m32();
+        int packedNormal = packNormal(nx, ny, nz);
+        long overlayLo = overlay & 0xFFFFFFFFL;
+        for (int i = 0; i < 4; i++) {
+            Vector3fc p = quad.position(i);
+            long packedUv = quad.packedUV(i);
+            int c = ARGB.scaleRGB(baseColor, instance.getBrightness(i));
+            int abgr = toAbgr(c);
+            int light = instance.getLightCoordsWithEmission(i, emission);
+            float px = p.x();
+            float py = p.y();
+            float pz = p.z();
+            float rx = org.joml.Math.fma(m00, px, org.joml.Math.fma(m10, py, org.joml.Math.fma(m20, pz, m30)));
+            float ry = org.joml.Math.fma(m01, px, org.joml.Math.fma(m11, py, org.joml.Math.fma(m21, pz, m31)));
+            float rz = org.joml.Math.fma(m02, px, org.joml.Math.fma(m12, py, org.joml.Math.fma(m22, pz, m32)));
+            MemoryUtil.memPutFloatUnaligned(ptr, rx);
+            MemoryUtil.memPutFloatUnaligned(ptr + 4L, ry);
+            MemoryUtil.memPutFloatUnaligned(ptr + 8L, rz);
+            MemoryUtil.memPutIntUnaligned(ptr + 12L, abgr);
+            // UVPair packs u in low 32 bits and v in high 32 bits (exact little-endian RG32_FLOAT layout).
+            MemoryUtil.memPutLongUnaligned(ptr + 16L, packedUv);
+            MemoryUtil.memPutLongUnaligned(ptr + 24L, overlayLo | ((long) light << 32));
+            MemoryUtil.memPutIntUnaligned(ptr + 32L, packedNormal);
+            ptr += ENTITY_VERTEX_SIZE;
+        }
     }
 
     private static boolean isBoxInFrustum(
@@ -1725,10 +2430,43 @@ public final class EntityCullBridge {
         beCulledFrustum = 0L;
         beExtracted = 0L;
         fastCubesCompiled = 0L;
+        fastCubesBulk = 0L;
+        fastPartsBulk = 0L;
         fastQuadsEmitted = 0L;
+        fastQuadsBulk = 0L;
+        fastEntityVertsBulk = 0L;
+        fastEntityBulkFallbacks = 0L;
         fastTransforms = 0L;
         fastShouldRender = 0L;
         handleErrors = 0L;
+    }
+
+    static long fastCubesCompiled() {
+        return fastCubesCompiled;
+    }
+
+    static long fastCubesBulk() {
+        return fastCubesBulk;
+    }
+
+    static long fastPartsBulk() {
+        return fastPartsBulk;
+    }
+
+    static long fastQuadsEmitted() {
+        return fastQuadsEmitted;
+    }
+
+    static long fastQuadsBulk() {
+        return fastQuadsBulk;
+    }
+
+    static long fastEntityVertsBulk() {
+        return fastEntityVertsBulk;
+    }
+
+    static long fastEntityBulkFallbacks() {
+        return fastEntityBulkFallbacks;
     }
 
     /** Returns a single-line summary of culling and fast-model counters. */
@@ -1738,6 +2476,7 @@ public final class EntityCullBridge {
             + " dda=" + isEntityDdaActive()
             + " be=" + isBeCullActive()
             + " fast_model=" + isFastModelActive()
+            + " fast_entity_bulk=" + isFastEntityBulkActive()
             + " frames=" + framesExtracted
             + " visRebuilds=" + visibleSetRebuilds
             + " beRebuilds=" + beListRebuilds
@@ -1755,7 +2494,12 @@ public final class EntityCullBridge {
             + " beCulledFrustum=" + beCulledFrustum
             + " beExtracted=" + beExtracted
             + " fastCubes=" + fastCubesCompiled
+            + " fastCubesBulk=" + fastCubesBulk
+            + " fastPartsBulk=" + fastPartsBulk
             + " fastQuads=" + fastQuadsEmitted
+            + " fastQuadsBulk=" + fastQuadsBulk
+            + " fastEntityVertsBulk=" + fastEntityVertsBulk
+            + " fastEntityBulkFallbacks=" + fastEntityBulkFallbacks
             + " fastXforms=" + fastTransforms
             + " fastShouldRender=" + fastShouldRender
             + " handleErrs=" + handleErrors;

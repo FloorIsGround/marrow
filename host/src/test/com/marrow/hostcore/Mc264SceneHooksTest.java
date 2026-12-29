@@ -153,6 +153,30 @@ public final class Mc264SceneHooksTest {
                     check(patched != null && patched.length > 0, "patched " + internal);
                     verifyNoNewErrors(internal, raw, patched, resolver);
 
+                    if (Mc264SceneHooks.CLS_MODEL_PART.equals(internal)) {
+                        byte[] repatched = Mc264SceneHooks.patchClass(internal, patched, false, resolver);
+                        check(repatched == null, "repatching ModelPart returns null (idempotent)");
+                        ClassModel mpModel = ClassFile.of().parse(patched);
+                        long xformHooks = mpModel.methods().stream()
+                            .filter(mm -> "translateAndRotate".equals(mm.methodName().stringValue())
+                                && mm.code().isPresent())
+                            .flatMap(mm -> mm.code().get().elementList().stream())
+                            .filter(ce -> ce instanceof InvokeInstruction inv
+                                && Mc264SceneHooks.BRIDGE_ENTITY_CULL.equals(inv.owner().asInternalName())
+                                && "translateAndRotate".equals(inv.name().stringValue()))
+                            .count();
+                        check(xformHooks == 1, "patched ModelPart.translateAndRotate injects hook once");
+                        long compileHooks = mpModel.methods().stream()
+                            .filter(mm -> "compile".equals(mm.methodName().stringValue())
+                                && mm.code().isPresent())
+                            .flatMap(mm -> mm.code().get().elementList().stream())
+                            .filter(ce -> ce instanceof InvokeInstruction inv
+                                && Mc264SceneHooks.BRIDGE_ENTITY_CULL.equals(inv.owner().asInternalName())
+                                && "compilePart".equals(inv.name().stringValue()))
+                            .count();
+                        check(compileHooks == 1, "patched ModelPart.compile injects compilePart hook once");
+                    }
+
                     // Also verify chaining after Mc264Hooks (e.g. ClientLevel).
                     if (Mc264Hooks.isTargetClass(internal, false)) {
                         byte[] p1 = Mc264Hooks.patchClass(internal, raw, false, resolver);
@@ -231,6 +255,10 @@ public final class Mc264SceneHooksTest {
             check(bridgeExports.get(Mc264SceneHooks.BRIDGE_ANIM_SPRITE)
                     .contains("markSpriteVisible(Lnet/minecraft/client/renderer/texture/SpriteContents;)V"),
                 "AnimatedSpriteAccel exports markSpriteVisible");
+            check(bridgeExports.get(Mc264SceneHooks.BRIDGE_ENTITY_CULL)
+                    .contains("compilePart(Ljava/util/List;Lcom/mojang/blaze3d/vertex/PoseStack$Pose;"
+                        + "Lcom/mojang/blaze3d/vertex/VertexConsumer;III)Z"),
+                "EntityCullBridge exports compilePart");
         }
 
         System.out.println("[Mc264SceneHooksTest] PASS (" + checks + " checks, real264ClassesVerified="

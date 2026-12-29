@@ -237,17 +237,6 @@ public final class Mc264SceneHooks {
                 new Arg.Local(TypeKind.REFERENCE, 1)
             )
         )),
-        Map.entry(CLS_MODEL_PART, List.of(
-            Hook.headVeto(
-                "translateAndRotate",
-                "(Lcom/mojang/blaze3d/vertex/PoseStack;)V",
-                BRIDGE_ENTITY_CULL,
-                "translateAndRotate",
-                "(Lnet/minecraft/client/model/geom/ModelPart;Lcom/mojang/blaze3d/vertex/PoseStack;)Z",
-                new Arg.This(),
-                new Arg.Local(TypeKind.REFERENCE, 1)
-            )
-        )),
         Map.entry(CLS_MODEL_PART_CUBE, List.of(
             Hook.headVeto(
                 "compile",
@@ -465,6 +454,7 @@ public final class Mc264SceneHooks {
         }
         ClassHierarchyResolver eff = resolver != null ? resolver : ClassFileHooker.resolverFor(null);
         return switch (internalName) {
+            case CLS_MODEL_PART -> patchModelPart(classBytes, eff);
             case CLS_LEVEL_EXTRACTOR -> patchLevelExtractor(classBytes, eff);
             case CLS_ENTITY_RENDERER -> patchEntityRenderer(classBytes, eff);
             case CLS_TEXTURE_ATLAS -> patchTextureAtlas(classBytes, eff);
@@ -474,6 +464,90 @@ public final class Mc264SceneHooks {
             case CLS_GUI_RENDER_STATE_NODE -> patchGuiRenderStateNode(classBytes, eff);
             default -> null;
         };
+    }
+
+    private static final List<Hook> MODEL_PART_HOOKS = List.of(
+        Hook.headVeto(
+            "translateAndRotate",
+            "(Lcom/mojang/blaze3d/vertex/PoseStack;)V",
+            BRIDGE_ENTITY_CULL,
+            "translateAndRotate",
+            "(Lnet/minecraft/client/model/geom/ModelPart;Lcom/mojang/blaze3d/vertex/PoseStack;)Z",
+            new Arg.This(),
+            new Arg.Local(TypeKind.REFERENCE, 1)
+        ),
+        Hook.headVeto(
+            "compile",
+            "(Lcom/mojang/blaze3d/vertex/PoseStack$Pose;Lcom/mojang/blaze3d/vertex/VertexConsumer;III)V",
+            BRIDGE_ENTITY_CULL,
+            "compilePart",
+            "(Ljava/util/List;Lcom/mojang/blaze3d/vertex/PoseStack$Pose;"
+                + "Lcom/mojang/blaze3d/vertex/VertexConsumer;III)Z",
+            Arg.field(CLS_MODEL_PART, "cubes", "Ljava/util/List;"),
+            new Arg.Local(TypeKind.REFERENCE, 1),
+            new Arg.Local(TypeKind.REFERENCE, 2),
+            new Arg.Local(TypeKind.INT, 3),
+            new Arg.Local(TypeKind.INT, 4),
+            new Arg.Local(TypeKind.INT, 5)
+        )
+    );
+
+    private static boolean hasStaticCall(
+        ClassModel model,
+        String methodName,
+        String methodDesc,
+        String targetOwner,
+        String targetName
+    ) {
+        for (MethodModel mm : model.methods()) {
+            if (!methodName.equals(mm.methodName().stringValue())
+                || !methodDesc.equals(mm.methodType().stringValue())
+                || mm.code().isEmpty()) {
+                continue;
+            }
+            for (CodeElement el : mm.code().get()) {
+                if (el instanceof InvokeInstruction ii
+                    && ii.opcode() == Opcode.INVOKESTATIC
+                    && targetOwner.equals(ii.owner().asInternalName())
+                    && targetName.equals(ii.name().stringValue())) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static void requireInstanceField(ClassModel model, String owner, String name, String desc) {
+        for (FieldModel fm : model.fields()) {
+            if (name.equals(fm.fieldName().stringValue())
+                && desc.equals(fm.fieldType().stringValue())
+                && (fm.flags().flagsMask() & ClassFile.ACC_STATIC) == 0) {
+                return;
+            }
+        }
+        throw new IllegalArgumentException(
+            "Required instance field " + owner + "." + name + ":" + desc + " missing");
+    }
+
+    private static byte[] patchModelPart(byte[] classBytes, ClassHierarchyResolver resolver) {
+        ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolver));
+        ClassModel model = cf.parse(classBytes);
+        if (hasStaticCall(
+                model,
+                "translateAndRotate",
+                "(Lcom/mojang/blaze3d/vertex/PoseStack;)V",
+                BRIDGE_ENTITY_CULL,
+                "translateAndRotate")
+            || hasStaticCall(
+                model,
+                "compile",
+                "(Lcom/mojang/blaze3d/vertex/PoseStack$Pose;Lcom/mojang/blaze3d/vertex/VertexConsumer;III)V",
+                BRIDGE_ENTITY_CULL,
+                "compilePart")) {
+            return null;
+        }
+        requireInstanceField(model, CLS_MODEL_PART, "cubes", "Ljava/util/List;");
+        return ClassFileHooker.apply(classBytes, MODEL_PART_HOOKS, List.of(), resolver);
     }
 
     private static byte[] patchLevelExtractor(byte[] classBytes, ClassHierarchyResolver resolver) {
