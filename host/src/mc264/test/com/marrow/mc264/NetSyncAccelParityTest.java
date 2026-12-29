@@ -77,6 +77,11 @@ public final class NetSyncAccelParityTest {
     private static final class GateProbe {
         static {
             TestLoader loader = (TestLoader) GateProbe.class.getClassLoader();
+            NetSyncAccelState.syncFromVessel(true);
+            if (PerfAccelConfig.isExplicitlyFalse(System.getProperty("marrow.accel.net_sync"))) {
+                check(NetSyncAccelState.EXPLICIT_OFF && !NetSyncAccelState.FORCE
+                    && !NetSyncAccelState.isActive(), "explicit false overrides force and Vessel");
+            }
             loader.gates = List.of(NetSyncAccelState.isChunkSenderEnabled(),
                 NetSyncAccelState.isChunkSenderTopKEnabled(), NetSyncAccelState.isTrackingViewEnabled());
         }
@@ -207,7 +212,10 @@ public final class NetSyncAccelParityTest {
     private static final class Run {
         static {
             check(!NetSyncAccelState.netSyncAccel && !NetSyncAccelState.FORCE, "default off");
-            NetSyncAccelState.netSyncAccel = false;
+            NetSyncAccelState.syncFromVessel(true);
+            check(NetSyncAccelState.isActive(), "local Vessel activation");
+            NetSyncAccelState.syncFromVessel(false);
+            check(!NetSyncAccelState.isActive(), "Vessel removed");
             check(NetSyncAccelRuntime.onCollectChunksToSend(null, null, null) == null, "bare sender fallback");
             check(!NetSyncAccelRuntime.onTrackingViewDifference(null, null, null, null), "bare tracking fallback");
             NetSyncAccelState.netSyncAccel = true;
@@ -215,10 +223,13 @@ public final class NetSyncAccelParityTest {
                 for (String profile : List.of("off", "vanilla_parity")) {
                     PerfAccelConfig.applyConfig("vessel.profile", profile);
                     check(!NetSyncAccelState.isActive(), profile);
+                    NetSyncAccelState.syncFromVessel(true);
+                    check(!NetSyncAccelState.isActive(), "sync under " + profile);
                 }
             } finally {
                 PerfAccelConfig.resetFromSystemProperties();
             }
+            NetSyncAccelState.syncFromVessel(true);
             check(NetSyncAccelState.isActive(), "enabled");
             senders();
             tracking();

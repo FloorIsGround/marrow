@@ -1965,10 +1965,12 @@ public final class HostCoreIntegrationTest {
         Files.write(c2meClot, buildClotWithModIds("c2me"));
         Files.write(otherClot, buildClotWithModIds("other-mod"));
 
-        int both = PerfAccelConfig.HOST_ACCEL_LIGHT | PerfAccelConfig.HOST_ACCEL_WORLDGEN;
-        checkEq(both, PerfAccelConfig.scanVesselHostAccels(vesselClot), "v30: scan vessel clot");
-        checkEq(PerfAccelConfig.HOST_ACCEL_LIGHT, PerfAccelConfig.scanVesselHostAccels(simClot), "v30: scan perf-sim clot");
-        checkEq(PerfAccelConfig.HOST_ACCEL_WORLDGEN, PerfAccelConfig.scanVesselHostAccels(c2meClot), "v30: scan c2me clot");
+        int sim = PerfAccelConfig.HOST_ACCEL_LIGHT | PerfAccelConfig.HOST_ACCEL_NET_SYNC;
+        int c2me = PerfAccelConfig.HOST_ACCEL_WORLDGEN | PerfAccelConfig.HOST_ACCEL_FEATURES;
+        int all = sim | c2me;
+        checkEq(all, PerfAccelConfig.scanVesselHostAccels(vesselClot), "v30: scan vessel clot");
+        checkEq(sim, PerfAccelConfig.scanVesselHostAccels(simClot), "v30: scan perf-sim clot");
+        checkEq(c2me, PerfAccelConfig.scanVesselHostAccels(c2meClot), "v30: scan c2me clot");
         checkEq(0, PerfAccelConfig.scanVesselHostAccels(otherClot), "v30: scan unrelated clot");
 
         // #3101: 1,024-module table (vessel last, 6-byte distractors), reverse-ordered IDs,
@@ -1980,7 +1982,7 @@ public final class HostCoreIntegrationTest {
         many[many.length - 1] = "vessel";
         Path manyClot = dir.resolve("many-1024.clot");
         Files.write(manyClot, buildClotWithModIds(many));
-        checkEq(both, PerfAccelConfig.scanVesselHostAccels(manyClot), "i3101: 1024-mod vessel last");
+        checkEq(all, PerfAccelConfig.scanVesselHostAccels(manyClot), "i3101: 1024-mod vessel last");
 
         // Sparse arena (>64 KiB between perf-sim and c2me) + invalid out-of-bounds entry before c2me.
         {
@@ -2012,7 +2014,7 @@ public final class HostCoreIntegrationTest {
             sb.put(arenaOff, "perf-sim".getBytes(StandardCharsets.US_ASCII));
             Path sparseClot = dir.resolve("sparse.clot");
             Files.write(sparseClot, sb.array());
-            checkEq(both, PerfAccelConfig.scanVesselHostAccels(sparseClot), "i3101: sparse + reverse + oob entry");
+            checkEq(all, PerfAccelConfig.scanVesselHostAccels(sparseClot), "i3101: sparse + reverse + oob entry");
             // Corrupt arena length past EOF -> returns 0 safely.
             sb.putLong(64 + 9 * 16 + 8, arenaLen + 4096L);
             Path badArenaClot = dir.resolve("bad-arena.clot");
@@ -2036,54 +2038,61 @@ public final class HostCoreIntegrationTest {
             checkEq(0, rtBare.effectiveHostAccelsMask(), "v30: non-baseline (server-pushed) vessel clot rejected");
             rtBare.shutdown();
 
-            // 2. Locally installed Vessel enables both (no primary HOOK_* bits used), honors profiles/toggles,
+            // 2. Locally installed Vessel enables all (no primary HOOK_* bits used), honors profiles/toggles,
             //    and drops to 0 when swapped out then returns when restored.
             HostCoreRuntime rtLocal = new HostCoreRuntime(
                 new MockBackend(), dir.resolve("local"), HostAbi.MC_26_4_1, true, false, true);
             checkEq(1, rtLocal.mountClots(java.util.List.of(vesselClot)), "v30: mount local vessel clot");
-            checkEq(both, rtLocal.effectiveHostAccelsMask(), "v30: local vessel enables light + worldgen");
+            checkEq(all, rtLocal.effectiveHostAccelsMask(), "v30: local vessel enables all host accels");
             checkEq(0L, rtLocal.activeHooksMask(), "v30: zero primary HOOK_* bits consumed");
 
             rtLocal.setConfig("vessel.profile", "safe");
-            checkEq(both, rtLocal.effectiveHostAccelsMask(), "v30: safe profile enables both");
+            checkEq(all, rtLocal.effectiveHostAccelsMask(), "v30: safe profile enables all");
             rtLocal.setConfig("vessel.profile", "balanced");
-            checkEq(both, rtLocal.effectiveHostAccelsMask(), "v30: balanced profile enables both");
+            checkEq(all, rtLocal.effectiveHostAccelsMask(), "v30: balanced profile enables all");
             rtLocal.setConfig("vessel.profile", "max");
-            checkEq(both, rtLocal.effectiveHostAccelsMask(), "v30: max profile enables both");
+            checkEq(all, rtLocal.effectiveHostAccelsMask(), "v30: max profile enables all");
             rtLocal.setConfig("vessel.light_accel", "false");
-            checkEq(PerfAccelConfig.HOST_ACCEL_WORLDGEN, rtLocal.effectiveHostAccelsMask(), "v30: light_accel=false");
+            checkEq(all & ~PerfAccelConfig.HOST_ACCEL_LIGHT, rtLocal.effectiveHostAccelsMask(), "v30: light_accel=false");
             rtLocal.setConfig("vessel.light_accel", "true");
             rtLocal.setConfig("vessel.worldgen_accel", "false");
-            checkEq(PerfAccelConfig.HOST_ACCEL_LIGHT, rtLocal.effectiveHostAccelsMask(), "v30: worldgen_accel=false");
+            checkEq(all & ~PerfAccelConfig.HOST_ACCEL_WORLDGEN, rtLocal.effectiveHostAccelsMask(), "v30: worldgen_accel=false");
             rtLocal.setConfig("vessel.worldgen_accel", "true");
+            for (String key : java.util.List.of("feature_accel.enabled", "vessel.feature_accel",
+                    "net_sync_accel.enabled", "vessel.net_sync_accel")) {
+                int bit = key.contains("net_sync") ? PerfAccelConfig.HOST_ACCEL_NET_SYNC : PerfAccelConfig.HOST_ACCEL_FEATURES;
+                rtLocal.setConfig(key, "false");
+                checkEq(all & ~bit, rtLocal.effectiveHostAccelsMask(), "v30: " + key + "=false");
+                rtLocal.setConfig(key, "true");
+            }
             rtLocal.setConfig("vessel.profile", "vanilla_parity");
-            checkEq(0, rtLocal.effectiveHostAccelsMask(), "v30: vanilla_parity disables both");
+            checkEq(0, rtLocal.effectiveHostAccelsMask(), "v30: vanilla_parity disables all");
             rtLocal.setConfig("vessel.profile", "off");
-            checkEq(0, rtLocal.effectiveHostAccelsMask(), "v30: off profile disables both");
+            checkEq(0, rtLocal.effectiveHostAccelsMask(), "v30: off profile disables all");
             rtLocal.setConfig("vessel.profile", "balanced");
             rtLocal.setConfig("vessel.enabled", "false");
-            checkEq(0, rtLocal.effectiveHostAccelsMask(), "v30: vessel.enabled=false disables both");
+            checkEq(0, rtLocal.effectiveHostAccelsMask(), "v30: vessel.enabled=false disables all");
             rtLocal.setConfig("vessel.enabled", "true");
-            checkEq(both, rtLocal.effectiveHostAccelsMask(), "v30: re-enabled after vessel.enabled=true");
+            checkEq(all, rtLocal.effectiveHostAccelsMask(), "v30: re-enabled after vessel.enabled=true");
 
-            // Swapped out for unrelated clot -> 0; restored -> both.
+            // Swapped out for unrelated clot -> 0; restored -> all.
             checkEq(1, rtLocal.mountClots(java.util.List.of(otherClot)), "v30: swap out local vessel");
             checkEq(0, rtLocal.effectiveHostAccelsMask(), "v30: swapped-out vessel disables host accels");
             checkEq(1, rtLocal.mountClots(java.util.List.of(vesselClot)), "v30: restore local vessel");
-            checkEq(both, rtLocal.effectiveHostAccelsMask(), "v30: restored local vessel re-enables host accels");
+            checkEq(all, rtLocal.effectiveHostAccelsMask(), "v30: restored local vessel re-enables host accels");
             rtLocal.shutdown();
 
-            // 3. Standalone perf-sim and c2me activate only their respective accelerator.
+            // 3. Standalone perf-sim and c2me activate only their respective accelerators.
             HostCoreRuntime rtSim = new HostCoreRuntime(
                 new MockBackend(), dir.resolve("sim"), HostAbi.MC_26_4_1, true, false, true);
             rtSim.mountClots(java.util.List.of(simClot));
-            checkEq(PerfAccelConfig.HOST_ACCEL_LIGHT, rtSim.effectiveHostAccelsMask(), "v30: local perf-sim -> light only");
+            checkEq(sim, rtSim.effectiveHostAccelsMask(), "v30: local perf-sim -> light + net sync");
             rtSim.shutdown();
 
             HostCoreRuntime rtC2me = new HostCoreRuntime(
                 new MockBackend(), dir.resolve("c2me"), HostAbi.MC_26_4_1, true, false, true);
             rtC2me.mountClots(java.util.List.of(c2meClot));
-            checkEq(PerfAccelConfig.HOST_ACCEL_WORLDGEN, rtC2me.effectiveHostAccelsMask(), "v30: local c2me -> worldgen only");
+            checkEq(c2me, rtC2me.effectiveHostAccelsMask(), "v30: local c2me -> worldgen + features");
             rtC2me.shutdown();
         } finally {
             PerfAccelConfig.resetFromSystemProperties();

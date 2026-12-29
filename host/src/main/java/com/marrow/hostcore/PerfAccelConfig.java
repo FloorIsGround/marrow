@@ -53,8 +53,15 @@ public final class PerfAccelConfig {
      */
     public static final int HOST_ACCEL_WORLDGEN = 1 << 1;
 
+    /** Single-threaded feature acceleration for local vessel or c2me packs. */
+    public static final int HOST_ACCEL_FEATURES = 1 << 2;
+
+    /** Server synchronization acceleration for local vessel or perf-sim packs. */
+    public static final int HOST_ACCEL_NET_SYNC = 1 << 3;
+
     /** Union of all host-only (non-ABI) Vessel-activated accelerator bits. */
-    public static final int HOST_ACCELS_MASK = HOST_ACCEL_LIGHT | HOST_ACCEL_WORLDGEN;
+    public static final int HOST_ACCELS_MASK = HOST_ACCEL_LIGHT | HOST_ACCEL_WORLDGEN
+        | HOST_ACCEL_FEATURES | HOST_ACCEL_NET_SYNC;
 
     private static final int CLOT_HEADER_BYTES = 64;
     private static final int CLOT_HEADER_AND_DIR_BYTES = 320;
@@ -94,6 +101,10 @@ public final class PerfAccelConfig {
         "light_accel.enabled",
         "vessel.worldgen_accel",
         "worldgen_accel.enabled",
+        "vessel.feature_accel",
+        "feature_accel.enabled",
+        "vessel.net_sync_accel",
+        "net_sync_accel.enabled",
     };
 
     private static final ConcurrentHashMap<String, String> VALUES = new ConcurrentHashMap<>();
@@ -123,8 +134,7 @@ public final class PerfAccelConfig {
     /**
      * Returns the cached bitmask of {@link #HOST_ACCELS_MASK} bits disabled by Vessel config
      * ({@code vessel.enabled=false}, {@code vessel.profile=off|vanilla_parity}, or per-module
-     * {@code vessel.light_accel}/{@code light_accel.enabled} and
-     * {@code vessel.worldgen_accel}/{@code worldgen_accel.enabled}).
+     * light, worldgen, feature, or network synchronization opt-outs).
      */
     public static int disabledVesselHostAccelsMask() {
         return disabledVesselHostAccelsMask;
@@ -138,6 +148,16 @@ public final class PerfAccelConfig {
     /** Returns {@code true} when Vessel config bypasses {@code WorldgenAccel}. */
     public static boolean isVesselWorldgenAccelDisabled() {
         return (disabledVesselHostAccelsMask & HOST_ACCEL_WORLDGEN) != 0;
+    }
+
+    /** Returns {@code true} when Vessel config bypasses {@code FeatureAccel}. */
+    public static boolean isVesselFeatureAccelDisabled() {
+        return (disabledVesselHostAccelsMask & HOST_ACCEL_FEATURES) != 0;
+    }
+
+    /** Returns {@code true} when Vessel config bypasses {@code NetSyncAccel}. */
+    public static boolean isVesselNetSyncAccelDisabled() {
+        return (disabledVesselHostAccelsMask & HOST_ACCEL_NET_SYNC) != 0;
     }
 
     /**
@@ -185,6 +205,12 @@ public final class PerfAccelConfig {
         }
         if (!firstBool(cfg, true, "vessel.worldgen_accel", "worldgen_accel.enabled")) {
             disabled |= HOST_ACCEL_WORLDGEN;
+        }
+        if (!firstBool(cfg, true, "vessel.feature_accel", "feature_accel.enabled")) {
+            disabled |= HOST_ACCEL_FEATURES;
+        }
+        if (!firstBool(cfg, true, "vessel.net_sync_accel", "net_sync_accel.enabled")) {
+            disabled |= HOST_ACCEL_NET_SYNC;
         }
         return disabled;
     }
@@ -354,9 +380,9 @@ public final class PerfAccelConfig {
             return 0;
         }
         return switch (modId) {
-            case "vessel" -> HOST_ACCEL_LIGHT | HOST_ACCEL_WORLDGEN;
-            case "perf-sim" -> HOST_ACCEL_LIGHT;
-            case "c2me" -> HOST_ACCEL_WORLDGEN;
+            case "vessel" -> HOST_ACCELS_MASK;
+            case "perf-sim" -> HOST_ACCEL_LIGHT | HOST_ACCEL_NET_SYNC;
+            case "c2me" -> HOST_ACCEL_WORLDGEN | HOST_ACCEL_FEATURES;
             default -> 0;
         };
     }
@@ -422,11 +448,13 @@ public final class PerfAccelConfig {
                 int base = i * CLOT_MOD_ENTRY_BYTES;
                 int idLen = mods.getShort(base + 4) & 0xFFFF;
                 if (idLen == 4) {
-                    if ((out & HOST_ACCEL_WORLDGEN) != 0) {
+                    if ((out & (HOST_ACCEL_WORLDGEN | HOST_ACCEL_FEATURES))
+                        == (HOST_ACCEL_WORLDGEN | HOST_ACCEL_FEATURES)) {
                         continue;
                     }
                 } else if (idLen == 8) {
-                    if ((out & HOST_ACCEL_LIGHT) != 0) {
+                    if ((out & (HOST_ACCEL_LIGHT | HOST_ACCEL_NET_SYNC))
+                        == (HOST_ACCEL_LIGHT | HOST_ACCEL_NET_SYNC)) {
                         continue;
                     }
                 } else if (idLen != 6) {
@@ -617,13 +645,13 @@ public final class PerfAccelConfig {
 
     private static int vesselOwnedHostAccels(byte[] buf, int off, int len) {
         if (len == 6 && matchesAscii(buf, off, ID_VESSEL)) {
-            return HOST_ACCEL_LIGHT | HOST_ACCEL_WORLDGEN;
+            return HOST_ACCELS_MASK;
         }
         if (len == 8 && matchesAscii(buf, off, ID_PERF_SIM)) {
-            return HOST_ACCEL_LIGHT;
+            return HOST_ACCEL_LIGHT | HOST_ACCEL_NET_SYNC;
         }
         if (len == 4 && matchesAscii(buf, off, ID_C2ME)) {
-            return HOST_ACCEL_WORLDGEN;
+            return HOST_ACCEL_WORLDGEN | HOST_ACCEL_FEATURES;
         }
         return 0;
     }

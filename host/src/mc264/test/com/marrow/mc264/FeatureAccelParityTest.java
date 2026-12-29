@@ -96,9 +96,16 @@ public final class FeatureAccelParityTest {
 
         boolean prev = FeatureAccelState.featureAccel;
         try {
+            FeatureAccelState.syncFromVessel(true);
+            check(FeatureAccelState.isActive() == !FeatureAccelState.EXPLICIT_OFF, "local Vessel activation");
+            check(FeatureAccelState.parallelFeatures == Boolean.getBoolean("marrow.accel.features.parallel"),
+                "Vessel preserves independent parallel opt-in");
+            FeatureAccelState.syncFromVessel(false);
+            check(FeatureAccelState.isActive() == FeatureAccelState.FORCE, "Vessel removed");
             FeatureAccelState.featureAccel = true;
-            check(FeatureAccelState.isActive(), "active when toggled on");
+            check(FeatureAccelState.isActive() == !FeatureAccelState.EXPLICIT_OFF, "explicit opt-out wins");
             PerfAccelConfig.applyConfig("vessel.profile", "vanilla_parity");
+            FeatureAccelState.syncFromVessel(true);
             check(!FeatureAccelState.isActive(), "disabled under vanilla_parity");
             PerfAccelConfig.applyConfig("vessel.profile", "off");
             check(!FeatureAccelState.isActive(), "disabled under off");
@@ -114,6 +121,9 @@ public final class FeatureAccelParityTest {
             return;
         }
         testCompileOnlyState();
+        if (PerfAccelConfig.isExplicitlyFalse(System.getProperty("marrow.accel.features"))) {
+            check(FeatureAccelState.EXPLICIT_OFF && !FeatureAccelState.FORCE, "explicit false overrides force");
+        }
         if (!hasBootstrapRuntimeDeps()) {
             System.out.println("[FeatureAccelParityTest] PASS (" + checks + " checks; bootstrap parity SKIPPED on compile-only CP)");
             return;
