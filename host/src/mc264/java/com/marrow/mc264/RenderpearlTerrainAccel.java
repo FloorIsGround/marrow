@@ -239,7 +239,7 @@ public final class RenderpearlTerrainAccel {
     public static final boolean DISABLE_TERRAIN_SHADER = DISABLED.contains("terrain_shader");
     private static final boolean DISABLE_COMPACT_FACE16 = DISABLE_COMPACT_QUAD || DISABLE_TERRAIN_SHADER
         || DISABLED.contains("compact_face16") || DISABLED.contains("all");
-    private static final int COMPACT_FACE16_DIST = Integer.getInteger("marrow.accel.compact_face16_dist", 24);
+    static final int COMPACT_FACE16_DIST = Integer.getInteger("marrow.accel.compact_face16_dist", 33);
     private static final boolean DISABLE_LAZY_SECTION_BB = DISABLED.contains("lazy_section_bb") || DISABLED.contains("all");
     /** Ablation flag: {@code fast_compile}. */
     public static final boolean DISABLE_FAST_COMPILE = DISABLED.contains("fast_compile");
@@ -623,10 +623,16 @@ public final class RenderpearlTerrainAccel {
 
     static boolean canUseCompactFace16() {
         // Even fragment-only hooks add vertex varyings that fetch the second face texel.
-        return !DISABLE_COMPACT_FACE16 && terrainDrawEnabled && TerrainShaderAccel.compactQuadActive
+        return !DISABLE_COMPACT_FACE16 && terrainDrawEnabled && terrainIndirectActive && TerrainShaderAccel.compactQuadActive
             && !compactFace16ResetPending && !worldGbufferActive && !TerrainShaderAccel.isShaderpackOrGbufferActive()
             && TerrainShaderHooks.activePlan().isEmpty() && !TerrainStrandSubdivider.isEnabled()
             && !Mc264Adapter.isBloodstreamNativeActive() && !Mc264Adapter.isBloodstreamZipActive();
+    }
+
+    /** Both vanilla draw paths use extractSectionDrawGroups and assume a 32-byte stride. */
+    public static boolean skipVanillaTerrainDraws() {
+        terrainIndirectActive = false;
+        return invalidateCompactFace16IfNeeded() || anyCompactFace16Uploaded;
     }
 
     /** Keep 32-byte-only consumers off resident compact meshes until invalidateCompiledGeometry runs. */
@@ -639,11 +645,10 @@ public final class RenderpearlTerrainAccel {
                     mc.levelExtractor.allChanged();
                 } else {
                     mc.execute(() -> {
-                        if (compactFace16ResetPending) mc.levelExtractor.allChanged();
+                        if (compactFace16ResetPending && mc.levelExtractor != null) mc.levelExtractor.allChanged();
                     });
                 }
             }
-            anyCompactFace16Uploaded = false;
         }
         return compactFace16ResetPending;
     }
@@ -785,6 +790,7 @@ public final class RenderpearlTerrainAccel {
     private static volatile int camSecX, camSecZ;
     private static volatile boolean camSecReady;
     private static volatile boolean worldGbufferActive;
+    static volatile boolean terrainIndirectActive;
     private static volatile boolean anyCompactFace16Uploaded;
     private static volatile boolean compactFace16ResetPending;
     private static volatile int compileCacheEpoch;
@@ -794,7 +800,14 @@ public final class RenderpearlTerrainAccel {
         return terrainRebuildEnabled && !DISABLE_LAZY_SECTION_BB;
     }
 
-    /** AABB's six final coordinates have final-field visibility even if readers race to populate bb. */
+    /** AABB coordinates are final, but a racing reader can cache a box for the previous volatile node. */
+    public static boolean isSectionBbCurrent(AABB box, long node) {
+        return box != null && box.minX == SectionPos.sectionToBlockCoord(SectionPos.x(node))
+            && box.minY == SectionPos.sectionToBlockCoord(SectionPos.y(node))
+            && box.minZ == SectionPos.sectionToBlockCoord(SectionPos.z(node));
+    }
+
+    /** Reconstruct the section bounds from a single node snapshot. */
     public static AABB materializeSectionBb(long node) {
         int x = SectionPos.sectionToBlockCoord(SectionPos.x(node));
         int y = SectionPos.sectionToBlockCoord(SectionPos.y(node));
@@ -805,6 +818,7 @@ public final class RenderpearlTerrainAccel {
     /** Invalidates cached draw lists and dirty-scan state on level/geometry reset. */
     public static void onLevelReset() {
         camSecReady = false;
+        terrainIndirectActive = false;
         anyCompactFace16Uploaded = false;
         compactFace16ResetPending = false;
         compileCacheEpoch++;
@@ -1137,8 +1151,11 @@ public final class RenderpearlTerrainAccel {
         CompiledSectionMesh mesh,
         SectionCompiler.Results results
     ) {
-        if ((!terrainRebuildEnabled && !terrainDrawEnabled)
-            || !(mesh instanceof MetaHolder holder) || results == null) {
+        if (!(mesh instanceof MetaHolder holder) || results == null) {
+            return;
+        }
+        // The mask can change after a worker packed a layer. Its stride must survive that transition.
+        if (!terrainRebuildEnabled && !terrainDrawEnabled && !hasCompactLayer(results)) {
             return;
         }
         CompileContext ctx = TL_COMPILE.get();
@@ -1187,6 +1204,16 @@ public final class RenderpearlTerrainAccel {
             meta.maxY = 17.0f;
             meta.maxZ = 17.0f;
         }
+    }
+
+    private static boolean hasCompactLayer(SectionCompiler.Results results) {
+        for (ChunkSectionLayer layer : LAYERS) {
+            if (results.renderedLayers.get(layer) instanceof MeshDataCompactAccess access
+                && access.marrow$compactVertexBytes() > 0) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static void populateMeshLayers(
@@ -1246,6 +1273,8 @@ public final class RenderpearlTerrainAccel {
                 DispatcherMeta dm = (DispatcherMeta) dh.marrow$getMeta();
                 if (lm != null && dm != null) {
                     if (!isIndex) {
+                        // A worker may have started packing before the last level reset.
+                        if (lm.compactFace16) anyCompactFace16Uploaded = true;
                         UberGpuBuffer<SectionMesh> vb = dm.vertexBufs[ord];
                         if (vb != null) {
                             TlsfAllocator.Allocation alloc = vb.getAllocation(mesh);
@@ -1399,6 +1428,8 @@ public final class RenderpearlTerrainAccel {
         LevelRenderState levelRenderState,
         OptionsRenderState optionsRenderState
     ) {
+        // Reaching this path confirms both device support and the active frame's MDI selection.
+        terrainIndirectActive = true;
         // Catch shader reloads and workers finishing a build across a hook-mask change.
         if (anyCompactFace16Uploaded && !canUseCompactFace16()) {
             invalidateCompactFace16IfNeeded();
@@ -1415,9 +1446,7 @@ public final class RenderpearlTerrainAccel {
         st.curTexH = atlasView.getHeight(0);
         st.curSortTranslucent = sortTranslucent;
         // allChanged is deferred. Never submit a cached draw to an incompatible shader in the meantime.
-        boolean skipOldMeshes = compactFace16ResetPending
-            && (!TerrainShaderAccel.compactQuadActive || !TerrainShaderHooks.activePlan().isEmpty()
-                || worldGbufferActive || TerrainShaderAccel.isShaderpackOrGbufferActive());
+        boolean skipOldMeshes = compactFace16ResetPending;
         st.curDispatcher = skipOldMeshes ? null : levelRenderer.sectionRenderDispatcher();
         initFrameParams(st, modelView, levelRenderState, optionsRenderState, sortTranslucent);
         updateFrameTimingAndMotion(st);

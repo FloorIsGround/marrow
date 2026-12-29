@@ -545,11 +545,35 @@ public final class Mc264TerrainHooks {
                 + "Lcom/mojang/renderpearl/api/buffers/GpuBufferSlice;"
         );
         String reposDesc = "(Lnet/minecraft/client/renderer/state/level/CameraRenderState;)V";
-        boolean[] matched = new boolean[9];
+        String extractDesc = "(ZLjava/util/List;Ljava/util/Map;)I";
+        if (hasMethodInvoke(model, "extractSectionDrawGroups", extractDesc, ACCEL, "skipVanillaTerrainDraws")) {
+            return null;
+        }
+        boolean[] matched = new boolean[10];
         byte[] out = cf.transformClass(model, (cb, ce) -> {
             if (ce instanceof MethodModel mm && mm.code().isPresent()) {
                 String name = mm.methodName().stringValue();
                 String desc = mm.methodType().stringValue();
+                if ("extractSectionDrawGroups".equals(name) && extractDesc.equals(desc)) {
+                    matched[9] = true;
+                    cb.transformMethod(mm, MethodTransform.transformingCode(new CodeTransform() {
+                        @Override
+                        public void atStart(CodeBuilder code) {
+                            Label proceed = code.newLabel();
+                            code.invokestatic(CD_ACCEL, "skipVanillaTerrainDraws", MethodTypeDesc.of(ConstantDescs.CD_boolean));
+                            code.ifeq(proceed);
+                            code.iconst_0();
+                            code.ireturn();
+                            code.labelBinding(proceed);
+                        }
+
+                        @Override
+                        public void accept(CodeBuilder code, CodeElement el) {
+                            code.with(el);
+                        }
+                    }));
+                    return;
+                }
                 if ("prepareChunkRendersIndirect".equals(name) && prepDesc.equals(desc)) {
                     matched[0] = true;
                     cb.transformMethod(mm, MethodTransform.transformingCode(new CodeTransform() {
@@ -695,6 +719,7 @@ public final class Mc264TerrainHooks {
         require(matched[6], CLS_LEVEL_RENDERER, "prepareChunkRendersIndirect.writeTerrainTransform");
         require(matched[7], CLS_LEVEL_RENDERER, "prepareChunkRenders.writeTerrainTransform");
         require(matched[8], CLS_LEVEL_RENDERER, "repositionCamera");
+        require(matched[9], CLS_LEVEL_RENDERER, "extractSectionDrawGroups");
         return out;
     }
 
@@ -1015,7 +1040,11 @@ public final class Mc264TerrainHooks {
                                 matched[5] = true;
                                 Label haveBox = code.newLabel();
                                 code.dup();
-                                code.ifnonnull(haveBox);
+                                code.aload(0);
+                                code.getfield(cdSelf, "sectionNode", ConstantDescs.CD_long);
+                                code.invokestatic(CD_ACCEL, "isSectionBbCurrent",
+                                    MethodTypeDesc.of(ConstantDescs.CD_boolean, cdAabb, ConstantDescs.CD_long));
+                                code.ifne(haveBox);
                                 code.pop();
                                 code.aload(0);
                                 code.getfield(cdSelf, "sectionNode", ConstantDescs.CD_long);

@@ -4,6 +4,7 @@ import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.Mc264TerrainHooks;
 import com.marrow.hostcore.Mc264TerrainHooks.TaskQueueAccess;
 import com.marrow.hostcore.Mc264TerrainHooks.TaskStateAccess;
+import com.mojang.blaze3d.vertex.MeshData;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -13,7 +14,9 @@ import java.util.Deque;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicInteger;
+import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
 import net.minecraft.client.renderer.chunk.CompiledSectionMesh;
+import net.minecraft.client.renderer.chunk.SectionCompiler;
 import net.minecraft.client.renderer.chunk.SectionMesh;
 import net.minecraft.client.renderer.chunk.SectionRenderDispatcher;
 import net.minecraft.client.renderer.chunk.VisGraph;
@@ -1205,11 +1208,15 @@ public final class ClientArrivalAccelTest {
     private static void testCompactFaceGuards() {
         boolean rebuild = RenderpearlTerrainAccel.terrainRebuildEnabled;
         boolean draw = RenderpearlTerrainAccel.terrainDrawEnabled;
+        boolean indirect = RenderpearlTerrainAccel.terrainIndirectActive;
         boolean compact = TerrainShaderAccel.compactQuadActive;
         boolean pack = TerrainShaderAccel.shaderpackActive;
         try {
             TerrainShaderAccel.compactQuadActive = true;
             TerrainShaderAccel.shaderpackActive = false;
+            RenderpearlTerrainAccel.terrainDrawEnabled = true;
+            check(!RenderpearlTerrainAccel.canUseCompactFace16(), "no packing before the first indirect draw");
+            RenderpearlTerrainAccel.terrainIndirectActive = true;
             RenderpearlTerrainAccel.terrainDrawEnabled = false;
             check(!RenderpearlTerrainAccel.canUseCompactFace16(), "vanilla draw needs 32-byte faces");
             RenderpearlTerrainAccel.terrainDrawEnabled = true;
@@ -1222,13 +1229,44 @@ public final class ClientArrivalAccelTest {
             if (HAS_COMMONS_LANG3) {
                 check(RenderpearlTerrainAccel.canUseCompactFace16(), "unhooked compact shader accepts 16-byte faces");
             }
+            check(!RenderpearlTerrainAccel.skipVanillaTerrainDraws() && !RenderpearlTerrainAccel.canUseCompactFace16(),
+                "direct draws disable packing and proceed without resident packed layers");
+            RenderpearlTerrainAccel.syncFromHooksMask(0L);
+            if (HAS_COMMONS_LANG3) testPackedMeshAfterDisable();
         } finally {
             RenderpearlTerrainAccel.syncFromHooksMask(0L);
             RenderpearlTerrainAccel.terrainRebuildEnabled = rebuild;
             RenderpearlTerrainAccel.terrainDrawEnabled = draw;
+            RenderpearlTerrainAccel.terrainIndirectActive = indirect;
             TerrainShaderAccel.compactQuadActive = compact;
             TerrainShaderAccel.shaderpackActive = pack;
         }
+    }
+
+    private static void testPackedMeshAfterDisable() {
+        class Layer extends MeshData implements Mc264TerrainHooks.MeshDataCompactAccess {
+            int bytes;
+            Layer() { super(null, new DrawState(4, 6, null, null)); }
+            public int marrow$compactVertexBytes() { return bytes; }
+            public void marrow$setCompactVertexBytes(int value) { bytes = value; }
+        }
+        class Mesh extends CompiledSectionMesh implements Mc264TerrainHooks.MetaHolder {
+            Object meta;
+            Mesh(SectionCompiler.Results results) { super(null, results, 0L); }
+            public Object marrow$getMeta() { return meta; }
+            public void marrow$setMeta(Object value) { meta = value; }
+        }
+        var results = new SectionCompiler.Results();
+        var layer = new Layer();
+        results.renderedLayers.put(ChunkSectionLayer.SOLID, layer);
+        var vanilla = new Mesh(results);
+        RenderpearlTerrainAccel.onCompiledSectionMeshInit(vanilla, results);
+        check(vanilla.meta == null, "bare mesh stays unmodified");
+        layer.marrow$setCompactVertexBytes(80);
+        var packed = new Mesh(results);
+        RenderpearlTerrainAccel.onCompiledSectionMeshInit(packed, results);
+        check(packed.meta instanceof RenderpearlTerrainAccel.MeshMeta meta && meta.solid != null,
+            "packed layer retains metadata after draw and rebuild are disabled");
     }
 
     private static void testCompactFaces() {
@@ -1255,8 +1293,8 @@ public final class ClientArrivalAccelTest {
         }
         check(RenderpearlTerrainAccel.canPackLight(false, 0, -1)
             && !RenderpearlTerrainAccel.canPackLight(true, 125, -1)
-            && !RenderpearlTerrainAccel.canPackLight(true, 23, 24)
-            && RenderpearlTerrainAccel.canPackLight(true, 24, 24)
+            && !RenderpearlTerrainAccel.canPackLight(true, 32, RenderpearlTerrainAccel.COMPACT_FACE16_DIST)
+            && RenderpearlTerrainAccel.canPackLight(true, 33, RenderpearlTerrainAccel.COMPACT_FACE16_DIST)
             && RenderpearlTerrainAccel.canPackLight(true, 0, 0), "exact and distance rules");
     }
 
@@ -1303,10 +1341,15 @@ public final class ClientArrivalAccelTest {
             var box = (net.minecraft.world.phys.AABB) getBox.invoke(sec);
             check(box.minX == -32 && box.minY == 64 && box.minZ == 112 && box.maxX == -16
                 && box.maxY == 80 && box.maxZ == 128 && box == getBox.invoke(sec), "cached section bounds");
+            section.getMethod("setSectionNode", long.class).invoke(sec, 0L);
+            bb.set(sec, box); // Simulate a late store by a reader of the previous node.
+            var current = (net.minecraft.world.phys.AABB) getBox.invoke(sec);
+            check(current.minX == 0 && current.minY == 0 && current.minZ == 0 && current == bb.get(sec),
+                "a stale cached box is replaced on the next read");
             section.getMethod("reset").invoke(sec);
             check(bb.get(sec) == null, "reset clears box");
             RenderpearlTerrainAccel.terrainRebuildEnabled = false;
-            section.getMethod("setSectionNode", long.class).invoke(sec, 0L);
+            section.getMethod("setSectionNode", long.class).invoke(sec, node);
             check(bb.get(sec) != null, "bare Marrow allocates eagerly");
         } finally {
             RenderpearlTerrainAccel.terrainRebuildEnabled = saved;

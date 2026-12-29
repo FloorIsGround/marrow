@@ -406,6 +406,7 @@ public final class Mc264TerrainHooksTest {
                 }
                 if (Mc264TerrainHooks.CLS_RENDER_SECTION.equals(internal)) {
                     check(calls(pm, "setSectionNode", Mc264TerrainHooks.ACCEL, "useLazySectionBb")
+                        && calls(pm, "getBoundingBox", Mc264TerrainHooks.ACCEL, "isSectionBbCurrent")
                         && calls(pm, "getBoundingBox", Mc264TerrainHooks.ACCEL, "materializeSectionBb")
                         && calls(pm, "reset", Mc264TerrainHooks.ACCEL, "useLazySectionBb"), "lazy bb hooks");
                     check(Mc264TerrainHooks.patchClass(internal, patched, false, resolver) == null,
@@ -525,6 +526,12 @@ public final class Mc264TerrainHooksTest {
                         Set.of("addMainPass", "addCloudsPass", "addSkyPass", "blitSky"),
                         internal
                     );
+                    check(calls(pm, "prepareChunkRenders", internal, "extractSectionDrawGroups")
+                        && calls(pm, "prepareChunkRendersIndirect", internal, "extractSectionDrawGroups")
+                        && calls(pm, "extractSectionDrawGroups", Mc264TerrainHooks.ACCEL, "skipVanillaTerrainDraws"),
+                        "both vanilla paths guard packed terrain before draw extraction");
+                    check(Mc264TerrainHooks.patchClass(internal, patched, false, resolver) == null,
+                        "LevelRenderer retransform idempotent");
                     int prepCalls = 0;
                     for (MethodModel mm : pm.methods()) {
                         if (mm.code().isEmpty()) continue;
