@@ -4321,6 +4321,7 @@ public final class HostCoreRuntime {
 
     private static final Set<String> KNOWN_HOST_ONLY_PROPERTIES = Set.of(
         "marrow.abi.strict",
+        "marrow.accel.compact_face16_dist",
         "marrow.accel.light",
         "marrow.accel.lightPollBudgetUs",
         "marrow.accel.lightPollSmoothBurst",
@@ -4557,6 +4558,7 @@ public final class HostCoreRuntime {
                 || name.startsWith("marrow.share.")
                 || name.startsWith(WorldQueryCodec.PROP_PREFIX)
                 || PROP_BLOODSTREAM_GPU_PROFILE.equals(name)
+                || "marrow.accel.compact_face16_dist".equals(name)
                 || "marrow.accel.light".equals(name)
                 || "marrow.accel.lightPollBudgetUs".equals(name)
                 || "marrow.accel.lightPollSmoothBurst".equals(name)

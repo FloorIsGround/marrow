@@ -156,6 +156,17 @@ public final class Mc264TerrainHooksTest {
         return false;
     }
 
+    private static boolean calls(ClassModel model, String method, String owner, String name) {
+        for (MethodModel mm : model.methods()) {
+            if (!mm.methodName().equalsString(method)) continue;
+            for (CodeElement el : mm.code().orElseThrow()) {
+                if (el instanceof InvokeInstruction inv && inv.owner().asInternalName().equals(owner)
+                    && inv.name().equalsString(name)) return true;
+            }
+        }
+        return false;
+    }
+
     private static void verifyNoForbiddenMethodCalls(
         ClassModel cm, Set<String> forbiddenMethods, String clsName
     ) {
@@ -393,7 +404,17 @@ public final class Mc264TerrainHooksTest {
                     check(Mc264TerrainHooks.patchClass(internal, patched, false, resolver) == null,
                         "CompactVectorArray retransform idempotent");
                 }
+                if (Mc264TerrainHooks.CLS_RENDER_SECTION.equals(internal)) {
+                    check(calls(pm, "setSectionNode", Mc264TerrainHooks.ACCEL, "useLazySectionBb")
+                        && calls(pm, "getBoundingBox", Mc264TerrainHooks.ACCEL, "isSectionBbCurrent")
+                        && calls(pm, "getBoundingBox", Mc264TerrainHooks.ACCEL, "materializeSectionBb")
+                        && calls(pm, "reset", Mc264TerrainHooks.ACCEL, "useLazySectionBb"), "lazy bb hooks");
+                    check(Mc264TerrainHooks.patchClass(internal, patched, false, resolver) == null,
+                        "RenderSection retransform idempotent");
+                }
                 if (Mc264TerrainHooks.CLS_MESH_DATA.equals(internal)) {
+                    check(hasInterface(pm, "com/marrow/hostcore/Mc264TerrainHooks$MeshDataCompactAccess")
+                        && calls(pm, "vertexBuffer", "java/nio/ByteBuffer", "limit"), "compact vertex limit");
                     check(Mc264TerrainHooks.patchClass(internal, patched, false, resolver) == null,
                         "MeshData retransform idempotent");
                 }
@@ -505,6 +526,12 @@ public final class Mc264TerrainHooksTest {
                         Set.of("addMainPass", "addCloudsPass", "addSkyPass", "blitSky"),
                         internal
                     );
+                    check(calls(pm, "prepareChunkRenders", internal, "extractSectionDrawGroups")
+                        && calls(pm, "prepareChunkRendersIndirect", internal, "extractSectionDrawGroups")
+                        && calls(pm, "extractSectionDrawGroups", Mc264TerrainHooks.ACCEL, "skipVanillaTerrainDraws"),
+                        "both vanilla paths guard packed terrain before draw extraction");
+                    check(Mc264TerrainHooks.patchClass(internal, patched, false, resolver) == null,
+                        "LevelRenderer retransform idempotent");
                     int prepCalls = 0;
                     for (MethodModel mm : pm.methods()) {
                         if (mm.code().isEmpty()) continue;

@@ -3,6 +3,7 @@ package com.marrow.mc264;
 import com.google.common.collect.ImmutableMap;
 import com.marrow.bridge.MarrowPalettedContainerAccess;
 import com.marrow.hostcore.HostAbi;
+import com.marrow.hostcore.Mc264TerrainHooks.MeshDataCompactAccess;
 import com.marrow.hostcore.Mc264TerrainHooks.MetaHolder;
 import com.marrow.hostcore.Mc264TerrainHooks.RegionAccess;
 import com.marrow.hostcore.Mc264TerrainHooks.SectionCopyAccess;
@@ -157,6 +158,7 @@ import net.minecraft.world.level.material.Fluid;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.level.material.LavaFluid;
 import net.minecraft.world.level.material.WaterFluid;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.Shapes;
 import net.minecraft.world.phys.shapes.VoxelShape;
@@ -235,6 +237,10 @@ public final class RenderpearlTerrainAccel {
     public static final boolean DISABLE_COMPACT_QUAD = DISABLED.contains("compact_quad");
     /** Ablation flag: {@code terrain_shader}. */
     public static final boolean DISABLE_TERRAIN_SHADER = DISABLED.contains("terrain_shader");
+    private static final boolean DISABLE_COMPACT_FACE16 = DISABLE_COMPACT_QUAD || DISABLE_TERRAIN_SHADER
+        || DISABLED.contains("compact_face16") || DISABLED.contains("all");
+    static final int COMPACT_FACE16_DIST = Integer.getInteger("marrow.accel.compact_face16_dist", 33);
+    private static final boolean DISABLE_LAZY_SECTION_BB = DISABLED.contains("lazy_section_bb") || DISABLED.contains("all");
     /** Ablation flag: {@code fast_compile}. */
     public static final boolean DISABLE_FAST_COMPILE = DISABLED.contains("fast_compile");
     /** Ablation flag: {@code section_loop} (also disabled by {@code fast_compile} / {@code all}). */
@@ -279,6 +285,8 @@ public final class RenderpearlTerrainAccel {
     public static final boolean DISABLE_TERRAIN_MVP = DISABLED.contains("terrain_mvp") || DISABLED.contains("all");
     /** Ablation flag: {@code bucket_slabs}. */
     public static final boolean DISABLE_BUCKET_SLABS = DISABLED.contains("bucket_slabs") || DISABLED.contains("all");
+    private static final boolean DISABLE_DISTANT_SLABS = DISABLE_BUCKET_SLABS || DISABLED.contains("distant_slabs");
+    private static final int DISTANT_SLABS_DIST = 16;
     /** Ablation flag: {@code frustum_pad}. */
     public static final boolean DISABLE_FRUSTUM_PAD = DISABLED.contains("frustum_pad") || DISABLED.contains("all");
     /** Ablation flag: {@code sw_occ_gate}. */
@@ -350,6 +358,7 @@ public final class RenderpearlTerrainAccel {
     private static final ChunkSectionLayer[] LAYERS = ChunkSectionLayer.values();
 
     private static final int FACE_BYTES = 32;
+    private static final int COMPACT_FACE_BYTES = 16;
     private static final int COMPACT_BAKED_CORNER_BYTES = 16;
     private static final int COMPACT_BAKED_QUAD_BYTES = 64;
     private static final int SECTION_INFO_BYTES = 24;
@@ -529,6 +538,7 @@ public final class RenderpearlTerrainAccel {
     private static long statMappedStagingBytesCopied;
     private static final AtomicInteger MAPPED_STAGING_ROTATE_PENDING = new AtomicInteger();
     private static final AtomicLong STAT_SECTIONS_COMPILED = new AtomicLong();
+    private static final AtomicLong STAT_FACE16 = new AtomicLong();
     private static final AtomicLong STAT_LAYERS_BUCKETED = new AtomicLong();
     private static final AtomicLong STAT_COMPACT_QUADS_WRITTEN = new AtomicLong();
     private static final AtomicLong STAT_COMPACT_QUADS_CLAMPED = new AtomicLong();
@@ -605,6 +615,42 @@ public final class RenderpearlTerrainAccel {
     public static void syncFromHooksMask(long activeHooksMask) {
         terrainRebuildEnabled = FORCE_ENABLED || (activeHooksMask & HostAbi.HOOK_TERRAIN_REBUILD) != 0L;
         terrainDrawEnabled = FORCE_ENABLED || (activeHooksMask & HostAbi.HOOK_TERRAIN_DRAW) != 0L;
+        worldGbufferActive = (activeHooksMask & HostAbi.HOOK_WORLD_GBUFFER) != 0L;
+        if (!terrainDrawEnabled || worldGbufferActive) {
+            invalidateCompactFace16IfNeeded();
+        }
+    }
+
+    static boolean canUseCompactFace16() {
+        // Even fragment-only hooks add vertex varyings that fetch the second face texel.
+        return !DISABLE_COMPACT_FACE16 && terrainDrawEnabled && terrainIndirectActive && TerrainShaderAccel.compactQuadActive
+            && !compactFace16ResetPending && !worldGbufferActive && !TerrainShaderAccel.isShaderpackOrGbufferActive()
+            && TerrainShaderHooks.activePlan().isEmpty() && !TerrainStrandSubdivider.isEnabled()
+            && !Mc264Adapter.isBloodstreamNativeActive() && !Mc264Adapter.isBloodstreamZipActive();
+    }
+
+    /** Both vanilla draw paths use extractSectionDrawGroups and assume a 32-byte stride. */
+    public static boolean skipVanillaTerrainDraws() {
+        terrainIndirectActive = false;
+        return invalidateCompactFace16IfNeeded() || anyCompactFace16Uploaded;
+    }
+
+    /** Keep 32-byte-only consumers off resident compact meshes until invalidateCompiledGeometry runs. */
+    public static boolean invalidateCompactFace16IfNeeded() {
+        if (anyCompactFace16Uploaded && !compactFace16ResetPending) {
+            Minecraft mc = Minecraft.getInstance();
+            if (mc != null && mc.levelExtractor != null && mc.levelRenderer != null && mc.level != null) {
+                compactFace16ResetPending = true;
+                if (mc.isSameThread()) {
+                    mc.levelExtractor.allChanged();
+                } else {
+                    mc.execute(() -> {
+                        if (compactFace16ResetPending && mc.levelExtractor != null) mc.levelExtractor.allChanged();
+                    });
+                }
+            }
+        }
+        return compactFace16ResetPending;
     }
 
     /** Returns an unmodifiable snapshot of animated sprites referenced by visible terrain sections. */
@@ -741,10 +787,40 @@ public final class RenderpearlTerrainAccel {
         bumpMeshUploadEpoch();
     }
 
+    private static volatile int camSecX, camSecZ;
+    private static volatile boolean camSecReady;
+    private static volatile boolean worldGbufferActive;
+    static volatile boolean terrainIndirectActive;
+    private static volatile boolean anyCompactFace16Uploaded;
+    private static volatile boolean compactFace16ResetPending;
     private static volatile int compileCacheEpoch;
+
+    /** Invoked by RenderSection.setSectionNode and reset. */
+    public static boolean useLazySectionBb() {
+        return terrainRebuildEnabled && !DISABLE_LAZY_SECTION_BB;
+    }
+
+    /** AABB coordinates are final, but a racing reader can cache a box for the previous volatile node. */
+    public static boolean isSectionBbCurrent(AABB box, long node) {
+        return box != null && box.minX == SectionPos.sectionToBlockCoord(SectionPos.x(node))
+            && box.minY == SectionPos.sectionToBlockCoord(SectionPos.y(node))
+            && box.minZ == SectionPos.sectionToBlockCoord(SectionPos.z(node));
+    }
+
+    /** Reconstruct the section bounds from a single node snapshot. */
+    public static AABB materializeSectionBb(long node) {
+        int x = SectionPos.sectionToBlockCoord(SectionPos.x(node));
+        int y = SectionPos.sectionToBlockCoord(SectionPos.y(node));
+        int z = SectionPos.sectionToBlockCoord(SectionPos.z(node));
+        return new AABB(x, y, z, x + 16, y + 16, z + 16);
+    }
 
     /** Invalidates cached draw lists and dirty-scan state on level/geometry reset. */
     public static void onLevelReset() {
+        camSecReady = false;
+        terrainIndirectActive = false;
+        anyCompactFace16Uploaded = false;
+        compactFace16ResetPending = false;
         compileCacheEpoch++;
         BlockModelAccel.invalidateCaches();
         bumpVisibleSectionsEpoch();
@@ -832,7 +908,7 @@ public final class RenderpearlTerrainAccel {
                 + "quads(total=%d,drawn=%d,bucketCulled=%d,%.1f%%,occCulled=%d,unassigned=%d,unbucketed=%d) cmds=%d groups=%d "
                 + "last(vis=%d,frustum=%d,fog=%d,occ=%d/%dq/%db,quads=%d,culled=%d/%.1f%%,unassigned=%d,cmds=%d,groups=%d) "
                 + "uploads(skip=%d,run=%d) dirtyScan(skip=%d,def=%d,full=%d) resort(skip=%d,run=%d) "
-                + "compile(sec=%d,fast=%d,emptySkip=%d,solidSkip=%d,buriedBlk=%d,buriedFld=%d,aoFast=%d/%d,fusedAo=%d/%d,lightLayer=%d/%d,fluidQuad=%d/%d/%d,fluidStill=%d,visFast=%d/%d/%d,bucketed=%d,compactQuads=%d,clamped=%d,lightHit=%.1f%%) "
+                + "compile(sec=%d,fast=%d,emptySkip=%d,solidSkip=%d,buriedBlk=%d,buriedFld=%d,aoFast=%d/%d,fusedAo=%d/%d,lightLayer=%d/%d,fluidQuad=%d/%d/%d,fluidStill=%d,visFast=%d/%d/%d,bucketed=%d,face16=%d,compactQuads=%d,clamped=%d,lightHit=%.1f%%) "
                 + "heaps(v=%dMiB,i=%dMiB,stg=%dMiB) animSprites=%d disabled=%s",
             terrainRebuildEnabled, terrainDrawEnabled, TerrainShaderAccel.compactQuadActive,
             TerrainShaderAccel.terrainMvpActive,
@@ -861,7 +937,7 @@ public final class RenderpearlTerrainAccel {
             STAT_FLUID_QUAD_HITS.get(), STAT_FLUID_QUAD_MISSES.get(), STAT_FLUID_QUAD_OVERFLOW.get(),
             STAT_FLUID_STILL_FAST.get(),
             STAT_VIS_FAST_OPEN.get(), STAT_VIS_FAST_SOLID.get(), STAT_VIS_FAST_BFS.get(),
-            STAT_LAYERS_BUCKETED.get(),
+            STAT_LAYERS_BUCKETED.get(), STAT_FACE16.get(),
             STAT_COMPACT_QUADS_WRITTEN.get(), STAT_COMPACT_QUADS_CLAMPED.get(), lightHitPct,
             statLastVertexHeapBytes >>> 20, statLastIndexHeapBytes >>> 20, statLastStagingBytes >>> 20,
             Math.max(visibleAnimatedSprites.length, statPeakAnimSprites), DISABLED
@@ -1075,8 +1151,11 @@ public final class RenderpearlTerrainAccel {
         CompiledSectionMesh mesh,
         SectionCompiler.Results results
     ) {
-        if ((!terrainRebuildEnabled && !terrainDrawEnabled)
-            || !(mesh instanceof MetaHolder holder) || results == null) {
+        if (!(mesh instanceof MetaHolder holder) || results == null) {
+            return;
+        }
+        // The mask can change after a worker packed a layer. Its stride must survive that transition.
+        if (!terrainRebuildEnabled && !terrainDrawEnabled && !hasCompactLayer(results)) {
             return;
         }
         CompileContext ctx = TL_COMPILE.get();
@@ -1127,6 +1206,16 @@ public final class RenderpearlTerrainAccel {
         }
     }
 
+    private static boolean hasCompactLayer(SectionCompiler.Results results) {
+        for (ChunkSectionLayer layer : LAYERS) {
+            if (results.renderedLayers.get(layer) instanceof MeshDataCompactAccess access
+                && access.marrow$compactVertexBytes() > 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static void populateMeshLayers(
         MeshMeta meta, Map<ChunkSectionLayer, MeshData> rendered, CompileContext ctx
     ) {
@@ -1138,7 +1227,8 @@ public final class RenderpearlTerrainAccel {
             MeshData.DrawState ds = md.drawState();
             boolean customIdx = md.indexBuffer() != null;
             BucketData bd = ctx != null ? ctx.layerBuckets[ord] : null;
-            meta.setLayer(ord, new LayerMeta(ds.indexCount(), ds.indexType(), customIdx, bd));
+            boolean compactFace16 = md instanceof MeshDataCompactAccess access && access.marrow$compactVertexBytes() > 0;
+            meta.setLayer(ord, new LayerMeta(ds.indexCount(), ds.indexType(), customIdx, bd, compactFace16));
         }
     }
 
@@ -1183,6 +1273,8 @@ public final class RenderpearlTerrainAccel {
                 DispatcherMeta dm = (DispatcherMeta) dh.marrow$getMeta();
                 if (lm != null && dm != null) {
                     if (!isIndex) {
+                        // A worker may have started packing before the last level reset.
+                        if (lm.compactFace16) anyCompactFace16Uploaded = true;
                         UberGpuBuffer<SectionMesh> vb = dm.vertexBufs[ord];
                         if (vb != null) {
                             TlsfAllocator.Allocation alloc = vb.getAllocation(mesh);
@@ -1190,7 +1282,7 @@ public final class RenderpearlTerrainAccel {
                                 long off = alloc.getOffsetFromHeap();
                                 lm.vertexBuffer = vb.getGpuBuffer(alloc);
                                 lm.vertexTexelOffset = (int) (off >>> 4);
-                                lm.bakedTexelOffset = (int) ((off + (long) lm.faceCount * FACE_BYTES) >>> 4);
+                                lm.bakedTexelOffset = bakedTexelOffset(off, lm.faceCount, lm.compactFace16);
                             } else {
                                 boolean wasReady = lm.ready;
                                 lm.vertexBuffer = null;
@@ -1273,13 +1365,13 @@ public final class RenderpearlTerrainAccel {
             if (draw == null) {
                 continue;
             }
-            LayerMeta lm = new LayerMeta(draw.indexCount(), draw.indexType(), draw.hasCustomIndexBuffer(), null);
+            LayerMeta lm = new LayerMeta(draw.indexCount(), draw.indexType(), draw.hasCustomIndexBuffer(), null, false);
             SectionRenderDispatcher.RenderSectionBufferSlice slice = dispatcher.getRenderSectionSlice(mesh, layer);
             if (slice != null) {
                 long vOff = slice.vertexBufferOffset();
                 lm.vertexBuffer = slice.vertexBuffer();
                 lm.vertexTexelOffset = (int) (vOff >>> 4);
-                lm.bakedTexelOffset = (int) ((vOff + (long) lm.faceCount * FACE_BYTES) >>> 4);
+                lm.bakedTexelOffset = bakedTexelOffset(vOff, lm.faceCount, lm.compactFace16);
                 if (lm.hasCustomIndexBuffer && slice.indexBuffer() != null && lm.indexType != null) {
                     lm.indexBuffer = slice.indexBuffer();
                     lm.firstIndex = (int) (slice.indexBufferOffset() / lm.indexType.bytes);
@@ -1336,7 +1428,13 @@ public final class RenderpearlTerrainAccel {
         LevelRenderState levelRenderState,
         OptionsRenderState optionsRenderState
     ) {
-        if (!terrainDrawEnabled) {
+        // Reaching this path confirms both device support and the active frame's MDI selection.
+        terrainIndirectActive = true;
+        // Catch shader reloads and workers finishing a build across a hook-mask change.
+        if (anyCompactFace16Uploaded && !canUseCompactFace16()) {
+            invalidateCompactFace16IfNeeded();
+        }
+        if (!terrainDrawEnabled && !compactFace16ResetPending) {
             return null;
         }
         statPrepareCalls++;
@@ -1347,14 +1445,16 @@ public final class RenderpearlTerrainAccel {
         st.curTexW = atlasView.getWidth(0);
         st.curTexH = atlasView.getHeight(0);
         st.curSortTranslucent = sortTranslucent;
-        st.curDispatcher = levelRenderer.sectionRenderDispatcher();
+        // allChanged is deferred. Never submit a cached draw to an incompatible shader in the meantime.
+        boolean skipOldMeshes = compactFace16ResetPending;
+        st.curDispatcher = skipOldMeshes ? null : levelRenderer.sectionRenderDispatcher();
         initFrameParams(st, modelView, levelRenderState, optionsRenderState, sortTranslucent);
         updateFrameTimingAndMotion(st);
 
         long visEpoch = visibleSectionsEpoch;
         long meshEpoch = meshUploadEpoch;
         ChunkSectionsToRender out;
-        if (isDrawCacheHit(st, levelRenderer, visEpoch, meshEpoch)) {
+        if (!skipOldMeshes && isDrawCacheHit(st, levelRenderer, visEpoch, meshEpoch)) {
             if (st.curUseFrustum || st.curUseSwOcc) {
                 st.cachedLastSeenMvp.set(st.scratchMvp);
             }
@@ -1384,6 +1484,9 @@ public final class RenderpearlTerrainAccel {
         st.curCamX = camPos.x;
         st.curCamY = camPos.y;
         st.curCamZ = camPos.z;
+        camSecX = Mth.floor(camPos.x) >> 4;
+        camSecZ = Mth.floor(camPos.z) >> 4;
+        camSecReady = cam != null && cam.pos != null;
 
         long fadeMs = Util.toMillis(opts.chunkSectionFadeInTime);
         st.curFadeDurationMs = fadeMs;
@@ -2427,7 +2530,7 @@ public final class RenderpearlTerrainAccel {
      * while avoiding {@code Double.doubleToRawLongBits}/{@code longBitsToDouble} cross-domain
      * moves and per-axis array stores on every visible section.
      */
-    private static int computeBucketVisMask(DrawState st, BucketData bd, int ox, int oy, int oz) {
+    static int computeBucketVisMask(DrawState st, BucketData bd, int ox, int oy, int oz) {
         double eps = st.curBucketEps;
         double camX = st.curCamX;
         double camY = st.curCamY;
@@ -5906,7 +6009,7 @@ public final class RenderpearlTerrainAccel {
             return;
         }
         ByteBuffer vb = meshData.vertexBuffer();
-        if (!vb.isDirect() || layer.vertexBufferFaceSize() != FACE_BYTES) {
+        if (vb == null || !vb.isDirect() || layer.vertexBufferFaceSize() != FACE_BYTES) {
             return;
         }
         long base = MemoryUtil.memAddress(vb);
@@ -5920,17 +6023,53 @@ public final class RenderpearlTerrainAccel {
             return;
         }
         classifyUniqueQuads(ctx, bakedQuads, quadCount, doBuckets);
-        if (!doBuckets) {
-            scanFacesBoundsOnly(ctx, base, faceCount, compact);
-            return;
+        boolean anySubNibbleLight;
+        if (doBuckets) {
+            anySubNibbleLight = scanFacesAndBucket(ctx, base, faceCount, compact);
+            BucketData bd = partitionFacesIntoBuckets(ctx, base, faceCount);
+            int ord = layer.ordinal();
+            if (ord < LAYER_COUNT) {
+                ctx.layerBuckets[ord] = bd;
+            }
+            STAT_LAYERS_BUCKETED.incrementAndGet();
+        } else {
+            anySubNibbleLight = scanFacesBoundsOnly(ctx, base, faceCount, compact);
         }
-        scanFacesAndBucket(ctx, base, faceCount, compact);
-        BucketData bd = partitionFacesIntoBuckets(ctx, base, faceCount);
-        int ord = layer.ordinal();
-        if (ord >= 0 && ord < LAYER_COUNT) {
-            ctx.layerBuckets[ord] = bd;
+        if (compact && !layer.translucent() && layer.ordinal() < LAYER_COUNT && quadCount < 0xFFFF && ctx.active
+            && canPackLight(anySubNibbleLight, ctx.sectionChebDist, COMPACT_FACE16_DIST)
+            && canUseCompactFace16() && meshData instanceof MeshDataCompactAccess access
+            && vb.remaining() == (long) faceCount * FACE_BYTES + (long) quadCount * COMPACT_BAKED_QUAD_BYTES) {
+            compactFaces32To16InPlace(vb, faceCount, quadCount);
+            access.marrow$setCompactVertexBytes(vb.limit() - faceCount * (FACE_BYTES - COMPACT_FACE_BYTES));
+            anyCompactFace16Uploaded = true;
+            STAT_FACE16.addAndGet(faceCount);
         }
-        STAT_LAYERS_BUCKETED.incrementAndGet();
+    }
+
+    // The threshold applies at rebuild time. A negative value keeps only exact 4-bit layers.
+    static boolean canPackLight(boolean anySubNibbleLight, int dist, int threshold) {
+        return !anySubNibbleLight || (threshold >= 0 && dist >= threshold);
+    }
+
+    private static int packCornerLight(int light) {
+        int block = Math.min(15, ((light & 255) + 8) >>> 4);
+        int sky = Math.min(15, (((light >>> 8) & 255) + 8) >>> 4);
+        return block | (sky << 4);
+    }
+
+    /** The first 12 bytes already contain the short quad index. Fold four lights into the last word. */
+    static void compactFaces32To16InPlace(ByteBuffer vb, int faceCount, int quadCount) {
+        vb.order(ByteOrder.LITTLE_ENDIAN);
+        int src = vb.position(), dst = src;
+        for (int f = 0; f < faceCount; f++, src += FACE_BYTES, dst += COMPACT_FACE_BYTES) {
+            int l01 = vb.getInt(src + 12), l23 = vb.getInt(src + 16);
+            vb.putLong(dst, vb.getLong(src));
+            vb.putInt(dst + 8, vb.getInt(src + 8));
+            vb.putInt(dst + 12, packCornerLight(l01) | (packCornerLight(l01 >>> 16) << 8)
+                | (packCornerLight(l23) << 16) | (packCornerLight(l23 >>> 16) << 24));
+        }
+        // Absolute bulk put handles overlap when the baked tail is larger than the space saved.
+        vb.put(dst, vb, src, quadCount * COMPACT_BAKED_QUAD_BYTES);
     }
 
     private static BuilderState detachBuilderState(SectionBufferBuilder builder) {
@@ -6018,7 +6157,7 @@ public final class RenderpearlTerrainAccel {
         }
     }
 
-    private static void scanFacesBoundsOnly(
+    private static boolean scanFacesBoundsOnly(
         CompileContext ctx, long base, int faceCount, boolean compact
     ) {
         float[] qMinX = ctx.qMinX, qMaxX = ctx.qMaxX;
@@ -6026,12 +6165,15 @@ public final class RenderpearlTerrainAccel {
         float[] qMinZ = ctx.qMinZ, qMaxZ = ctx.qMaxZ;
         float sMinX = ctx.minX, sMinY = ctx.minY, sMinZ = ctx.minZ;
         float sMaxX = ctx.maxX, sMaxY = ctx.maxY, sMaxZ = ctx.maxZ;
+        boolean anySubNibbleLight = false;
         for (int f = 0; f < faceCount; f++) {
             long fp = base + ((long) f << 5);
             int posPacked = MemoryUtil.memGetInt(fp);
             int bqIdx = MemoryUtil.memGetInt(fp + 20L);
             if (compact) {
                 stuffOneCompactIndex(fp, bqIdx);
+                int l01 = MemoryUtil.memGetInt(fp + 12L), l23 = MemoryUtil.memGetInt(fp + 16L);
+                anySubNibbleLight |= ((l01 | l23) & 0x0F0F0F0F) != 0;
             }
             float ox = ((posPacked & 0xFF) - 7) * INV_15;
             float oy = (((posPacked >>> 8) & 0xFF) - 7) * INV_15;
@@ -6044,9 +6186,10 @@ public final class RenderpearlTerrainAccel {
             sMaxZ = Math.max(sMaxZ, oz + qMaxZ[bqIdx]);
         }
         ctx.storeBounds(sMinX, sMinY, sMinZ, sMaxX, sMaxY, sMaxZ);
+        return anySubNibbleLight;
     }
 
-    private static void scanFacesAndBucket(
+    private static boolean scanFacesAndBucket(
         CompileContext ctx, long base, int faceCount, boolean compact
     ) {
         ctx.ensureFaceCapacity(faceCount);
@@ -6059,12 +6202,15 @@ public final class RenderpearlTerrainAccel {
         ctx.resetBucketScan();
         float sMinX = ctx.minX, sMinY = ctx.minY, sMinZ = ctx.minZ;
         float sMaxX = ctx.maxX, sMaxY = ctx.maxY, sMaxZ = ctx.maxZ;
+        boolean anySubNibbleLight = false;
         for (int f = 0; f < faceCount; f++) {
             long fp = base + ((long) f << 5);
             int posPacked = MemoryUtil.memGetInt(fp);
             int bqIdx = MemoryUtil.memGetInt(fp + 20L);
             if (compact) {
                 stuffOneCompactIndex(fp, bqIdx);
+                int l01 = MemoryUtil.memGetInt(fp + 12L), l23 = MemoryUtil.memGetInt(fp + 16L);
+                anySubNibbleLight |= ((l01 | l23) & 0x0F0F0F0F) != 0;
             }
             float ox = ((posPacked & 0xFF) - 7) * INV_15;
             float oy = (((posPacked >>> 8) & 0xFF) - 7) * INV_15;
@@ -6082,6 +6228,7 @@ public final class RenderpearlTerrainAccel {
             subCounts[sub]++;
         }
         ctx.storeBounds(sMinX, sMinY, sMinZ, sMaxX, sMaxY, sMaxZ);
+        return anySubNibbleLight;
     }
 
     static int updateBucketPlane(float[] ext, int b, float ox, float oy, float oz, float qp) {
@@ -6104,11 +6251,16 @@ public final class RenderpearlTerrainAccel {
         return (b << 4) | s;
     }
 
+    static boolean useSlabTable(int dist) {
+        return !DISABLE_BUCKET_SLABS && (DISABLE_DISTANT_SLABS || dist < DISTANT_SLABS_DIST);
+    }
+
     static BucketData partitionFacesIntoBuckets(CompileContext ctx, long base, int faceCount) {
         int[] counts = ctx.counts;
         int[] subCounts = ctx.subCounts;
         int[] cursor = ctx.cursor;
-        boolean useSlabs = !DISABLE_BUCKET_SLABS && faceCount <= 0xFFFF && counts[BUCKET_UNASSIGNED] < faceCount;
+        boolean useSlabs = useSlabTable(ctx.sectionChebDist) && faceCount <= 0xFFFF
+            && counts[BUCKET_UNASSIGNED] < faceCount;
         boolean anyMultiSlab = false;
         int offset = 0;
         int nonEmptySubs = 0;
@@ -6404,12 +6556,21 @@ public final class RenderpearlTerrainAccel {
         }
     }
 
+    static int bakedTexelOffset(long off, int faceCount, boolean compactFace16) {
+        long bakedOff = (off + (long) faceCount * (compactFace16 ? COMPACT_FACE_BYTES : FACE_BYTES)) >>> 4;
+        if (bakedOff > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("Baked quad offset exceeds signed texel range");
+        }
+        return compactFace16 ? (int) bakedOff | Integer.MIN_VALUE : (int) bakedOff;
+    }
+
     private static final class LayerMeta {
         final int indexCount;
         final int faceCount;
         final IndexType indexType;
         final boolean hasCustomIndexBuffer;
         final BucketData buckets;
+        final boolean compactFace16;
         GpuBuffer vertexBuffer;
         int vertexTexelOffset;
         int bakedTexelOffset;
@@ -6417,7 +6578,8 @@ public final class RenderpearlTerrainAccel {
         int firstIndex;
         volatile boolean ready;
 
-        LayerMeta(int indexCount, IndexType indexType, boolean hasCustomIndexBuffer, BucketData buckets) {
+        LayerMeta(int indexCount, IndexType indexType, boolean hasCustomIndexBuffer, BucketData buckets, boolean compactFace16) {
+            this.compactFace16 = compactFace16;
             this.indexCount = indexCount;
             this.faceCount = indexCount / 6;
             this.indexType = indexType;
@@ -6968,6 +7130,7 @@ public final class RenderpearlTerrainAccel {
         Fluid lastFluid;
         boolean hasBounds;
         float minX, minY, minZ, maxX, maxY, maxZ;
+        int sectionChebDist;
         final BucketData[] layerBuckets = new BucketData[LAYER_COUNT];
         final ReferenceOpenHashSet<SpriteContents> animatedSprites = new ReferenceOpenHashSet<>(8);
         SectionCompiler.Results finishedResults;
@@ -7205,6 +7368,7 @@ public final class RenderpearlTerrainAccel {
         void begin(SectionPos pos, boolean trackOcc) {
             active = true;
             sectionKey = pos.asLong();
+            sectionChebDist = camSecReady ? Math.max(Math.abs(pos.x() - camSecX), Math.abs(pos.z() - camSecZ)) : 0;
             originX = pos.minBlockX();
             originY = pos.minBlockY();
             originZ = pos.minBlockZ();

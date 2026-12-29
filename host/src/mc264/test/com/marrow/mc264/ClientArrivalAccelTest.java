@@ -1,15 +1,22 @@
 package com.marrow.mc264;
 
+import com.marrow.hostcore.HostAbi;
+import com.marrow.hostcore.Mc264TerrainHooks;
 import com.marrow.hostcore.Mc264TerrainHooks.TaskQueueAccess;
 import com.marrow.hostcore.Mc264TerrainHooks.TaskStateAccess;
+import com.mojang.blaze3d.vertex.MeshData;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.Deque;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicInteger;
+import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
 import net.minecraft.client.renderer.chunk.CompiledSectionMesh;
+import net.minecraft.client.renderer.chunk.SectionCompiler;
 import net.minecraft.client.renderer.chunk.SectionMesh;
 import net.minecraft.client.renderer.chunk.SectionRenderDispatcher;
 import net.minecraft.client.renderer.chunk.VisGraph;
@@ -1183,7 +1190,10 @@ public final class ClientArrivalAccelTest {
     }
 
     /** Test suite entrypoint invoked by {@code build-core.sh} and {@code build-core.ps1}. */
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
+        testCompactFaceGuards();
+        testCompactFaces();
+        testLazySectionBb();
         testLightPollBudget();
         testVisibilityParity();
         testIssue3950RowSpanFloodParity();
@@ -1193,6 +1203,157 @@ public final class ClientArrivalAccelTest {
         testMovingCameraLazyHeap();
         testTerrainBucketPartition();
         System.out.println("[ClientArrivalAccelTest] OK (" + checks + " checks)");
+    }
+
+    private static void testCompactFaceGuards() {
+        boolean rebuild = RenderpearlTerrainAccel.terrainRebuildEnabled;
+        boolean draw = RenderpearlTerrainAccel.terrainDrawEnabled;
+        boolean indirect = RenderpearlTerrainAccel.terrainIndirectActive;
+        boolean compact = TerrainShaderAccel.compactQuadActive;
+        boolean pack = TerrainShaderAccel.shaderpackActive;
+        try {
+            TerrainShaderAccel.compactQuadActive = true;
+            TerrainShaderAccel.shaderpackActive = false;
+            RenderpearlTerrainAccel.terrainDrawEnabled = true;
+            check(!RenderpearlTerrainAccel.canUseCompactFace16(), "no packing before the first indirect draw");
+            RenderpearlTerrainAccel.terrainIndirectActive = true;
+            RenderpearlTerrainAccel.terrainDrawEnabled = false;
+            check(!RenderpearlTerrainAccel.canUseCompactFace16(), "vanilla draw needs 32-byte faces");
+            RenderpearlTerrainAccel.terrainDrawEnabled = true;
+            TerrainShaderAccel.shaderpackActive = true;
+            check(!RenderpearlTerrainAccel.canUseCompactFace16(), "late shaderpack overrides compact latch");
+            TerrainShaderAccel.shaderpackActive = false;
+            RenderpearlTerrainAccel.syncFromHooksMask(HostAbi.HOOK_TERRAIN_DRAW | HostAbi.HOOK_WORLD_GBUFFER);
+            check(!RenderpearlTerrainAccel.canUseCompactFace16(), "G-buffer needs the second texel");
+            RenderpearlTerrainAccel.syncFromHooksMask(HostAbi.HOOK_TERRAIN_DRAW);
+            if (HAS_COMMONS_LANG3) {
+                check(RenderpearlTerrainAccel.canUseCompactFace16(), "unhooked compact shader accepts 16-byte faces");
+            }
+            check(!RenderpearlTerrainAccel.skipVanillaTerrainDraws() && !RenderpearlTerrainAccel.canUseCompactFace16(),
+                "direct draws disable packing and proceed without resident packed layers");
+            RenderpearlTerrainAccel.syncFromHooksMask(0L);
+            if (HAS_COMMONS_LANG3) testPackedMeshAfterDisable();
+        } finally {
+            RenderpearlTerrainAccel.syncFromHooksMask(0L);
+            RenderpearlTerrainAccel.terrainRebuildEnabled = rebuild;
+            RenderpearlTerrainAccel.terrainDrawEnabled = draw;
+            RenderpearlTerrainAccel.terrainIndirectActive = indirect;
+            TerrainShaderAccel.compactQuadActive = compact;
+            TerrainShaderAccel.shaderpackActive = pack;
+        }
+    }
+
+    private static void testPackedMeshAfterDisable() {
+        class Layer extends MeshData implements Mc264TerrainHooks.MeshDataCompactAccess {
+            int bytes;
+            Layer() { super(null, new DrawState(4, 6, null, null)); }
+            public int marrow$compactVertexBytes() { return bytes; }
+            public void marrow$setCompactVertexBytes(int value) { bytes = value; }
+        }
+        class Mesh extends CompiledSectionMesh implements Mc264TerrainHooks.MetaHolder {
+            Object meta;
+            Mesh(SectionCompiler.Results results) { super(null, results, 0L); }
+            public Object marrow$getMeta() { return meta; }
+            public void marrow$setMeta(Object value) { meta = value; }
+        }
+        var results = new SectionCompiler.Results();
+        var layer = new Layer();
+        results.renderedLayers.put(ChunkSectionLayer.SOLID, layer);
+        var vanilla = new Mesh(results);
+        RenderpearlTerrainAccel.onCompiledSectionMeshInit(vanilla, results);
+        check(vanilla.meta == null, "bare mesh stays unmodified");
+        layer.marrow$setCompactVertexBytes(80);
+        var packed = new Mesh(results);
+        RenderpearlTerrainAccel.onCompiledSectionMeshInit(packed, results);
+        check(packed.meta instanceof RenderpearlTerrainAccel.MeshMeta meta && meta.solid != null,
+            "packed layer retains metadata after draw and rebuild are disabled");
+    }
+
+    private static void testCompactFaces() {
+        check(RenderpearlTerrainAccel.useSlabTable(15) && !RenderpearlTerrainAccel.useSlabTable(16),
+            "slab table boundary");
+        var vb = ByteBuffer.allocateDirect(64 + 128).order(ByteOrder.LITTLE_ENDIAN);
+        for (int i = 0; i < vb.capacity(); i++) vb.put(i, (byte) i);
+        vb.putInt(12, 0xF00010F0).putInt(16, 0x4050B0C0);
+        vb.putInt(44, 0x0807FFF8).putInt(48, 0xE8E77F78);
+        RenderpearlTerrainAccel.compactFaces32To16InPlace(vb, 2, 2);
+        for (int i = 0; i < 12; i++) {
+            check(vb.get(i) == i && vb.get(16 + i) == i + 32, "face headers preserved");
+        }
+        check(vb.getInt(12) == 0x45BCF01F, "four exact block and sky pairs");
+        check(vb.getInt(28) == 0xFE8810FF, "round half up and saturate");
+        for (int i = 0; i < 128; i++) check(vb.get(32 + i) == (byte) (64 + i), "overlapping baked tail");
+        check(RenderpearlTerrainAccel.bakedTexelOffset(64, 2, true) == (Integer.MIN_VALUE | 6)
+            && RenderpearlTerrainAccel.bakedTexelOffset(64, 2, false) == 8, "stride and sign flag");
+        try {
+            RenderpearlTerrainAccel.bakedTexelOffset(1L << 35, 1, true);
+            throw new AssertionError("offset collides with the format flag");
+        } catch (IllegalArgumentException expected) {
+            checks++;
+        }
+        check(RenderpearlTerrainAccel.canPackLight(false, 0, -1)
+            && !RenderpearlTerrainAccel.canPackLight(true, 125, -1)
+            && !RenderpearlTerrainAccel.canPackLight(true, 32, RenderpearlTerrainAccel.COMPACT_FACE16_DIST)
+            && RenderpearlTerrainAccel.canPackLight(true, 33, RenderpearlTerrainAccel.COMPACT_FACE16_DIST)
+            && RenderpearlTerrainAccel.canPackLight(true, 0, 0), "exact and distance rules");
+    }
+
+    private static void testLazySectionBb() throws Exception {
+        boolean saved = RenderpearlTerrainAccel.terrainRebuildEnabled;
+        try {
+            RenderpearlTerrainAccel.terrainRebuildEnabled = false;
+            check(!RenderpearlTerrainAccel.useLazySectionBb(), "bare Marrow keeps eager boxes");
+            RenderpearlTerrainAccel.terrainRebuildEnabled = true;
+            check(RenderpearlTerrainAccel.useLazySectionBb(), "rebuild enables lazy boxes");
+            if (!HAS_COMMONS_LANG3) return; // SectionPos requires the full runtime.
+            // Load the nest host with the patched section for private dispatcher field access.
+            class Loader extends ClassLoader {
+                Class<?> load(String key) throws Exception {
+                    try (var in = getResourceAsStream(key + ".class")) {
+                        byte[] bytes = in.readAllBytes();
+                        if (key.equals(Mc264TerrainHooks.CLS_RENDER_SECTION)) {
+                            bytes = Mc264TerrainHooks.patchClass(key, bytes, false,
+                                java.lang.classfile.ClassHierarchyResolver.ofResourceParsing(this));
+                        }
+                        return defineClass(key.replace('/', '.'), bytes, 0, bytes.length);
+                    }
+                }
+            }
+            var loader = new Loader();
+            var dispatcher = loader.load(Mc264TerrainHooks.CLS_DISPATCHER);
+            var section = loader.load(Mc264TerrainHooks.CLS_RENDER_SECTION);
+            var uc = Class.forName("sun.misc.Unsafe");
+            var uf = uc.getDeclaredField("theUnsafe");
+            uf.setAccessible(true);
+            var outer = uc.getMethod("allocateInstance", Class.class).invoke(uf.get(null), dispatcher);
+            var lock = dispatcher.getDeclaredField("copyLock");
+            lock.setAccessible(true);
+            lock.set(outer, new java.util.concurrent.locks.ReentrantLock());
+            var buffers = dispatcher.getDeclaredField("chunkUberBuffers");
+            buffers.setAccessible(true);
+            buffers.set(outer, java.util.Map.of());
+            long node = net.minecraft.core.SectionPos.asLong(-2, 4, 7);
+            var sec = section.getConstructor(dispatcher, int.class, long.class).newInstance(outer, 0, node);
+            var bb = section.getDeclaredField("bb");
+            bb.setAccessible(true);
+            check(bb.get(sec) == null, "setSectionNode defers box");
+            var getBox = section.getMethod("getBoundingBox");
+            var box = (net.minecraft.world.phys.AABB) getBox.invoke(sec);
+            check(box.minX == -32 && box.minY == 64 && box.minZ == 112 && box.maxX == -16
+                && box.maxY == 80 && box.maxZ == 128 && box == getBox.invoke(sec), "cached section bounds");
+            section.getMethod("setSectionNode", long.class).invoke(sec, 0L);
+            bb.set(sec, box); // Simulate a late store by a reader of the previous node.
+            var current = (net.minecraft.world.phys.AABB) getBox.invoke(sec);
+            check(current.minX == 0 && current.minY == 0 && current.minZ == 0 && current == bb.get(sec),
+                "a stale cached box is replaced on the next read");
+            section.getMethod("reset").invoke(sec);
+            check(bb.get(sec) == null, "reset clears box");
+            RenderpearlTerrainAccel.terrainRebuildEnabled = false;
+            section.getMethod("setSectionNode", long.class).invoke(sec, node);
+            check(bb.get(sec) != null, "bare Marrow allocates eagerly");
+        } finally {
+            RenderpearlTerrainAccel.terrainRebuildEnabled = saved;
+        }
     }
 
     private static void testTerrainBucketPartition() {
@@ -1406,6 +1567,16 @@ public final class ClientArrivalAccelTest {
                 && bd2.slabStarts[(RenderpearlTerrainAccel.BUCKET_POS_Y << 4) | 12] == 128,
                 "two-height POS_Y retains exact 96-entry slabStarts");
         }
+
+        ctx.sectionChebDist = 16;
+        var distant = RenderpearlTerrainAccel.partitionFacesIntoBuckets(ctx, 0L, 256);
+        check(distant.slabStarts == null, "distant sections omit slab table");
+        var inside = new RenderpearlTerrainAccel.DrawState();
+        inside.curCamX = inside.curCamY = inside.curCamZ = 8;
+        var runs = new RenderpearlTerrainAccel.GroupBuilder(4);
+        int mask = RenderpearlTerrainAccel.computeBucketVisMask(inside, distant, 0, 0, 0);
+        check(RenderpearlTerrainAccel.emitBucketRuns(inside, runs, distant, mask, 0, 0, 0, 0) == 256
+            && runs.cmdCount == 1 && runs.cmds[0] == 256 * 6, "fly-in draws full visible bucket");
 
         // #3761: Contiguous translucent GroupBuilders start at CONTIGUOUS_INIT_CMDS (4), opaque
         // builders keep DEFAULT_INIT_CMDS (256), and resetGroups shrinks excess pooled builders
