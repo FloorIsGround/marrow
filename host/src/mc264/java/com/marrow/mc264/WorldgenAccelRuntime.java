@@ -23,6 +23,7 @@ import net.minecraft.util.BitStorage;
 import net.minecraft.util.LinearCongruentialGenerator;
 import net.minecraft.util.Mth;
 import net.minecraft.util.SimpleBitStorage;
+import net.minecraft.util.ThreadingDetector;
 import net.minecraft.util.ZeroBitStorage;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.BiomeManager;
@@ -1988,6 +1989,63 @@ public final class WorldgenAccelRuntime {
             rowActive[z] = (short) active;
         }
         return activeCols;
+    }
+
+    private static final class NoopThreadingDetector extends ThreadingDetector {
+        NoopThreadingDetector() {
+            super("PalettedContainer");
+        }
+
+        @Override
+        public void checkAndLock() {}
+
+        @Override
+        public void checkAndUnlock() {}
+    }
+
+    private static final class PalettedDetectorHolder {
+        static final ThreadingDetector NOOP = new NoopThreadingDetector();
+    }
+
+    private static final ZeroBitStorage ZERO_BIT_4096 = new ZeroBitStorage(4096);
+    private static final ZeroBitStorage ZERO_BIT_64 = new ZeroBitStorage(64);
+
+    /**
+     * Replaces per-container {@code new ThreadingDetector("PalettedContainer")} allocations with a
+     * shared no-op singleton when enabled, avoiding five heap objects (128 B) and four lock/semaphore
+     * operations per {@code PalettedContainer}. Falls back to a fresh vanilla detector when disabled.
+     */
+    public static ThreadingDetector palettedThreadingDetector() {
+        if (!WorldgenAccelState.isPalettedDetectorElisionEnabled()) {
+            return new ThreadingDetector("PalettedContainer");
+        }
+        if (WorldgenAccelState.STATS) {
+            WorldgenAccelState.palettedDetectorsElided.increment();
+        }
+        return PalettedDetectorHolder.NOOP;
+    }
+
+    /**
+     * Interns immutable {@code ZeroBitStorage} instances for standard block (4096) and biome (64)
+     * section sizes when enabled, matching {@code ZeroBitStorage.copy()} returning {@code this}.
+     */
+    public static ZeroBitStorage zeroBitStorage(int size) {
+        if (!WorldgenAccelState.isZeroBitStorageInternEnabled()) {
+            return new ZeroBitStorage(size);
+        }
+        if (size == 4096) {
+            if (WorldgenAccelState.STATS) {
+                WorldgenAccelState.zeroBitStorageInternHits.increment();
+            }
+            return ZERO_BIT_4096;
+        }
+        if (size == 64) {
+            if (WorldgenAccelState.STATS) {
+                WorldgenAccelState.zeroBitStorageInternHits.increment();
+            }
+            return ZERO_BIT_64;
+        }
+        return new ZeroBitStorage(size);
     }
 
     private static void applyHeightHits(HeightmapBridge[] bridges, int x, int z, int y1, int hitMask) {

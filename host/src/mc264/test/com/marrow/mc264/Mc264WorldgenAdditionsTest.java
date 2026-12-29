@@ -3130,6 +3130,60 @@ public final class Mc264WorldgenAdditionsTest {
             WorldgenAccelState.worldgenAccel = true;
         }
 
+        private static void testZeroBitStorageHelpers() {
+            WorldgenAccelState.worldgenAccel = true;
+            PerfAccelConfig.resetFromSystemProperties();
+            check(WorldgenAccelState.isPalettedDetectorElisionEnabled(), "detector elision active");
+            check(WorldgenAccelState.isZeroBitStorageInternEnabled(), "zero-bit intern active");
+
+            var z4096a = WorldgenAccelRuntime.zeroBitStorage(4096);
+            var z4096b = WorldgenAccelRuntime.zeroBitStorage(4096);
+            check(z4096a == z4096b && z4096a.getSize() == 4096 && z4096a.copy() == z4096a, "4096 singleton");
+            var z64a = WorldgenAccelRuntime.zeroBitStorage(64);
+            var z64b = WorldgenAccelRuntime.zeroBitStorage(64);
+            check(z64a == z64b && z64a.getSize() == 64 && z64a != z4096a, "64 singleton");
+            var z16a = WorldgenAccelRuntime.zeroBitStorage(16);
+            var z16b = WorldgenAccelRuntime.zeroBitStorage(16);
+            check(z16a != z16b && z16a.getSize() == 16, "non-standard size allocates fresh");
+
+            WorldgenAccelState.worldgenAccel = false;
+            var vz1 = WorldgenAccelRuntime.zeroBitStorage(4096);
+            var vz2 = WorldgenAccelRuntime.zeroBitStorage(4096);
+            check(vz1 != z4096a && vz1 != vz2 && vz1.getSize() == 4096, "disabled returns fresh ZeroBitStorage");
+
+            WorldgenAccelState.worldgenAccel = true;
+            PerfAccelConfig.applyConfig("vessel.profile", "vanilla_parity");
+            check(!WorldgenAccelState.isPalettedDetectorElisionEnabled()
+                && !WorldgenAccelState.isZeroBitStorageInternEnabled(), "vanilla_parity bypasses both");
+            check(WorldgenAccelRuntime.zeroBitStorage(4096) != z4096a, "vanilla_parity fresh zero-bit");
+            PerfAccelConfig.resetFromSystemProperties();
+            check(WorldgenAccelState.statsSummary().contains("mem(detectors="), "stats summary includes mem");
+        }
+
+        private static void testPalettedDetectorHelpers() {
+            WorldgenAccelState.worldgenAccel = true;
+            PerfAccelConfig.resetFromSystemProperties();
+            var d1 = WorldgenAccelRuntime.palettedThreadingDetector();
+            var d2 = WorldgenAccelRuntime.palettedThreadingDetector();
+            check(d1 != null && d1 == d2, "shared no-op detector singleton");
+            d1.checkAndLock();
+            d1.checkAndLock();
+            d1.checkAndUnlock();
+
+            WorldgenAccelState.worldgenAccel = false;
+            var v1 = WorldgenAccelRuntime.palettedThreadingDetector();
+            var v2 = WorldgenAccelRuntime.palettedThreadingDetector();
+            check(v1 != d1 && v1 != v2 && v1.getClass() == net.minecraft.util.ThreadingDetector.class,
+                "disabled returns fresh vanilla ThreadingDetector");
+            v1.checkAndLock();
+            v1.checkAndUnlock();
+
+            WorldgenAccelState.worldgenAccel = true;
+            PerfAccelConfig.applyConfig("vessel.profile", "vanilla_parity");
+            check(WorldgenAccelRuntime.palettedThreadingDetector() != d1, "vanilla_parity fresh detector");
+            PerfAccelConfig.resetFromSystemProperties();
+        }
+
         private static void testIssue3977Packed4BitRowSkipStandalone() {
             // Slim-CP-safe (never touches Heightmap.Types or Bootstrap): verify
             // scanPacked4BitHeightmapSection matches a naive top-down 4-bit scan across
@@ -3305,8 +3359,10 @@ public final class Mc264WorldgenAdditionsTest {
                 check(!WorldgenAccelRuntime.tryPrimeHeightmaps(null, null),
                     "disabled falls back");
                 WorldgenAccelState.worldgenAccel = true;
+                testZeroBitStorageHelpers();
                 testIssue3977Packed4BitRowSkipStandalone();
                 if (hasRuntimeDeps()) {
+                    testPalettedDetectorHelpers();
                     testClimate();
                     testHeightmapPrime();
                 }

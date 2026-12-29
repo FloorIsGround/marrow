@@ -37,6 +37,8 @@ public final class WorldgenAccelState {
     public static final boolean DISABLE_PALETTE_PACK;
     public static final boolean DISABLE_CLIMATE_RTREE;
     public static final boolean DISABLE_HEIGHTMAP_PRIME;
+    public static final boolean DISABLE_PALETTED_DETECTOR;
+    public static final boolean DISABLE_ZERO_BIT_STORAGE;
 
     /** Dynamic activation gate; {@code false} by default on bare Marrow. */
     public static volatile boolean worldgenAccel = FORCE;
@@ -56,6 +58,8 @@ public final class WorldgenAccelState {
     public static final LongAdder heightmapPrimeCalls = new LongAdder();
     public static final LongAdder heightmapSectionsSkipped = new LongAdder();
     public static final LongAdder heightmapFastSections = new LongAdder();
+    public static final LongAdder palettedDetectorsElided = new LongAdder();
+    public static final LongAdder zeroBitStorageInternHits = new LongAdder();
 
     private static final AtomicBoolean STATS_PRINTED = new AtomicBoolean(false);
 
@@ -67,6 +71,8 @@ public final class WorldgenAccelState {
         DISABLE_CLIMATE_RTREE = all || disabled.contains("worldgen_climate_cache")
             || disabled.contains("worldgen_climate_rtree");
         DISABLE_HEIGHTMAP_PRIME = all || disabled.contains("worldgen_heightmap_prime");
+        DISABLE_PALETTED_DETECTOR = all || disabled.contains("worldgen_paletted_detector");
+        DISABLE_ZERO_BIT_STORAGE = all || disabled.contains("worldgen_zero_bit_storage");
         if (STATS) {
             Thread hook = new Thread(WorldgenAccelState::printStatsOnce, "marrow-worldgen-accel-stats");
             hook.setDaemon(true);
@@ -113,6 +119,16 @@ public final class WorldgenAccelState {
         return !DISABLE_HEIGHTMAP_PRIME && isActive();
     }
 
+    /** Returns {@code true} when shared no-op {@code PalettedContainer} threading detectors are active. */
+    public static boolean isPalettedDetectorElisionEnabled() {
+        return !DISABLE_PALETTED_DETECTOR && isActive();
+    }
+
+    /** Returns {@code true} when canonical {@code ZeroBitStorage} singletons are active. */
+    public static boolean isZeroBitStorageInternEnabled() {
+        return !DISABLE_ZERO_BIT_STORAGE && isActive();
+    }
+
     /** Parses a comma-separated {@code marrow.accel.disable} list into lowercase trimmed tokens. */
     public static Set<String> parseDisableSet(String raw) {
         Set<String> out = new HashSet<>();
@@ -144,6 +160,8 @@ public final class WorldgenAccelState {
         heightmapPrimeCalls.reset();
         heightmapSectionsSkipped.reset();
         heightmapFastSections.reset();
+        palettedDetectorsElided.reset();
+        zeroBitStorageInternHits.reset();
     }
 
     /** Formats a single-line summary of current activation state and counters. */
@@ -163,7 +181,9 @@ public final class WorldgenAccelState {
             + ",fallbacks=" + climateFallbacks.sum() + ")"
             + " heightmap(calls=" + heightmapPrimeCalls.sum()
             + ",skipped=" + heightmapSectionsSkipped.sum()
-            + ",fast=" + heightmapFastSections.sum() + ")";
+            + ",fast=" + heightmapFastSections.sum() + ")"
+            + " mem(detectors=" + palettedDetectorsElided.sum()
+            + ",zeroBit=" + zeroBitStorageInternHits.sum() + ")";
     }
 
     private static void printStatsOnce() {

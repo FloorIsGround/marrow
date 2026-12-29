@@ -8,17 +8,28 @@ import java.lang.classfile.ClassModel;
 import java.lang.classfile.ClassTransform;
 import java.lang.classfile.CodeBuilder;
 import java.lang.classfile.CodeElement;
+import java.lang.classfile.CodeModel;
 import java.lang.classfile.CodeTransform;
 import java.lang.classfile.FieldModel;
+import java.lang.classfile.Instruction;
 import java.lang.classfile.Label;
 import java.lang.classfile.MethodModel;
 import java.lang.classfile.MethodTransform;
+import java.lang.classfile.Opcode;
 import java.lang.classfile.constantpool.ClassEntry;
+import java.lang.classfile.constantpool.ConstantValueEntry;
+import java.lang.classfile.instruction.BranchInstruction;
+import java.lang.classfile.instruction.ConstantInstruction;
 import java.lang.classfile.instruction.InvokeInstruction;
+import java.lang.classfile.instruction.LabelTarget;
+import java.lang.classfile.instruction.NewObjectInstruction;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.ConstantDescs;
 import java.lang.constant.MethodTypeDesc;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -133,6 +144,12 @@ public final class Mc264WorldgenAccelHooks {
         "()Lnet/minecraft/world/level/chunk/Palette;");
     private static final MethodTypeDesc MTD_DATA_STORAGE = MethodTypeDesc.ofDescriptor(
         "()Lnet/minecraft/util/BitStorage;");
+    private static final String CLS_THREADING_DETECTOR = "net/minecraft/util/ThreadingDetector";
+    private static final String CLS_ZERO_BIT_STORAGE = "net/minecraft/util/ZeroBitStorage";
+    private static final MethodTypeDesc MTD_PALETTED_THREADING_DETECTOR =
+        MethodTypeDesc.ofDescriptor("()Lnet/minecraft/util/ThreadingDetector;");
+    private static final MethodTypeDesc MTD_ZERO_BIT_STORAGE =
+        MethodTypeDesc.ofDescriptor("(I)Lnet/minecraft/util/ZeroBitStorage;");
     private static final MethodTypeDesc MTD_FIND = MethodTypeDesc.ofDescriptor(
         "(Ljava/lang/Object;" + FIND_DESC.substring(1));
 
@@ -326,10 +343,146 @@ public final class Mc264WorldgenAccelHooks {
                 cb.with(el);
             }
         };
-        return cf.transformClass(bridged, ClassTransform.transformingMethods(
-            mm -> METHOD_PACK.equals(mm.methodName().stringValue())
-                && DESC_PACK.equals(mm.methodType().stringValue()),
-            MethodTransform.transformingCode(head)));
+        Map<MethodModel, Integer> detectorStarts = new HashMap<>();
+        Map<MethodModel, int[]> zeroBitSpans = new HashMap<>();
+        for (MethodModel mm : bridged.methods()) {
+            if ("<init>".equals(mm.methodName().stringValue())) {
+                int idx = findPalettedDetectorNew(mm);
+                if (idx >= 0) detectorStarts.put(mm, idx);
+            } else {
+                int[] span = findZeroBitStorageNew(mm);
+                if (span != null) zeroBitSpans.put(mm, span);
+            }
+        }
+        require(detectorStarts.size() == 4, CLS_PALETTED_CONTAINER,
+            "expected 4 ThreadingDetector constructor allocations, found " + detectorStarts.size());
+        require(zeroBitSpans.size() == 2, CLS_PALETTED_CONTAINER,
+            "expected 2 ZeroBitStorage allocations, found " + zeroBitSpans.size());
+
+        return cf.transformClass(bridged, (cb, elem) -> {
+            if (elem instanceof MethodModel mm) {
+                if (METHOD_PACK.equals(mm.methodName().stringValue())
+                    && DESC_PACK.equals(mm.methodType().stringValue())) {
+                    cb.transformMethod(mm, MethodTransform.transformingCode(head));
+                    return;
+                }
+                Integer detIdx = detectorStarts.get(mm);
+                if (detIdx != null) {
+                    int start = detIdx;
+                    cb.transformMethod(mm, MethodTransform.transformingCode(new CodeTransform() {
+                        private int idx;
+
+                        @Override
+                        public void accept(CodeBuilder code, CodeElement el) {
+                            if (el instanceof Instruction) {
+                                int cur = idx++;
+                                if (cur >= start && cur <= start + 2) return;
+                                if (cur == start + 3) {
+                                    code.invokestatic(CD_RUNTIME, "palettedThreadingDetector",
+                                        MTD_PALETTED_THREADING_DETECTOR);
+                                    return;
+                                }
+                            }
+                            code.with(el);
+                        }
+                    }));
+                    return;
+                }
+                int[] zb = zeroBitSpans.get(mm);
+                if (zb != null) {
+                    int newIdx = zb[0], initIdx = zb[1];
+                    cb.transformMethod(mm, MethodTransform.transformingCode(new CodeTransform() {
+                        private int idx;
+
+                        @Override
+                        public void accept(CodeBuilder code, CodeElement el) {
+                            if (el instanceof Instruction) {
+                                int cur = idx++;
+                                if (cur == newIdx || cur == newIdx + 1) return;
+                                if (cur == initIdx) {
+                                    code.invokestatic(CD_RUNTIME, "zeroBitStorage", MTD_ZERO_BIT_STORAGE);
+                                    return;
+                                }
+                            }
+                            code.with(el);
+                        }
+                    }));
+                    return;
+                }
+            }
+            cb.with(elem);
+        });
+    }
+
+    private static int findPalettedDetectorNew(MethodModel mm) {
+        CodeModel code = mm.code().orElse(null);
+        if (code == null) return -1;
+        List<Instruction> insns = new ArrayList<>();
+        for (CodeElement el : code) {
+            if (el instanceof Instruction insn) insns.add(insn);
+        }
+        int found = -1;
+        for (int i = 0; i + 3 < insns.size(); i++) {
+            if (insns.get(i) instanceof NewObjectInstruction nw
+                && CLS_THREADING_DETECTOR.equals(nw.className().asInternalName())
+                && insns.get(i + 1).opcode() == Opcode.DUP
+                && insns.get(i + 2) instanceof ConstantInstruction.LoadConstantInstruction ldc
+                && ldc.constantEntry() instanceof ConstantValueEntry cve
+                && "PalettedContainer".equals(cve.constantValue())
+                && insns.get(i + 3) instanceof InvokeInstruction inv
+                && inv.opcode() == Opcode.INVOKESPECIAL
+                && CLS_THREADING_DETECTOR.equals(inv.owner().asInternalName())
+                && "<init>".equals(inv.name().stringValue())
+                && "(Ljava/lang/String;)V".equals(inv.type().stringValue())) {
+                if (found >= 0) return -1;
+                found = i;
+            }
+        }
+        return found;
+    }
+
+    private static int[] findZeroBitStorageNew(MethodModel mm) {
+        CodeModel code = mm.code().orElse(null);
+        if (code == null) return null;
+        int idx = 0;
+        int pendingNew = -1;
+        boolean sawDup = false;
+        int[] found = null;
+        for (CodeElement el : code) {
+            if (el instanceof LabelTarget) {
+                if (pendingNew >= 0) return null;
+                continue;
+            }
+            if (!(el instanceof Instruction insn)) continue;
+            int cur = idx++;
+            if (pendingNew >= 0) {
+                if (!sawDup) {
+                    if (insn.opcode() != Opcode.DUP) return null;
+                    sawDup = true;
+                    continue;
+                }
+                if (insn instanceof BranchInstruction) return null;
+                if (insn instanceof NewObjectInstruction nw
+                    && CLS_ZERO_BIT_STORAGE.equals(nw.className().asInternalName())) {
+                    return null;
+                }
+                if (insn instanceof InvokeInstruction inv
+                    && inv.opcode() == Opcode.INVOKESPECIAL
+                    && CLS_ZERO_BIT_STORAGE.equals(inv.owner().asInternalName())
+                    && "<init>".equals(inv.name().stringValue())
+                    && "(I)V".equals(inv.type().stringValue())) {
+                    if (found != null) return null;
+                    found = new int[] { pendingNew, cur };
+                    pendingNew = -1;
+                    sawDup = false;
+                }
+            } else if (insn instanceof NewObjectInstruction nw
+                && CLS_ZERO_BIT_STORAGE.equals(nw.className().asInternalName())) {
+                pendingNew = cur;
+                sawDup = false;
+            }
+        }
+        return pendingNew >= 0 ? null : found;
     }
 
     private static byte[] patchHeightmap(byte[] classBytes, ClassHierarchyResolver resolver) {
