@@ -53,6 +53,7 @@ public final class DedicatedServerTest {
         "TranslucentSortAccel",
         "CreativeTabPages",
         "EntityCullBridge",
+        "GuiRenderStateSpatialAccel",
         "HudCacheBridge",
         "LightPass",
         "LightShaders",

@@ -8,19 +8,24 @@ import java.lang.classfile.ClassElement;
 import java.lang.classfile.ClassFile;
 import java.lang.classfile.ClassHierarchyResolver;
 import java.lang.classfile.ClassModel;
+import java.lang.classfile.ClassTransform;
 import java.lang.classfile.CodeBuilder;
 import java.lang.classfile.CodeElement;
 import java.lang.classfile.CodeTransform;
+import java.lang.classfile.FieldModel;
+import java.lang.classfile.Interfaces;
 import java.lang.classfile.Label;
 import java.lang.classfile.MethodModel;
 import java.lang.classfile.MethodTransform;
 import java.lang.classfile.Opcode;
 import java.lang.classfile.TypeKind;
+import java.lang.classfile.constantpool.ClassEntry;
 import java.lang.classfile.instruction.InvokeInstruction;
 import java.lang.classfile.instruction.ReturnInstruction;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.ConstantDescs;
 import java.lang.constant.MethodTypeDesc;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -35,9 +40,48 @@ import java.util.Set;
  * to {@code false} (no-op) on bare Marrow.
  */
 public final class Mc264SceneHooks {
+    /**
+     * Zero-reflection accessor interface injected onto {@code GuiRenderState} so
+     * {@code GuiRenderStateSpatialAccel} attaches per-instance spatial state and accesses
+     * {@code current} and {@code lastElementBounds} without reflection or {@code VarHandle}.
+     */
+    public interface GuiRenderStateAccess {
+        /** Returns the attached per-instance spatial index, or {@code null}. */
+        Object marrow$getSpatialIndex();
+
+        /** Stores the attached per-instance spatial index. */
+        void marrow$setSpatialIndex(Object index);
+
+        /** Returns {@code GuiRenderState.current}. */
+        Object marrow$getCurrentNode();
+
+        /** Updates {@code GuiRenderState.current}. */
+        void marrow$setCurrentNode(Object node);
+    }
+
+    /**
+     * Zero-reflection accessor interface injected onto {@code GuiRenderState$Node} so
+     * {@code GuiRenderStateSpatialAccel} tags active-stratum nodes with a primitive epoch/layer
+     * pair and reads {@code parent}/{@code up} directly.
+     */
+    public interface GuiNodeAccess {
+        /** Returns packed {@code (epoch << 24) | layerIndex}, or {@code 0L} when untagged. */
+        long marrow$getSpatialTag();
+
+        /** Stores packed {@code (epoch << 24) | layerIndex}. */
+        void marrow$setSpatialTag(long tag);
+
+        /** Returns {@code GuiRenderState$Node.parent}. */
+        Object marrow$parent();
+
+        /** Returns {@code GuiRenderState$Node.up}. */
+        Object marrow$up();
+    }
+
     public static final String BRIDGE_ENTITY_CULL = "com/marrow/mc264/EntityCullBridge";
     public static final String BRIDGE_ANIM_SPRITE = "com/marrow/mc264/AnimatedSpriteAccel";
     public static final String BRIDGE_HUD_CACHE = "com/marrow/mc264/HudCacheBridge";
+    public static final String BRIDGE_GUI_SPATIAL = "com/marrow/mc264/GuiRenderStateSpatialAccel";
 
     public static final String CLS_LEVEL_EXTRACTOR = "net/minecraft/client/renderer/extract/LevelExtractor";
     public static final String CLS_RENDER_SECTION =
@@ -52,7 +96,17 @@ public final class Mc264SceneHooks {
     public static final String CLS_SCREEN_EFFECT = "net/minecraft/client/renderer/ScreenEffectRenderer";
     public static final String CLS_CLIENT_LEVEL = "net/minecraft/client/multiplayer/ClientLevel";
     public static final String CLS_GUI_RENDERER = "net/minecraft/client/gui/render/GuiRenderer";
+    public static final String CLS_GUI_RENDER_STATE = "net/minecraft/client/renderer/state/gui/GuiRenderState";
+    public static final String CLS_GUI_RENDER_STATE_NODE =
+        "net/minecraft/client/renderer/state/gui/GuiRenderState$Node";
     public static final String CLS_HUD = "net/minecraft/client/gui/Hud";
+
+    private static final String IFACE_GUI_RENDER_STATE_ACCESS =
+        "com/marrow/hostcore/Mc264SceneHooks$GuiRenderStateAccess";
+    private static final String IFACE_GUI_NODE_ACCESS =
+        "com/marrow/hostcore/Mc264SceneHooks$GuiNodeAccess";
+    private static final String FIELD_SPATIAL_INDEX = "marrow$spatialIndex";
+    private static final String FIELD_SPATIAL_TAG = "marrow$spatialTag";
 
     // Initialize ConstantDescs before MethodTypeDesc.ofDescriptor to avoid JDK 25's
     // PrimitiveClassDescImpl <-> ConstantDescs static-initializer ordering cycle.
@@ -60,6 +114,11 @@ public final class Mc264SceneHooks {
     private static final ClassDesc CD_ENTITY_CULL = ClassDesc.ofInternalName(BRIDGE_ENTITY_CULL);
     private static final ClassDesc CD_ANIM_SPRITE = ClassDesc.ofInternalName(BRIDGE_ANIM_SPRITE);
     private static final ClassDesc CD_HUD_CACHE = ClassDesc.ofInternalName(BRIDGE_HUD_CACHE);
+    private static final ClassDesc CD_GUI_SPATIAL = ClassDesc.ofInternalName(BRIDGE_GUI_SPATIAL);
+    private static final ClassDesc CD_GUI_RENDER_STATE_ACCESS =
+        ClassDesc.ofInternalName(IFACE_GUI_RENDER_STATE_ACCESS);
+    private static final ClassDesc CD_GUI_NODE_ACCESS =
+        ClassDesc.ofInternalName(IFACE_GUI_NODE_ACCESS);
 
     private static final ClassDesc CD_LEVEL_EXTRACTOR = ClassDesc.ofInternalName(CLS_LEVEL_EXTRACTOR);
     private static final ClassDesc CD_MINECRAFT = ClassDesc.ofInternalName("net/minecraft/client/Minecraft");
@@ -74,7 +133,9 @@ public final class Mc264SceneHooks {
         ClassDesc.ofDescriptor("[Lcom/mojang/renderpearl/api/textures/GpuTextureView;");
     private static final ClassDesc CD_GUI_RENDERER = ClassDesc.ofInternalName(CLS_GUI_RENDERER);
     private static final ClassDesc CD_GUI_RENDER_STATE =
-        ClassDesc.ofInternalName("net/minecraft/client/renderer/state/gui/GuiRenderState");
+        ClassDesc.ofInternalName(CLS_GUI_RENDER_STATE);
+    private static final ClassDesc CD_GUI_RENDER_STATE_NODE =
+        ClassDesc.ofInternalName(CLS_GUI_RENDER_STATE_NODE);
     private static final ClassDesc CD_STAGED_VB =
         ClassDesc.ofInternalName("net/minecraft/client/renderer/StagedVertexBuffer");
     private static final ClassDesc CD_PROJECTION =
@@ -144,6 +205,25 @@ public final class Mc264SceneHooks {
     );
     private static final MethodTypeDesc MTD_HUD_RENDERER_VOID = MethodTypeDesc.ofDescriptor(
         "(Lnet/minecraft/client/gui/render/GuiRenderer;)V"
+    );
+    private static final MethodTypeDesc MTD_GUI_TRY_NAVIGATE = MethodTypeDesc.ofDescriptor(
+        "(Lnet/minecraft/client/renderer/state/gui/GuiRenderState;"
+            + "Lnet/minecraft/client/gui/navigation/ScreenRectangle;)Z"
+    );
+    private static final MethodTypeDesc MTD_GUI_STATE_RECT = MethodTypeDesc.ofDescriptor(
+        "(Lnet/minecraft/client/renderer/state/gui/GuiRenderState;"
+            + "Lnet/minecraft/client/gui/navigation/ScreenRectangle;)V"
+    );
+    private static final MethodTypeDesc MTD_GUI_STATE_VOID = MethodTypeDesc.ofDescriptor(
+        "(Lnet/minecraft/client/renderer/state/gui/GuiRenderState;)V"
+    );
+    private static final MethodTypeDesc MTD_GUI_ADD_BLIT = MethodTypeDesc.ofDescriptor(
+        "(Lnet/minecraft/client/renderer/state/gui/GuiRenderState;"
+            + "Lnet/minecraft/client/renderer/state/gui/BlitRenderState;)V"
+    );
+    private static final MethodTypeDesc MTD_GUI_ADD_ELEMENT = MethodTypeDesc.ofDescriptor(
+        "(Lnet/minecraft/client/renderer/state/gui/GuiRenderState;"
+            + "Lnet/minecraft/client/renderer/state/gui/GuiElementRenderState;)V"
     );
 
     private static final Map<String, List<Hook>> SIMPLE_HOOKS = Map.ofEntries(
@@ -350,6 +430,8 @@ public final class Mc264SceneHooks {
         CLS_SCREEN_EFFECT,
         CLS_CLIENT_LEVEL,
         CLS_GUI_RENDERER,
+        CLS_GUI_RENDER_STATE,
+        CLS_GUI_RENDER_STATE_NODE,
         CLS_HUD
     );
 
@@ -388,6 +470,8 @@ public final class Mc264SceneHooks {
             case CLS_TEXTURE_ATLAS -> patchTextureAtlas(classBytes, eff);
             case CLS_SINGLE_QUAD_PARTICLE -> patchSingleQuadParticle(classBytes, eff);
             case CLS_GUI_RENDERER -> patchGuiRenderer(classBytes, eff);
+            case CLS_GUI_RENDER_STATE -> patchGuiRenderState(classBytes, eff);
+            case CLS_GUI_RENDER_STATE_NODE -> patchGuiRenderStateNode(classBytes, eff);
             default -> null;
         };
     }
@@ -717,6 +801,301 @@ public final class Mc264SceneHooks {
         });
         requireAll(CLS_GUI_RENDERER, matched, "render", "render->endDraw", "invalidateItemAtlas", "close");
         return out;
+    }
+
+    private static byte[] patchGuiRenderState(byte[] classBytes, ClassHierarchyResolver resolver) {
+        ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolver));
+        ClassModel model = cf.parse(classBytes);
+        if (hasInterface(model, IFACE_GUI_RENDER_STATE_ACCESS)) {
+            return null;
+        }
+        requireField(model, CLS_GUI_RENDER_STATE, "current",
+            "Lnet/minecraft/client/renderer/state/gui/GuiRenderState$Node;");
+        requireField(model, CLS_GUI_RENDER_STATE, "lastElementBounds",
+            "Lnet/minecraft/client/gui/navigation/ScreenRectangle;");
+        requireField(model, CLS_GUI_RENDER_STATE, "strata", "Ljava/util/List;");
+
+        boolean[] sawIfaces = { false };
+        boolean[] matched = new boolean[7];
+        byte[] out = cf.transformClass(model, new ClassTransform() {
+            @Override
+            public void accept(ClassBuilder cb, ClassElement ce) {
+                if (ce instanceof Interfaces inf) {
+                    sawIfaces[0] = true;
+                    emitInterfacesWith(cb, inf, CD_GUI_RENDER_STATE_ACCESS);
+                    return;
+                }
+                if (ce instanceof MethodModel mm && mm.code().isPresent()) {
+                    String name = mm.methodName().stringValue();
+                    String desc = mm.methodType().stringValue();
+                    if ("findAppropriateNode".equals(name)
+                        && "(Lnet/minecraft/client/renderer/state/gui/ScreenArea;)Z".equals(desc)) {
+                        cb.transformMethod(mm, MethodTransform.transformingCode((code, el) -> {
+                            code.with(el);
+                            if (el instanceof InvokeInstruction ii
+                                && CLS_GUI_RENDER_STATE.equals(ii.owner().asInternalName())
+                                && "up".equals(ii.name().stringValue())
+                                && "()V".equals(ii.type().stringValue())) {
+                                matched[0] = true;
+                                code.aload(0);
+                                code.aload(2);
+                                code.invokestatic(CD_GUI_SPATIAL, "onEncompassesUp", MTD_GUI_STATE_RECT);
+                            }
+                        }));
+                        return;
+                    }
+                    if ("navigateToAboveHighestElementWithIntersectingBounds".equals(name)
+                        && "(Lnet/minecraft/client/gui/navigation/ScreenRectangle;)V".equals(desc)) {
+                        matched[1] = true;
+                        cb.transformMethod(mm, MethodTransform.transformingCode(new CodeTransform() {
+                            @Override
+                            public void atStart(CodeBuilder code) {
+                                Label runVanilla = code.newLabel();
+                                code.aload(0);
+                                code.aload(1);
+                                code.invokestatic(CD_GUI_SPATIAL, "tryNavigate", MTD_GUI_TRY_NAVIGATE);
+                                code.ifeq(runVanilla);
+                                code.return_();
+                                code.labelBinding(runVanilla);
+                            }
+
+                            @Override
+                            public void accept(CodeBuilder code, CodeElement el) {
+                                code.with(el);
+                            }
+                        }));
+                        return;
+                    }
+                    if ("nextStratum".equals(name) && "()V".equals(desc)) {
+                        matched[2] = true;
+                        cb.transformMethod(mm, MethodTransform.transformingCode((code, el) -> {
+                            if (el instanceof ReturnInstruction) {
+                                code.aload(0);
+                                code.invokestatic(CD_GUI_SPATIAL, "onNextStratum", MTD_GUI_STATE_VOID);
+                            }
+                            code.with(el);
+                        }));
+                        return;
+                    }
+                    if ("reset".equals(name) && "()V".equals(desc)) {
+                        matched[3] = true;
+                        cb.transformMethod(mm, MethodTransform.transformingCode((code, el) -> {
+                            if (el instanceof ReturnInstruction) {
+                                code.aload(0);
+                                code.invokestatic(CD_GUI_SPATIAL, "onReset", MTD_GUI_STATE_VOID);
+                            }
+                            code.with(el);
+                        }));
+                        return;
+                    }
+                    if ("up".equals(name) && "()V".equals(desc)) {
+                        matched[4] = true;
+                        cb.transformMethod(mm, MethodTransform.transformingCode((code, el) -> {
+                            if (el instanceof ReturnInstruction) {
+                                code.aload(0);
+                                code.invokestatic(CD_GUI_SPATIAL, "onUp", MTD_GUI_STATE_VOID);
+                            }
+                            code.with(el);
+                        }));
+                        return;
+                    }
+                    if ("addBlitToCurrentLayer".equals(name)
+                        && "(Lnet/minecraft/client/renderer/state/gui/BlitRenderState;)V".equals(desc)) {
+                        matched[5] = true;
+                        cb.transformMethod(mm, MethodTransform.transformingCode((code, el) -> {
+                            if (el instanceof ReturnInstruction) {
+                                code.aload(0);
+                                code.aload(1);
+                                code.invokestatic(CD_GUI_SPATIAL, "onAddBlitToCurrentLayer", MTD_GUI_ADD_BLIT);
+                            }
+                            code.with(el);
+                        }));
+                        return;
+                    }
+                    if ("addDebugRectangleIfEnabled".equals(name)
+                        && "(Lnet/minecraft/client/gui/navigation/ScreenRectangle;)V".equals(desc)) {
+                        cb.transformMethod(mm, MethodTransform.transformingCode((code, el) -> {
+                            if (el instanceof InvokeInstruction ii
+                                && CLS_GUI_RENDER_STATE_NODE.equals(ii.owner().asInternalName())
+                                && "addGuiElement".equals(ii.name().stringValue())
+                                && "(Lnet/minecraft/client/renderer/state/gui/GuiElementRenderState;)V"
+                                    .equals(ii.type().stringValue())) {
+                                matched[6] = true;
+                                code.dup();
+                                code.aload(0);
+                                code.swap();
+                                code.invokestatic(CD_GUI_SPATIAL, "onAddElementToCurrent", MTD_GUI_ADD_ELEMENT);
+                            }
+                            code.with(el);
+                        }));
+                        return;
+                    }
+                }
+                cb.with(ce);
+            }
+
+            @Override
+            public void atEnd(ClassBuilder cb) {
+                if (!sawIfaces[0]) {
+                    cb.withInterfaceSymbols(CD_GUI_RENDER_STATE_ACCESS);
+                }
+                cb.withField(FIELD_SPATIAL_INDEX, ConstantDescs.CD_Object, ClassFile.ACC_PRIVATE);
+                cb.withMethodBody(
+                    "marrow$getSpatialIndex",
+                    MethodTypeDesc.of(ConstantDescs.CD_Object),
+                    ClassFile.ACC_PUBLIC,
+                    code -> {
+                        code.aload(0);
+                        code.getfield(CD_GUI_RENDER_STATE, FIELD_SPATIAL_INDEX, ConstantDescs.CD_Object);
+                        code.areturn();
+                    }
+                );
+                cb.withMethodBody(
+                    "marrow$setSpatialIndex",
+                    MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_Object),
+                    ClassFile.ACC_PUBLIC,
+                    code -> {
+                        code.aload(0);
+                        code.aload(1);
+                        code.putfield(CD_GUI_RENDER_STATE, FIELD_SPATIAL_INDEX, ConstantDescs.CD_Object);
+                        code.return_();
+                    }
+                );
+                cb.withMethodBody(
+                    "marrow$getCurrentNode",
+                    MethodTypeDesc.of(ConstantDescs.CD_Object),
+                    ClassFile.ACC_PUBLIC,
+                    code -> {
+                        code.aload(0);
+                        code.getfield(CD_GUI_RENDER_STATE, "current", CD_GUI_RENDER_STATE_NODE);
+                        code.areturn();
+                    }
+                );
+                cb.withMethodBody(
+                    "marrow$setCurrentNode",
+                    MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_Object),
+                    ClassFile.ACC_PUBLIC,
+                    code -> {
+                        code.aload(0);
+                        code.aload(1);
+                        code.checkcast(CD_GUI_RENDER_STATE_NODE);
+                        code.putfield(CD_GUI_RENDER_STATE, "current", CD_GUI_RENDER_STATE_NODE);
+                        code.return_();
+                    }
+                );
+            }
+        });
+        requireAll(CLS_GUI_RENDER_STATE, matched,
+            "findAppropriateNode->up", "navigateToAboveHighestElementWithIntersectingBounds",
+            "nextStratum", "reset", "up",
+            "addBlitToCurrentLayer", "addDebugRectangleIfEnabled->addGuiElement");
+        return out;
+    }
+
+    private static byte[] patchGuiRenderStateNode(byte[] classBytes, ClassHierarchyResolver resolver) {
+        ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolver));
+        ClassModel model = cf.parse(classBytes);
+        if (hasInterface(model, IFACE_GUI_NODE_ACCESS)) {
+            return null;
+        }
+        requireField(model, CLS_GUI_RENDER_STATE_NODE, "parent",
+            "Lnet/minecraft/client/renderer/state/gui/GuiRenderState$Node;");
+        requireField(model, CLS_GUI_RENDER_STATE_NODE, "up",
+            "Lnet/minecraft/client/renderer/state/gui/GuiRenderState$Node;");
+
+        boolean[] sawIfaces = { false };
+        return cf.transformClass(model, new ClassTransform() {
+            @Override
+            public void accept(ClassBuilder cb, ClassElement ce) {
+                if (ce instanceof Interfaces inf) {
+                    sawIfaces[0] = true;
+                    emitInterfacesWith(cb, inf, CD_GUI_NODE_ACCESS);
+                    return;
+                }
+                cb.with(ce);
+            }
+
+            @Override
+            public void atEnd(ClassBuilder cb) {
+                if (!sawIfaces[0]) {
+                    cb.withInterfaceSymbols(CD_GUI_NODE_ACCESS);
+                }
+                cb.withField(FIELD_SPATIAL_TAG, ConstantDescs.CD_long, ClassFile.ACC_PRIVATE);
+                cb.withMethodBody(
+                    "marrow$getSpatialTag",
+                    MethodTypeDesc.of(ConstantDescs.CD_long),
+                    ClassFile.ACC_PUBLIC,
+                    code -> {
+                        code.aload(0);
+                        code.getfield(CD_GUI_RENDER_STATE_NODE, FIELD_SPATIAL_TAG, ConstantDescs.CD_long);
+                        code.lreturn();
+                    }
+                );
+                cb.withMethodBody(
+                    "marrow$setSpatialTag",
+                    MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_long),
+                    ClassFile.ACC_PUBLIC,
+                    code -> {
+                        code.aload(0);
+                        code.lload(1);
+                        code.putfield(CD_GUI_RENDER_STATE_NODE, FIELD_SPATIAL_TAG, ConstantDescs.CD_long);
+                        code.return_();
+                    }
+                );
+                cb.withMethodBody(
+                    "marrow$parent",
+                    MethodTypeDesc.of(ConstantDescs.CD_Object),
+                    ClassFile.ACC_PUBLIC,
+                    code -> {
+                        code.aload(0);
+                        code.getfield(CD_GUI_RENDER_STATE_NODE, "parent", CD_GUI_RENDER_STATE_NODE);
+                        code.areturn();
+                    }
+                );
+                cb.withMethodBody(
+                    "marrow$up",
+                    MethodTypeDesc.of(ConstantDescs.CD_Object),
+                    ClassFile.ACC_PUBLIC,
+                    code -> {
+                        code.aload(0);
+                        code.getfield(CD_GUI_RENDER_STATE_NODE, "up", CD_GUI_RENDER_STATE_NODE);
+                        code.areturn();
+                    }
+                );
+            }
+        });
+    }
+
+    private static boolean hasInterface(ClassModel model, String internalName) {
+        for (ClassEntry ce : model.interfaces()) {
+            if (internalName.equals(ce.asInternalName())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void emitInterfacesWith(ClassBuilder cb, Interfaces existing, ClassDesc extra) {
+        List<ClassDesc> list = new ArrayList<>(existing.interfaces().size() + 1);
+        for (ClassEntry ce : existing.interfaces()) {
+            list.add(ce.asSymbol());
+        }
+        if (!list.contains(extra)) {
+            list.add(extra);
+        }
+        cb.withInterfaceSymbols(list);
+    }
+
+    private static void requireField(ClassModel model, String owner, String name, String desc) {
+        for (FieldModel fm : model.fields()) {
+            if ((fm.flags().flagsMask() & ClassFile.ACC_STATIC) == 0
+                && name.equals(fm.fieldName().stringValue())
+                && desc.equals(fm.fieldType().stringValue())) {
+                return;
+            }
+        }
+        throw new IllegalArgumentException(
+            "Required scene hook field missing in " + owner + ": " + name + " " + desc);
     }
 
     private static void requireAll(String owner, boolean[] matched, String... labels) {

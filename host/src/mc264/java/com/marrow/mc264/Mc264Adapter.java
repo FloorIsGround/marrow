@@ -9181,6 +9181,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         int winW = win.getScreenWidth();
         int winH = win.getScreenHeight();
         int gs = Math.max(1, win.getGuiScale());
+        GuiRenderStateSpatialAccel.setGuiScreenSize(win.getGuiScaledWidth(), win.getGuiScaledHeight());
         if (fbW > 0 && fbH > 0) {
             runtime.inputNormalizer().updateGlfwViewport(fbW, fbH, winW > 0 ? winW : fbW, winH > 0 ? winH : fbH, gs);
         }
@@ -9408,6 +9409,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         RenderpearlTerrainAccel.syncFromHooksMask(mask);
         EntityCullBridge.enabled = force || (mask & HostAbi.HOOK_ENTITY_CULL) != 0L;
         HudCacheBridge.enabled = force || (mask & HostAbi.HOOK_HUD_CACHE) != 0L;
+        GuiRenderStateSpatialAccel.syncFromHooksMask(mask);
         AnimatedSpriteAccel.enabled = force
             || (mask & (HostAbi.HOOK_STATE_DEDUP | HostAbi.HOOK_TERRAIN_DRAW)) != 0L;
     }

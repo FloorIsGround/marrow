@@ -60,7 +60,8 @@ public final class Mc264SceneHooksTest {
         String[] bridges = {
             Mc264SceneHooks.BRIDGE_ENTITY_CULL,
             Mc264SceneHooks.BRIDGE_ANIM_SPRITE,
-            Mc264SceneHooks.BRIDGE_HUD_CACHE
+            Mc264SceneHooks.BRIDGE_HUD_CACHE,
+            Mc264SceneHooks.BRIDGE_GUI_SPATIAL
         };
         for (String internal : bridges) {
             Path cls = Path.of("host", "build", "core-classes-agent").resolve(internal + ".class");
@@ -188,7 +189,23 @@ public final class Mc264SceneHooksTest {
                             }
                         }
                     }
-                    check(classBridgeCalls > 0, internal + " contains injected bridge call(s)");
+                    if (Mc264SceneHooks.CLS_GUI_RENDER_STATE_NODE.equals(internal)) {
+                        check(pm.interfaces().stream().anyMatch(
+                            ce -> "com/marrow/hostcore/Mc264SceneHooks$GuiNodeAccess".equals(ce.asInternalName())),
+                            "GuiRenderState$Node implements GuiNodeAccess");
+                        check(Mc264SceneHooks.patchClass(internal, patched, false, resolver) == null,
+                            "GuiRenderState$Node retransform is idempotent (returns null)");
+                    } else {
+                        check(classBridgeCalls > 0, internal + " contains injected bridge call(s)");
+                        if (Mc264SceneHooks.CLS_GUI_RENDER_STATE.equals(internal)) {
+                            check(pm.interfaces().stream().anyMatch(
+                                ce -> "com/marrow/hostcore/Mc264SceneHooks$GuiRenderStateAccess"
+                                    .equals(ce.asInternalName())),
+                                "GuiRenderState implements GuiRenderStateAccess");
+                            check(Mc264SceneHooks.patchClass(internal, patched, false, resolver) == null,
+                                "GuiRenderState retransform is idempotent (returns null)");
+                        }
+                    }
                     verified++;
                 }
             }
@@ -199,7 +216,8 @@ public final class Mc264SceneHooksTest {
             for (String b : List.of(
                 Mc264SceneHooks.BRIDGE_ENTITY_CULL,
                 Mc264SceneHooks.BRIDGE_ANIM_SPRITE,
-                Mc264SceneHooks.BRIDGE_HUD_CACHE
+                Mc264SceneHooks.BRIDGE_HUD_CACHE,
+                Mc264SceneHooks.BRIDGE_GUI_SPATIAL
             )) {
                 Set<String> exports = bridgeExports.get(b);
                 check(exports != null && exports.contains("statsSummary()Ljava/lang/String;"),
