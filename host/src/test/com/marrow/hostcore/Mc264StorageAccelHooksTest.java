@@ -405,6 +405,26 @@ public final class Mc264StorageAccelHooksTest {
                         ClassModel pm = verifier.parse(patched);
                         check(hasInterface(pm, Mc264WorldgenAccelHooks.PACK_BRIDGE_INTERNAL),
                             "PalettedContainer implements PackBridge");
+                        int detCalls = 0, zbCalls = 0, rawDetNews = 0, rawZbNews = 0;
+                        for (var mm : pm.methods()) {
+                            var cm = mm.code().orElse(null);
+                            if (cm == null) continue;
+                            for (var ce : cm) {
+                                if (ce instanceof java.lang.classfile.instruction.InvokeInstruction inv
+                                    && Mc264WorldgenAccelHooks.RUNTIME.equals(inv.owner().asInternalName())) {
+                                    if ("palettedThreadingDetector".equals(inv.name().stringValue())) detCalls++;
+                                    if ("zeroBitStorage".equals(inv.name().stringValue())) zbCalls++;
+                                } else if (ce instanceof java.lang.classfile.instruction.NewObjectInstruction nw) {
+                                    String cls = nw.className().asInternalName();
+                                    if ("net/minecraft/util/ThreadingDetector".equals(cls)) rawDetNews++;
+                                    if ("net/minecraft/util/ZeroBitStorage".equals(cls)) rawZbNews++;
+                                }
+                            }
+                        }
+                        check(detCalls == 4 && rawDetNews == 0,
+                            "PalettedContainer rewrote all 4 ThreadingDetector allocations: " + detCalls + "/" + rawDetNews);
+                        check(zbCalls == 2 && rawZbNews == 0,
+                            "PalettedContainer rewrote both ZeroBitStorage allocations: " + zbCalls + "/" + rawZbNews);
                     }
                     if (Mc264WorldgenAccelHooks.CLS_HEIGHTMAP.equals(internal)) {
                         check(!Mc264Hooks.isTargetClass(internal, dedicatedServer), "disjoint heightmap target");
