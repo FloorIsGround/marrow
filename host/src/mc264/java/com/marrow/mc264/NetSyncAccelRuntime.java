@@ -5,6 +5,7 @@ import com.marrow.hostcore.Mc264NetSyncAccelHooks.PlayerChunkSenderBridge;
 import com.marrow.hostcore.Mc264RenderDistanceHooks;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.WeakHashMap;
 import java.util.concurrent.atomic.AtomicReferenceArray;
@@ -26,48 +27,116 @@ public final class NetSyncAccelRuntime {
 
     private static final List<LevelChunk> EMPTY_CHUNK_LIST = Stream.<LevelChunk>empty().toList();
     private static final ThreadLocal<Min1Selector> MIN = ThreadLocal.withInitial(Min1Selector::new);
-    private static final ThreadLocal<TopKScratch> TOP = ThreadLocal.withInitial(TopKScratch::new);
+    private static final ThreadLocal<CollectScratch> COLLECT = ThreadLocal.withInitial(CollectScratch::new);
 
     /** A null result keeps the original stream path, including its argument validation order. */
     public static List<LevelChunk> onCollectChunksToSend(PlayerChunkSender sender, ChunkMap map, ChunkPos center) {
         if (!NetSyncAccelState.isChunkSenderEnabled()) return null;
-        if (!(sender instanceof PlayerChunkSenderBridge bridge) || bridge.marrow$memoryConnection()) {
-            return senderFallback();
-        }
-        int k = Mth.floor(bridge.marrow$batchQuota());
-        if (k < 1 || k > 64 || (k > 1 && !NetSyncAccelState.isChunkSenderTopKEnabled())) {
+        if (!(sender instanceof PlayerChunkSenderBridge bridge) || center == null || map == null) {
             return senderFallback();
         }
         Object raw = bridge.marrow$pendingChunks();
         if (raw == null || raw.getClass() != LongOpenHashSet.class) return senderFallback();
         LongOpenHashSet pending = (LongOpenHashSet) raw;
-        if (pending.size() <= k || center == null || map == null) return senderFallback();
+        int k = Mth.floor(bridge.marrow$batchQuota());
+        boolean local = bridge.marrow$memoryConnection();
+        boolean bounded = pending.size() > k;
+        if (local) {
+            float limit = NetSyncAccelState.localMaxChunksPerTick();
+            bounded &= limit > 64 && k >= 1 && k <= limit && NetSyncAccelState.isChunkSenderTopKEnabled();
+            if (NetSyncAccelState.STATS) NetSyncAccelState.senderLocalHits.increment();
+        } else if (bounded && (k < 1 || k > 64 || (k > 1 && !NetSyncAccelState.isChunkSenderTopKEnabled()))) {
+            return senderFallback();
+        }
 
         // The spliterator visits the table in stream order. The iterator scans backwards.
-        if (k == 1) {
+        if (bounded && k == 1) {
             Min1Selector selector = MIN.get();
             if (selector.inUse) selector = new Min1Selector();
             if (!selector.select(pending, center)) return EMPTY_CHUNK_LIST;
             if (NetSyncAccelState.STATS) NetSyncAccelState.senderK1Hits.increment();
             LevelChunk chunk = map.getChunkToSend(selector.bestKey);
-            if (chunk == null) return EMPTY_CHUNK_LIST;
-            pending.remove(chunk.getPos().pack());
-            return Stream.of(chunk).toList();
+            if (chunk != null) {
+                pending.remove(chunk.getPos().pack());
+                return local ? Collections.singletonList(chunk) : Stream.of(chunk).toList();
+            }
+            if (!local) return EMPTY_CHUNK_LIST;
         }
 
-        TopKScratch scratch = TOP.get();
-        if (scratch.inUse) scratch = new TopKScratch();
-        long[] winners = scratch.select(pending, center, k);
-        if (NetSyncAccelState.STATS) NetSyncAccelState.senderTopKHits.increment();
-        LevelChunk[] chunks = new LevelChunk[k];
-        int count = 0;
-        for (long key : winners) {
-            LevelChunk chunk = map.getChunkToSend(key);
-            if (chunk != null) chunks[count++] = chunk;
+        CollectScratch scratch = COLLECT.get();
+        if (scratch.inUse) scratch = new CollectScratch();
+        return scratch.collect(pending, map, center, bounded ? k : 0, local);
+    }
+
+    private static final class CollectScratch implements LongConsumer {
+        private static final int MAX_RETAINED = 8192;
+        private final TopKScratch top = new TopKScratch();
+        private LevelChunk[] ready = new LevelChunk[64];
+        private long[] order = new long[64];
+        private ChunkMap map;
+        private int count;
+        private boolean inUse;
+
+        List<LevelChunk> collect(LongOpenHashSet pending, ChunkMap source, ChunkPos center, int quota, boolean local) {
+            // Keep the guard through lookups and removals. Either can call back into the sender.
+            inUse = true;
+            map = source;
+            try {
+                if (quota > 1) {
+                    int winners = top.select(pending, center, quota);
+                    if (NetSyncAccelState.STATS) NetSyncAccelState.senderTopKHits.increment();
+                    for (int i = 0; i < winners; i++) accept(top.key(i));
+                    if (!local) {
+                        // Retain the existing remote selector's Stream.toList result type.
+                        remove(pending, ready, count);
+                        return count == 0 ? EMPTY_CHUNK_LIST : Arrays.stream(ready, 0, count).toList();
+                    }
+                }
+                // A missing holder or an unfinished send dependency can block every nearby key.
+                // Scan all ready chunks in that case, but still respect the local quota.
+                boolean scan = count == 0;
+                if (scan) {
+                    pending.spliterator().forEachRemaining((LongConsumer) this);
+                    if (count == 0) return EMPTY_CHUNK_LIST;
+                    if (count > 1) sort(center);
+                }
+                int size = quota == 0 ? count : Math.min(quota, count);
+                LevelChunk[] result = new LevelChunk[size];
+                for (int i = 0; i < size; i++) {
+                    result[i] = ready[scan && count > 1 ? (int) order[i] : i];
+                }
+                remove(pending, result, size);
+                return Collections.unmodifiableList(Arrays.asList(result));
+            } finally {
+                map = null;
+                if (ready.length > MAX_RETAINED) ready = new LevelChunk[64];
+                else Arrays.fill(ready, 0, count, null);
+                if (order.length > MAX_RETAINED) order = new long[64];
+                count = 0;
+                inUse = false;
+            }
         }
-        // Vanilla finishes all lookups before the first removal, even when a lookup throws.
-        for (int i = 0; i < count; i++) pending.remove(chunks[i].getPos().pack());
-        return count == 0 ? EMPTY_CHUNK_LIST : Arrays.stream(chunks, 0, count).toList();
+
+        @Override public void accept(long key) {
+            LevelChunk chunk = map.getChunkToSend(key);
+            if (chunk == null) return;
+            if (count == ready.length) ready = Arrays.copyOf(ready, count * 2);
+            ready[count++] = chunk;
+        }
+
+        private void sort(ChunkPos center) {
+            // Defer position reads until all lookups succeed, just like sorted(). Signed distance
+            // in the high half and encounter index in the low half give a stable primitive order.
+            if (order.length < count) order = new long[ready.length];
+            for (int i = 0; i < count; i++) {
+                order[i] = (long) center.distanceSquared(ready[i].getPos()) << 32 | i;
+            }
+            Arrays.sort(order, 0, count);
+        }
+
+        private static void remove(LongOpenHashSet pending, LevelChunk[] chunks, int size) {
+            for (int i = 0; i < size; i++) pending.remove(chunks[i].getPos().pack());
+        }
     }
 
     private static List<LevelChunk> senderFallback() {
@@ -111,16 +180,27 @@ public final class NetSyncAccelRuntime {
      * ties, so a stable sort of the original input would produce different winners.
      */
     static final class TopKScratch implements LongConsumer {
-        private final long[] keys = new long[128];
-        private final int[] dists = new int[128];
-        private boolean inUse;
+        private long[] keys = new long[128];
+        private int[] dists = new int[128];
+        private long[] mergeKeys = new long[128];
+        private int[] mergeDists = new int[128];
         private ChunkPos center;
         private int k;
         private int size;
         private int threshold;
 
-        long[] select(LongOpenHashSet pending, ChunkPos pos, int quota) {
-            inUse = true;
+        long key(int index) {
+            return keys[index];
+        }
+
+        int select(LongOpenHashSet pending, ChunkPos pos, int quota) {
+            if (keys.length < 2 * quota) {
+                int capacity = Integer.highestOneBit(quota - 1) << 2;
+                keys = new long[capacity];
+                dists = new int[capacity];
+                mergeKeys = new long[capacity];
+                mergeDists = new int[capacity];
+            }
             try {
                 center = pos;
                 k = quota;
@@ -128,11 +208,9 @@ public final class NetSyncAccelRuntime {
                 threshold = Integer.MIN_VALUE;
                 pending.spliterator().forEachRemaining((LongConsumer) this);
                 stableSort(0, size);
-                // Map lookups can reenter this sender and reuse both buffers.
-                return Arrays.copyOf(keys, Math.min(size, k));
+                return Math.min(size, k);
             } finally {
                 center = null;
-                inUse = false;
             }
         }
 
@@ -192,6 +270,10 @@ public final class NetSyncAccelRuntime {
         }
 
         private void stableSort(int start, int end) {
+            if (k > 32) {
+                mergeSort(start, end);
+                return;
+            }
             for (int i = start + 1; i < end; i++) {
                 int distance = dists[i];
                 long key = keys[i];
@@ -204,6 +286,22 @@ public final class NetSyncAccelRuntime {
                 dists[j] = distance;
                 keys[j] = key;
             }
+        }
+
+        private void mergeSort(int start, int end) {
+            if (end - start < 2) return;
+            int mid = (start + end) >>> 1;
+            mergeSort(start, mid);
+            mergeSort(mid, end);
+            if (dists[mid - 1] <= dists[mid]) return;
+            int left = start, right = mid;
+            for (int i = start; i < end; i++) {
+                int next = right == end || (left < mid && dists[left] <= dists[right]) ? left++ : right++;
+                mergeKeys[i] = keys[next];
+                mergeDists[i] = dists[next];
+            }
+            System.arraycopy(mergeKeys, start, keys, start, end - start);
+            System.arraycopy(mergeDists, start, dists, start, end - start);
         }
     }
 

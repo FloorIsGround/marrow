@@ -25,12 +25,15 @@ public final class NetSyncAccelState {
     public static final boolean STATS = Boolean.getBoolean("marrow.accel.stats");
     public static volatile boolean netSyncAccel = FORCE;
 
+    private static final int LOCAL_MAX_CHUNKS_PER_TICK = parseLocalMax(
+        System.getProperty("marrow.accel.net_sync.local_max_chunks_per_tick", "64"));
     public static final boolean DISABLE_CHUNK_SENDER;
     public static final boolean DISABLE_CHUNK_SENDER_TOPK;
     public static final boolean DISABLE_TRACKING_VIEW;
 
     public static final LongAdder senderK1Hits = new LongAdder();
     public static final LongAdder senderTopKHits = new LongAdder();
+    public static final LongAdder senderLocalHits = new LongAdder();
     public static final LongAdder senderFallbacks = new LongAdder();
     public static final LongAdder trackingViewFastHits = new LongAdder();
     public static final LongAdder trackingViewEqualsHits = new LongAdder();
@@ -81,6 +84,18 @@ public final class NetSyncAccelState {
         return !DISABLE_CHUNK_SENDER_TOPK && isActive();
     }
 
+    private static int parseLocalMax(String value) {
+        try {
+            return Math.clamp(Integer.parseInt(value.trim()), 64, 512);
+        } catch (NumberFormatException ignored) {
+            return 64;
+        }
+    }
+
+    public static float localMaxChunksPerTick() {
+        return isChunkSenderEnabled() ? LOCAL_MAX_CHUNKS_PER_TICK : 64.0f;
+    }
+
     public static boolean isTrackingViewEnabled() {
         return !DISABLE_TRACKING_VIEW && isActive();
     }
@@ -101,7 +116,7 @@ public final class NetSyncAccelState {
     public static String statsSummary() {
         return "netSyncAccel=" + netSyncAccel
             + " sender(k1=" + senderK1Hits.sum() + ",topK=" + senderTopKHits.sum()
-            + ",fallbacks=" + senderFallbacks.sum() + ")"
+            + ",local=" + senderLocalHits.sum() + ",fallbacks=" + senderFallbacks.sum() + ")"
             + " tracking(fast=" + trackingViewFastHits.sum() + ",equals=" + trackingViewEqualsHits.sum()
             + ",fallbacks=" + trackingViewFallbacks.sum() + ") forwardPresendViews=" + forwardPresendViews.sum();
     }
@@ -116,6 +131,7 @@ public final class NetSyncAccelState {
         forwardPresendViews.reset();
         senderK1Hits.reset();
         senderTopKHits.reset();
+        senderLocalHits.reset();
         senderFallbacks.reset();
         trackingViewFastHits.reset();
         trackingViewEqualsHits.reset();

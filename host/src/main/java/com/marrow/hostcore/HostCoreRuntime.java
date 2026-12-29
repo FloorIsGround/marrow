@@ -4331,6 +4331,7 @@ public final class HostCoreRuntime {
         "marrow.accel.net_sync",
         "marrow.accel.net_sync.forward_presend",
         "marrow.accel.net_sync.forward_presend_lead",
+        "marrow.accel.net_sync.local_max_chunks_per_tick",
         "marrow.accel.sim_blocks",
         "marrow.accel.ticks",
         "marrow.accel.physics",
@@ -4563,6 +4564,7 @@ public final class HostCoreRuntime {
                 || "marrow.accel.net_sync".equals(name)
                 || "marrow.accel.net_sync.forward_presend".equals(name)
                 || "marrow.accel.net_sync.forward_presend_lead".equals(name)
+                || "marrow.accel.net_sync.local_max_chunks_per_tick".equals(name)
                 || "marrow.accel.sim_blocks".equals(name)
                 || "marrow.accel.ticks".equals(name)
                 || "marrow.accel.physics".equals(name)

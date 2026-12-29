@@ -11,6 +11,7 @@ import java.lang.classfile.Opcode;
 import java.lang.classfile.constantpool.ClassEntry;
 import java.lang.classfile.constantpool.MemberRefEntry;
 import java.lang.classfile.instruction.BranchInstruction;
+import java.lang.classfile.instruction.ConstantInstruction;
 import java.lang.classfile.instruction.InvokeInstruction;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.MethodTypeDesc;
@@ -31,6 +32,7 @@ public final class Mc264NetSyncAccelHooksTest {
     private static int checks;
     private static final ClassFile CF = ClassFile.of();
     private static final String STATE = "com/marrow/mc264/NetSyncAccelState";
+    private static final String ACK = "onChunkBatchReceivedByClient";
     private static final String MAP = Mc264NetSyncAccelHooks.CLS_CHUNK_MAP;
     private static final Set<String> TARGETS = Set.of(MAP,
         "net/minecraft/server/network/PlayerChunkSender", "net/minecraft/server/level/ChunkTrackingView");
@@ -120,7 +122,8 @@ public final class Mc264NetSyncAccelHooksTest {
             check(methods.contains(sig), "missing " + sig);
         }
         check(exports(CF.parse(mc.resolve("NetSyncAccelState.class"))).containsAll(
-            Set.of("statsSummary()Ljava/lang/String;", "resetStats()V", "isActive()Z")), "state API");
+            Set.of("statsSummary()Ljava/lang/String;", "resetStats()V", "isActive()Z", "localMaxChunksPerTick()F")),
+            "state API");
         new StateProbe().run();
     }
 
@@ -208,6 +211,27 @@ public final class Mc264NetSyncAccelHooksTest {
                     check(cf.verify(changed).isEmpty(), "valid mutation " + target);
                     check(Mc264NetSyncAccelHooks.patchClass(name, changed, server, resolver) == null,
                         "reject mutated " + target);
+                    if (name.equals(Mc264NetSyncAccelHooks.CLS_PLAYER_CHUNK_SENDER)) {
+                        MethodModel ack = model.methods().stream().filter(x -> x.methodName().equalsString(ACK)
+                            && x.methodType().equalsString("(F)V")).findFirst().orElseThrow();
+                        var instructions = ack.code().orElseThrow();
+                        check(instructions.elementStream().filter(e -> e instanceof InvokeInstruction call
+                            && call.owner().asInternalName().equals(STATE)
+                            && call.name().equalsString("localMaxChunksPerTick")).count() == 1, "one local limit");
+                        check(instructions.elementStream().filter(e -> e instanceof InvokeInstruction call
+                            && call.owner().asInternalName().equals("java/lang/Math")
+                            && call.name().equalsString("clamp")).count() == 1, "original clamp");
+                        byte[] changedLimit = mutate(cf, raw, ACK);
+                        check(cf.verify(changedLimit).isEmpty(), "valid clamp mutation");
+                        check(Mc264NetSyncAccelHooks.patchClass(name, changedLimit, server, resolver) == null,
+                            "reject sender if feedback changes");
+                        check(Mc264NetSyncAccelHooks.patchClass(name,
+                            replace(raw, ACK, "X" + ACK.substring(1)), server, resolver) == null, "missing feedback");
+                        for (String field : List.of("memoryConnection", "batchQuota", "pendingChunks")) {
+                            check(model.methods().stream().anyMatch(x -> x.methodName().equalsString("marrow$" + field)),
+                                "sender bridge " + field);
+                        }
+                    }
                     int bridges = name.equals(Mc264NetSyncAccelHooks.CLS_CHUNK_TRACKING_VIEW) ? 0 : 3;
                     if (name.equals(MAP)) {
                         for (String hook : List.of("onChunkMapInit", "onServerFullChunkStatusChange", "onServerBiomesChanged")) {
@@ -237,7 +261,10 @@ public final class Mc264NetSyncAccelHooksTest {
         boolean[] changed = {false};
         byte[] result = cf.transformClass(cf.parse(raw), ClassTransform.transformingMethodBodies(
             m -> m.methodName().equalsString(target), (code, e) -> {
-                if (!changed[0] && target.equals("collectChunksToSend") && e instanceof BranchInstruction b
+                if (!changed[0] && target.equals(ACK) && e instanceof ConstantInstruction c
+                    && Float.valueOf(64.0f).equals(c.constantValue())) {
+                    code.ldc(63.0f);
+                } else if (!changed[0] && target.equals("collectChunksToSend") && e instanceof BranchInstruction b
                     && b.opcode() == Opcode.IF_ICMPGT) {
                     code.if_icmple(b.target());
                 } else if (!changed[0] && target.equals("updateChunkTracking") && e instanceof BranchInstruction b
