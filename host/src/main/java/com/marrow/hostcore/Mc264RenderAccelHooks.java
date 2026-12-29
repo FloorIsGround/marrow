@@ -93,6 +93,10 @@ public final class Mc264RenderAccelHooks {
     public static final String CLS_CLOUD_RENDERER = "net/minecraft/client/renderer/CloudRenderer";
     public static final String CLS_QUAD_PARTICLE_STATE =
         "net/minecraft/client/renderer/state/level/QuadParticleRenderState";
+    public static final String CLS_BAKED_SHEET_GLYPH =
+        "net/minecraft/client/gui/font/glyphs/BakedSheetGlyph";
+    public static final String CLS_GLYPH_RENDER_STATE =
+        "net/minecraft/client/renderer/state/gui/GlyphRenderState";
     public static final String CLS_BUFFER_BUILDER = "com/mojang/blaze3d/vertex/BufferBuilder";
     public static final String IFACE_BUFFER_BUILDER_ACCESS = "com/marrow/bridge/MarrowBufferBuilderAccess";
     public static final String CLS_MOVING_BLOCK_RENDERER =
@@ -573,6 +577,32 @@ public final class Mc264RenderAccelHooks {
                 Arg.fload(9), Arg.fload(10), Arg.fload(11), Arg.fload(12), Arg.fload(13),
                 Arg.iload(14), Arg.iload(15))
         )),
+        Map.entry(CLS_GLYPH_RENDER_STATE, List.of(
+            Hook.headVeto("buildVertices",
+                "(Lcom/mojang/blaze3d/vertex/VertexConsumer;)V",
+                FRAME_ACCEL, "tryBuildGlyphVertices",
+                "(Lorg/joml/Matrix3x2fc;Lnet/minecraft/client/gui/font/TextRenderable;"
+                    + "Lcom/mojang/blaze3d/vertex/VertexConsumer;)Z",
+                Arg.field(CLS_GLYPH_RENDER_STATE, "pose", "Lorg/joml/Matrix3x2fc;"),
+                Arg.field(CLS_GLYPH_RENDER_STATE, "renderable", "Lnet/minecraft/client/gui/font/TextRenderable;"),
+                Arg.aload(1))
+        )),
+        Map.entry(CLS_BAKED_SHEET_GLYPH, List.of(
+            Hook.headVeto("render",
+                "(ZFFFLorg/joml/Matrix4fc;Lcom/mojang/blaze3d/vertex/VertexConsumer;IZI)V",
+                FRAME_ACCEL, "tryRenderGlyphQuad",
+                "(Lorg/joml/Matrix4fc;Lcom/mojang/blaze3d/vertex/VertexConsumer;ZFFFIZIFFFFFFFF)Z",
+                Arg.aload(5), Arg.aload(6), Arg.iload(1), Arg.fload(2), Arg.fload(3), Arg.fload(4),
+                Arg.iload(7), Arg.iload(8), Arg.iload(9),
+                Arg.field(CLS_BAKED_SHEET_GLYPH, "left", "F"),
+                Arg.field(CLS_BAKED_SHEET_GLYPH, "right", "F"),
+                Arg.field(CLS_BAKED_SHEET_GLYPH, "up", "F"),
+                Arg.field(CLS_BAKED_SHEET_GLYPH, "down", "F"),
+                Arg.field(CLS_BAKED_SHEET_GLYPH, "u0", "F"),
+                Arg.field(CLS_BAKED_SHEET_GLYPH, "u1", "F"),
+                Arg.field(CLS_BAKED_SHEET_GLYPH, "v0", "F"),
+                Arg.field(CLS_BAKED_SHEET_GLYPH, "v1", "F"))
+        )),
         Map.entry(CLS_LIGHTMAP, List.of(
             Hook.headVeto("render", "(Lnet/minecraft/client/renderer/state/LightmapRenderState;)V",
                 FRAME_ACCEL, "shouldSkipLightmapRender",
@@ -691,6 +721,31 @@ public final class Mc264RenderAccelHooks {
                 FRAME_ACCEL, "tryRenderRotatedQuad")) {
                 skipClientHooks = true;
             }
+        } else if (CLS_GLYPH_RENDER_STATE.equals(internalName)) {
+            ClassModel cm = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(eff)).parse(cur);
+            requireInstanceField(cm, CLS_GLYPH_RENDER_STATE, "pose", "Lorg/joml/Matrix3x2fc;");
+            requireInstanceField(cm, CLS_GLYPH_RENDER_STATE, "renderable",
+                "Lnet/minecraft/client/gui/font/TextRenderable;");
+            if (hasStaticCall(cm, "buildVertices",
+                "(Lcom/mojang/blaze3d/vertex/VertexConsumer;)V",
+                FRAME_ACCEL, "tryBuildGlyphVertices")) {
+                skipClientHooks = true;
+            }
+        } else if (CLS_BAKED_SHEET_GLYPH.equals(internalName)) {
+            ClassModel cm = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(eff)).parse(cur);
+            requireInstanceField(cm, CLS_BAKED_SHEET_GLYPH, "left", "F");
+            requireInstanceField(cm, CLS_BAKED_SHEET_GLYPH, "right", "F");
+            requireInstanceField(cm, CLS_BAKED_SHEET_GLYPH, "up", "F");
+            requireInstanceField(cm, CLS_BAKED_SHEET_GLYPH, "down", "F");
+            requireInstanceField(cm, CLS_BAKED_SHEET_GLYPH, "u0", "F");
+            requireInstanceField(cm, CLS_BAKED_SHEET_GLYPH, "u1", "F");
+            requireInstanceField(cm, CLS_BAKED_SHEET_GLYPH, "v0", "F");
+            requireInstanceField(cm, CLS_BAKED_SHEET_GLYPH, "v1", "F");
+            if (hasStaticCall(cm, "render",
+                "(ZFFFLorg/joml/Matrix4fc;Lcom/mojang/blaze3d/vertex/VertexConsumer;IZI)V",
+                FRAME_ACCEL, "tryRenderGlyphQuad")) {
+                skipClientHooks = true;
+            }
         }
         List<Hook> hooks = skipClientHooks ? null : CLIENT_HOOKS.get(internalName);
         if (hooks != null && !hooks.isEmpty()) {
@@ -742,6 +797,12 @@ public final class Mc264RenderAccelHooks {
             }
         } else if (CLS_QUAD_PARTICLE_STATE.equals(internalName)) {
             byte[] p = patchQuadParticleRenderState(cur, eff);
+            if (p != null) {
+                cur = p;
+                changed = true;
+            }
+        } else if (CLS_BAKED_SHEET_GLYPH.equals(internalName)) {
+            byte[] p = patchBakedSheetGlyph(cur, eff);
             if (p != null) {
                 cur = p;
                 changed = true;
@@ -1577,6 +1638,235 @@ public final class Mc264RenderAccelHooks {
         if (!matched[0]) {
             throw new IllegalArgumentException(
                 "Required method " + CLS_QUAD_PARTICLE_STATE + ".buildLayer did not match");
+        }
+        return out;
+    }
+
+    /**
+     * Prepends nestmate-access bulk emission fast paths to {@code BakedSheetGlyph.renderChar},
+     * {@code BakedSheetGlyph.renderEffect}, and {@code BakedSheetGlyph.buildEffect} so normal,
+     * shadowed, bold, italic, and effect glyph quads reserve contiguous vertices in one call and
+     * write directly to native memory without leaking package-private record types.
+     */
+    private static byte[] patchBakedSheetGlyph(byte[] classBytes, ClassHierarchyResolver resolver) {
+        ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolver));
+        ClassModel model = cf.parse(classBytes);
+
+        String glyphInstInternal = CLS_BAKED_SHEET_GLYPH + "$GlyphInstance";
+        String effectInstInternal = CLS_BAKED_SHEET_GLYPH + "$EffectInstance";
+        String renderCharDesc = "(L" + glyphInstInternal
+            + ";Lorg/joml/Matrix4fc;Lcom/mojang/blaze3d/vertex/VertexConsumer;IZ)V";
+        String renderEffectDesc = "(L" + effectInstInternal
+            + ";Lorg/joml/Matrix4fc;Lcom/mojang/blaze3d/vertex/VertexConsumer;IZ)V";
+        String buildEffectDesc = "(L" + effectInstInternal
+            + ";FFILcom/mojang/blaze3d/vertex/VertexConsumer;ILorg/joml/Matrix4fc;)V";
+
+        if (hasStaticCall(model, "renderChar", renderCharDesc, FRAME_ACCEL, "tryRenderGlyphChar")
+            && hasStaticCall(model, "renderEffect", renderEffectDesc, FRAME_ACCEL, "tryRenderGlyphEffect")
+            && hasStaticCall(model, "buildEffect", buildEffectDesc, FRAME_ACCEL, "tryBuildGlyphEffectQuad")) {
+            return null;
+        }
+
+        ClassDesc cdSelf = ClassDesc.ofInternalName(CLS_BAKED_SHEET_GLYPH);
+        ClassDesc cdGlyphInst = ClassDesc.ofInternalName(glyphInstInternal);
+        ClassDesc cdEffectInst = ClassDesc.ofInternalName(effectInstInternal);
+        ClassDesc cdStyle = ClassDesc.ofInternalName("net/minecraft/network/chat/Style");
+        ClassDesc cdFrame = ClassDesc.ofInternalName(FRAME_ACCEL);
+        MethodTypeDesc mtdBool = MethodTypeDesc.ofDescriptor("()Z");
+        MethodTypeDesc mtdRenderChar = MethodTypeDesc.ofDescriptor(
+            "(Lorg/joml/Matrix4fc;Lcom/mojang/blaze3d/vertex/VertexConsumer;IZFFIIZZFFFFFFFFFF)Z");
+        MethodTypeDesc mtdRenderEffect = MethodTypeDesc.ofDescriptor(
+            "(Lorg/joml/Matrix4fc;Lcom/mojang/blaze3d/vertex/VertexConsumer;IZFFFFFIIFFFFF)Z");
+        MethodTypeDesc mtdBuildEffect = MethodTypeDesc.ofDescriptor(
+            "(Lorg/joml/Matrix4fc;Lcom/mojang/blaze3d/vertex/VertexConsumer;FFFFFFIIFFFF)Z");
+        boolean[] matched = new boolean[3];
+
+        ClassTransform tx = new ClassTransform() {
+            @Override
+            public void accept(ClassBuilder cb, ClassElement ce) {
+                if (ce instanceof MethodModel mm && mm.code().isPresent()) {
+                    String name = mm.methodName().stringValue();
+                    String desc = mm.methodType().stringValue();
+                    if ("renderChar".equals(name) && renderCharDesc.equals(desc)) {
+                        matched[0] = true;
+                        cb.transformMethod(mm, MethodTransform.transformingCode(new CodeTransform() {
+                            @Override
+                            public void atStart(CodeBuilder b) {
+                                int styleSlot = b.allocateLocal(TypeKind.REFERENCE);
+                                Label runVanilla = b.newLabel();
+                                b.invokestatic(cdFrame, "isFastGlyphsEnabled", mtdBool);
+                                b.ifeq(runVanilla);
+                                b.aload(1);
+                                b.ifnull(runVanilla);
+                                b.aload(1);
+                                b.getfield(cdGlyphInst, "style", cdStyle);
+                                b.astore(styleSlot);
+                                b.aload(styleSlot);
+                                b.ifnull(runVanilla);
+                                // pose, consumer, light, flat
+                                b.aload(2);
+                                b.aload(3);
+                                b.iload(4);
+                                b.iload(5);
+                                // x, y, color, shadowColor
+                                b.aload(1);
+                                b.getfield(cdGlyphInst, "x", ConstantDescs.CD_float);
+                                b.aload(1);
+                                b.getfield(cdGlyphInst, "y", ConstantDescs.CD_float);
+                                b.aload(1);
+                                b.getfield(cdGlyphInst, "color", ConstantDescs.CD_int);
+                                b.aload(1);
+                                b.getfield(cdGlyphInst, "shadowColor", ConstantDescs.CD_int);
+                                // italic, bold, boldOffset, shadowOffset
+                                b.aload(styleSlot);
+                                b.invokevirtual(cdStyle, "isItalic", mtdBool);
+                                b.aload(styleSlot);
+                                b.invokevirtual(cdStyle, "isBold", mtdBool);
+                                b.aload(1);
+                                b.getfield(cdGlyphInst, "boldOffset", ConstantDescs.CD_float);
+                                b.aload(1);
+                                b.getfield(cdGlyphInst, "shadowOffset", ConstantDescs.CD_float);
+                                // left, right, up, down, u0, u1, v0, v1
+                                b.aload(0);
+                                b.getfield(cdSelf, "left", ConstantDescs.CD_float);
+                                b.aload(0);
+                                b.getfield(cdSelf, "right", ConstantDescs.CD_float);
+                                b.aload(0);
+                                b.getfield(cdSelf, "up", ConstantDescs.CD_float);
+                                b.aload(0);
+                                b.getfield(cdSelf, "down", ConstantDescs.CD_float);
+                                b.aload(0);
+                                b.getfield(cdSelf, "u0", ConstantDescs.CD_float);
+                                b.aload(0);
+                                b.getfield(cdSelf, "u1", ConstantDescs.CD_float);
+                                b.aload(0);
+                                b.getfield(cdSelf, "v0", ConstantDescs.CD_float);
+                                b.aload(0);
+                                b.getfield(cdSelf, "v1", ConstantDescs.CD_float);
+                                b.invokestatic(cdFrame, "tryRenderGlyphChar", mtdRenderChar);
+                                b.ifeq(runVanilla);
+                                b.return_();
+                                b.labelBinding(runVanilla);
+                            }
+
+                            @Override
+                            public void accept(CodeBuilder b, CodeElement el) {
+                                b.with(el);
+                            }
+                        }));
+                        return;
+                    }
+                    if ("renderEffect".equals(name) && renderEffectDesc.equals(desc)) {
+                        matched[1] = true;
+                        cb.transformMethod(mm, MethodTransform.transformingCode(new CodeTransform() {
+                            @Override
+                            public void atStart(CodeBuilder b) {
+                                Label runVanilla = b.newLabel();
+                                b.invokestatic(cdFrame, "isFastGlyphsEnabled", mtdBool);
+                                b.ifeq(runVanilla);
+                                b.aload(1);
+                                b.ifnull(runVanilla);
+                                // pose, consumer, light, flat
+                                b.aload(2);
+                                b.aload(3);
+                                b.iload(4);
+                                b.iload(5);
+                                // x0, y0, x1, y1, depth, color, shadowColor, shadowOffset
+                                b.aload(1);
+                                b.getfield(cdEffectInst, "x0", ConstantDescs.CD_float);
+                                b.aload(1);
+                                b.getfield(cdEffectInst, "y0", ConstantDescs.CD_float);
+                                b.aload(1);
+                                b.getfield(cdEffectInst, "x1", ConstantDescs.CD_float);
+                                b.aload(1);
+                                b.getfield(cdEffectInst, "y1", ConstantDescs.CD_float);
+                                b.aload(1);
+                                b.getfield(cdEffectInst, "depth", ConstantDescs.CD_float);
+                                b.aload(1);
+                                b.getfield(cdEffectInst, "color", ConstantDescs.CD_int);
+                                b.aload(1);
+                                b.getfield(cdEffectInst, "shadowColor", ConstantDescs.CD_int);
+                                b.aload(1);
+                                b.getfield(cdEffectInst, "shadowOffset", ConstantDescs.CD_float);
+                                // u0, u1, v0, v1
+                                b.aload(0);
+                                b.getfield(cdSelf, "u0", ConstantDescs.CD_float);
+                                b.aload(0);
+                                b.getfield(cdSelf, "u1", ConstantDescs.CD_float);
+                                b.aload(0);
+                                b.getfield(cdSelf, "v0", ConstantDescs.CD_float);
+                                b.aload(0);
+                                b.getfield(cdSelf, "v1", ConstantDescs.CD_float);
+                                b.invokestatic(cdFrame, "tryRenderGlyphEffect", mtdRenderEffect);
+                                b.ifeq(runVanilla);
+                                b.return_();
+                                b.labelBinding(runVanilla);
+                            }
+
+                            @Override
+                            public void accept(CodeBuilder b, CodeElement el) {
+                                b.with(el);
+                            }
+                        }));
+                        return;
+                    }
+                    if ("buildEffect".equals(name) && buildEffectDesc.equals(desc)) {
+                        matched[2] = true;
+                        cb.transformMethod(mm, MethodTransform.transformingCode(new CodeTransform() {
+                            @Override
+                            public void atStart(CodeBuilder b) {
+                                Label runVanilla = b.newLabel();
+                                b.invokestatic(cdFrame, "isFastGlyphsEnabled", mtdBool);
+                                b.ifeq(runVanilla);
+                                b.aload(1);
+                                b.ifnull(runVanilla);
+                                // pose, consumer, x0, y0, x1, y1, offset, depth, color, light, u0, u1, v0, v1
+                                b.aload(7);
+                                b.aload(5);
+                                b.aload(1);
+                                b.getfield(cdEffectInst, "x0", ConstantDescs.CD_float);
+                                b.aload(1);
+                                b.getfield(cdEffectInst, "y0", ConstantDescs.CD_float);
+                                b.aload(1);
+                                b.getfield(cdEffectInst, "x1", ConstantDescs.CD_float);
+                                b.aload(1);
+                                b.getfield(cdEffectInst, "y1", ConstantDescs.CD_float);
+                                b.fload(2);
+                                b.fload(3);
+                                b.iload(4);
+                                b.iload(6);
+                                b.aload(0);
+                                b.getfield(cdSelf, "u0", ConstantDescs.CD_float);
+                                b.aload(0);
+                                b.getfield(cdSelf, "u1", ConstantDescs.CD_float);
+                                b.aload(0);
+                                b.getfield(cdSelf, "v0", ConstantDescs.CD_float);
+                                b.aload(0);
+                                b.getfield(cdSelf, "v1", ConstantDescs.CD_float);
+                                b.invokestatic(cdFrame, "tryBuildGlyphEffectQuad", mtdBuildEffect);
+                                b.ifeq(runVanilla);
+                                b.return_();
+                                b.labelBinding(runVanilla);
+                            }
+
+                            @Override
+                            public void accept(CodeBuilder b, CodeElement el) {
+                                b.with(el);
+                            }
+                        }));
+                        return;
+                    }
+                }
+                cb.with(ce);
+            }
+        };
+        byte[] out = cf.transformClass(model, tx);
+        if (!matched[0] || !matched[1] || !matched[2]) {
+            throw new IllegalArgumentException(
+                "Required methods in " + CLS_BAKED_SHEET_GLYPH
+                    + " did not match: renderChar=" + matched[0]
+                    + " renderEffect=" + matched[1]
+                    + " buildEffect=" + matched[2]);
         }
         return out;
     }

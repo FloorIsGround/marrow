@@ -68,6 +68,7 @@ public final class RenderAccelState {
     public static final boolean DISABLE_MAIN_LOAD_STORE;
     public static final boolean DISABLE_FAST_PARTICLES;
     public static final boolean DISABLE_FAST_CLOUDS;
+    public static final boolean DISABLE_FAST_GLYPHS;
     /** Spin-wait iterations for async-present worker threads (0 on <= 2 CPUs). */
     public static final int ASYNC_PRESENT_WORKER_SPINS;
     /** Spin-wait iterations when draining an async present (0 on <= 2 CPUs). */
@@ -142,6 +143,9 @@ public final class RenderAccelState {
     public static long particleQuadsFast;
     public static long particleQuadsBulk;
     public static long cloudMeshesFast;
+    public static long glyphQuadsFast;
+    public static long glyphQuadsBulk;
+    public static long glyph2dFast;
 
     private static volatile long lastBridgeMask;
     private static volatile int earlyClotCheck = -1; // -1 unchecked, 0 false, 1 true
@@ -190,6 +194,7 @@ public final class RenderAccelState {
         DISABLE_MAIN_LOAD_STORE = all || disabled.contains("main_load_store");
         DISABLE_FAST_PARTICLES = all || disabled.contains("fast_particles");
         DISABLE_FAST_CLOUDS = all || disabled.contains("fast_clouds");
+        DISABLE_FAST_GLYPHS = all || disabled.contains("fast_glyphs");
 
         if (STATS) {
             Thread hook = new Thread(RenderAccelState::printStatsOnce, "marrow-accel-stats");
@@ -391,6 +396,7 @@ public final class RenderAccelState {
             + " movBlk(hit=" + movingBlockHits + ",miss=" + movingBlockMisses + ")"
             + " particles(fast=" + particleQuadsFast + ",bulk=" + particleQuadsBulk + ")"
             + " cloudMeshFast=" + cloudMeshesFast
+            + " glyphs(fast=" + glyphQuadsFast + ",bulk=" + glyphQuadsBulk + ",g2d=" + glyph2dFast + ")"
             + " dbgOvSkip=" + debugOverlaySkipped
             + " fencePoll(n=" + fastFencePolls + ",hit=" + fastFencePollHits + ")"
             + " sdlReuse=" + sdlEventReuses

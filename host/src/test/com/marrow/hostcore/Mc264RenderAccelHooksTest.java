@@ -242,6 +242,28 @@ public final class Mc264RenderAccelHooksTest {
             "exports tryBuildCloudMesh");
         check(exports.get(Mc264RenderAccelHooks.FRAME_ACCEL).contains("onCloudRendererClose()V"),
             "exports onCloudRendererClose");
+        check(exports.get(Mc264RenderAccelHooks.FRAME_ACCEL).contains("isFastGlyphsEnabled()Z"),
+            "exports isFastGlyphsEnabled");
+        check(exports.get(Mc264RenderAccelHooks.FRAME_ACCEL).contains(
+            "tryBuildGlyphVertices(Lorg/joml/Matrix3x2fc;Lnet/minecraft/client/gui/font/TextRenderable;"
+                + "Lcom/mojang/blaze3d/vertex/VertexConsumer;)Z"),
+            "exports tryBuildGlyphVertices");
+        check(exports.get(Mc264RenderAccelHooks.FRAME_ACCEL).contains(
+            "tryRenderGlyphChar(Lorg/joml/Matrix4fc;Lcom/mojang/blaze3d/vertex/VertexConsumer;"
+                + "IZFFIIZZFFFFFFFFFF)Z"),
+            "exports tryRenderGlyphChar");
+        check(exports.get(Mc264RenderAccelHooks.FRAME_ACCEL).contains(
+            "tryRenderGlyphQuad(Lorg/joml/Matrix4fc;Lcom/mojang/blaze3d/vertex/VertexConsumer;"
+                + "ZFFFIZIFFFFFFFF)Z"),
+            "exports tryRenderGlyphQuad");
+        check(exports.get(Mc264RenderAccelHooks.FRAME_ACCEL).contains(
+            "tryRenderGlyphEffect(Lorg/joml/Matrix4fc;Lcom/mojang/blaze3d/vertex/VertexConsumer;"
+                + "IZFFFFFIIFFFFF)Z"),
+            "exports tryRenderGlyphEffect");
+        check(exports.get(Mc264RenderAccelHooks.FRAME_ACCEL).contains(
+            "tryBuildGlyphEffectQuad(Lorg/joml/Matrix4fc;Lcom/mojang/blaze3d/vertex/VertexConsumer;"
+                + "FFFFFFIIFFFF)Z"),
+            "exports tryBuildGlyphEffectQuad");
 
         // Ensure RenderpearlFrameAccel has zero Vulkan backend or LWJGL Vulkan references.
         String frBytesAscii = new String(Files.readAllBytes(frCls), StandardCharsets.ISO_8859_1);
@@ -292,7 +314,7 @@ public final class Mc264RenderAccelHooksTest {
         Method summary = ras.getMethod("statsSummary");
         String s = (String) summary.invoke(null);
         check(s != null && s.contains("barriers(") && s.contains("asyncPresent(")
-            && s.contains("particles(") && s.contains("cloudMeshFast="),
+            && s.contains("particles(") && s.contains("cloudMeshFast=") && s.contains("glyphs("),
             "statsSummary contains expected fields: " + s);
 
         // Vessel #17: PerfAccelConfig suppresses disabled Vessel perf hook bits (40..44) while
@@ -512,6 +534,83 @@ public final class Mc264RenderAccelHooksTest {
                     if (Mc264RenderAccelHooks.CLS_CLOUD_RENDERER.equals(internal)) {
                         byte[] repatched = Mc264RenderAccelHooks.patchClass(internal, patched, false, resolver);
                         check(repatched == null, "repatching CloudRenderer returns null (idempotent)");
+                    }
+                    if (Mc264RenderAccelHooks.CLS_GLYPH_RENDER_STATE.equals(internal)) {
+                        byte[] repatched = Mc264RenderAccelHooks.patchClass(internal, patched, false, resolver);
+                        check(repatched == null, "repatching GlyphRenderState returns null (idempotent)");
+                        ClassModel grsModel = ClassFile.of().parse(patched);
+                        long bvHooks = grsModel.methods().stream()
+                            .filter(mm -> "buildVertices".equals(mm.methodName().stringValue()) && mm.code().isPresent())
+                            .flatMap(mm -> mm.code().get().elementList().stream())
+                            .filter(ce -> ce instanceof java.lang.classfile.instruction.InvokeInstruction inv
+                                && "tryBuildGlyphVertices".equals(inv.name().stringValue()))
+                            .count();
+                        check(bvHooks == 1, "patched GlyphRenderState.buildVertices injects hook once");
+                    }
+                    if (Mc264RenderAccelHooks.CLS_BAKED_SHEET_GLYPH.equals(internal)) {
+                        byte[] repatched = Mc264RenderAccelHooks.patchClass(internal, patched, false, resolver);
+                        check(repatched == null, "repatching BakedSheetGlyph returns null (idempotent)");
+                        ClassModel gModel = ClassFile.of().parse(patched);
+                        for (String[] pair : new String[][] {
+                            { "renderChar", "tryRenderGlyphChar" },
+                            { "render", "tryRenderGlyphQuad" },
+                            { "renderEffect", "tryRenderGlyphEffect" },
+                            { "buildEffect", "tryBuildGlyphEffectQuad" }
+                        }) {
+                            long cnt = gModel.methods().stream()
+                                .filter(mm -> pair[0].equals(mm.methodName().stringValue()) && mm.code().isPresent())
+                                .flatMap(mm -> mm.code().get().elementList().stream())
+                                .filter(ce -> ce instanceof java.lang.classfile.instruction.InvokeInstruction inv
+                                    && pair[1].equals(inv.name().stringValue()))
+                                .count();
+                            check(cnt == 1, "patched BakedSheetGlyph." + pair[0] + " injects " + pair[1] + " once");
+                        }
+                        // Anchor-check nestmate GlyphInstance and EffectInstance NestHost and instance fields.
+                        String giInternal = Mc264RenderAccelHooks.CLS_BAKED_SHEET_GLYPH + "$GlyphInstance";
+                        JarEntry giEntry = clientJar.getJarEntry(giInternal + ".class");
+                        check(giEntry != null, "26.4.1 JAR contains " + giInternal);
+                        byte[] giRaw;
+                        try (InputStream in = clientJar.getInputStream(giEntry)) {
+                            giRaw = in.readAllBytes();
+                        }
+                        ClassModel giModel = ClassFile.of().parse(giRaw);
+                        boolean giNestOk = giModel.findAttribute(java.lang.classfile.Attributes.nestHost())
+                            .map(nh -> Mc264RenderAccelHooks.CLS_BAKED_SHEET_GLYPH.equals(nh.nestHost().asInternalName()))
+                            .orElse(false);
+                        check(giNestOk, "BakedSheetGlyph$GlyphInstance NestHost is BakedSheetGlyph");
+                        for (String[] f : new String[][] {
+                            { "x", "F" }, { "y", "F" }, { "color", "I" }, { "shadowColor", "I" },
+                            { "style", "Lnet/minecraft/network/chat/Style;" },
+                            { "boldOffset", "F" }, { "shadowOffset", "F" }
+                        }) {
+                            boolean ok = giModel.fields().stream().anyMatch(fm ->
+                                f[0].equals(fm.fieldName().stringValue())
+                                    && f[1].equals(fm.fieldType().stringValue())
+                                    && (fm.flags().flagsMask() & ClassFile.ACC_STATIC) == 0);
+                            check(ok, "GlyphInstance has instance field " + f[0] + ":" + f[1]);
+                        }
+                        String eiInternal = Mc264RenderAccelHooks.CLS_BAKED_SHEET_GLYPH + "$EffectInstance";
+                        JarEntry eiEntry = clientJar.getJarEntry(eiInternal + ".class");
+                        check(eiEntry != null, "26.4.1 JAR contains " + eiInternal);
+                        byte[] eiRaw;
+                        try (InputStream in = clientJar.getInputStream(eiEntry)) {
+                            eiRaw = in.readAllBytes();
+                        }
+                        ClassModel eiModel = ClassFile.of().parse(eiRaw);
+                        boolean eiNestOk = eiModel.findAttribute(java.lang.classfile.Attributes.nestHost())
+                            .map(nh -> Mc264RenderAccelHooks.CLS_BAKED_SHEET_GLYPH.equals(nh.nestHost().asInternalName()))
+                            .orElse(false);
+                        check(eiNestOk, "BakedSheetGlyph$EffectInstance NestHost is BakedSheetGlyph");
+                        for (String[] f : new String[][] {
+                            { "x0", "F" }, { "y0", "F" }, { "x1", "F" }, { "y1", "F" },
+                            { "depth", "F" }, { "color", "I" }, { "shadowColor", "I" }, { "shadowOffset", "F" }
+                        }) {
+                            boolean ok = eiModel.fields().stream().anyMatch(fm ->
+                                f[0].equals(fm.fieldName().stringValue())
+                                    && f[1].equals(fm.fieldType().stringValue())
+                                    && (fm.flags().flagsMask() & ClassFile.ACC_STATIC) == 0);
+                            check(ok, "EffectInstance has instance field " + f[0] + ":" + f[1]);
+                        }
                     }
                     List<VerifyError> errs = ClassFileHooker.verify(patched, resolver);
                     if (hasFullCp) {
