@@ -1851,6 +1851,11 @@ public final class LightAccelParityTest {
                 }
             }
             CompletableFuture<Void> all = CompletableFuture.allOf(futures.toArray(CompletableFuture<?>[]::new));
+            if (LightAccelState.isEagerFlushEnabled()) {
+                // POST_UPDATE barriers must complete without a main-thread poll.
+                all.get(15, TimeUnit.SECONDS);
+                return;
+            }
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
             while (!all.isDone()) {
                 opt.tryScheduleUpdate();
@@ -2221,6 +2226,10 @@ public final class LightAccelParityTest {
                 final class StubTlle extends net.minecraft.server.level.ThreadedLevelLightEngine implements LightStateHolder {
                     Object s;
                     int tasks;
+                    int schedules;
+                    final it.unimi.dsi.fastutil.objects.ObjectArrayList<Object> queued =
+                        new it.unimi.dsi.fastutil.objects.ObjectArrayList<>();
+                    @Override public void tryScheduleUpdate() { schedules++; }
                     StubTlle() {
                         super(new net.minecraft.world.level.chunk.LightChunkGetter() {
                             @Override public net.minecraft.world.level.chunk.LightChunk getChunkForLighting(int x, int z) { return null; }
@@ -2229,7 +2238,7 @@ public final class LightAccelParityTest {
                     }
                     @Override public Object marrow$getLightState() { return s; }
                     @Override public void marrow$setLightState(Object v) { s = v; }
-                    @Override public Object marrow$lightTasks() { throw new AssertionError(); }
+                    @Override public Object marrow$lightTasks() { return queued; }
                     @Override public void marrow$addPreUpdateTask(int x, int z, Runnable r) { tasks++; r.run(); }
                     @Override public int marrow$superRunLightUpdates() { throw new AssertionError(); }
                     @Override public void marrow$superCheckBlock(Object p) {}
@@ -2238,6 +2247,30 @@ public final class LightAccelParityTest {
                 LightAccelState.lightAccel = true;
                 try {
                     StubTlle eng = new StubTlle();
+                    enum Phase { PRE_UPDATE, POST_UPDATE }
+                    LightAccelRuntime.onThreadedTaskQueued(eng, Phase.PRE_UPDATE);
+                    LightAccelRuntime.onThreadedScheduledUpdateDone(eng);
+                    check(eng.schedules == 0, "PRE_UPDATE and empty queue do not schedule");
+                    LightAccelRuntime.onThreadedTaskQueued(eng, Phase.POST_UPDATE);
+                    check(eng.schedules == 1, "POST_UPDATE schedules");
+                    eng.queued.add(new Object());
+                    LightAccelRuntime.onThreadedScheduledUpdateDone(eng);
+                    check(eng.schedules == 2, "remaining tasks reschedule");
+                    LightAccelState.lightAccel = false;
+                    LightAccelRuntime.onThreadedTaskQueued(eng, Phase.POST_UPDATE);
+                    LightAccelRuntime.onThreadedScheduledUpdateDone(eng);
+                    check(eng.schedules == 2, "disabled light acceleration skips both hooks");
+                    LightAccelState.lightAccel = true;
+                    Properties parity = new Properties();
+                    parity.setProperty("marrow.vessel.profile", "vanilla_parity");
+                    try {
+                        PerfAccelConfig.applyProperties(parity);
+                        LightAccelRuntime.onThreadedTaskQueued(eng, Phase.POST_UPDATE);
+                        LightAccelRuntime.onThreadedScheduledUpdateDone(eng);
+                        check(eng.schedules == 2, "vanilla parity skips both hooks");
+                    } finally {
+                        PerfAccelConfig.resetFromSystemProperties();
+                    }
                     for (int i = 0; i < 65; i++) {
                         check(LightAccelRuntime.onThreadedCheckBlock(eng, new BlockPos(i * 16, 64, 0)), "wide check " + i);
                     }

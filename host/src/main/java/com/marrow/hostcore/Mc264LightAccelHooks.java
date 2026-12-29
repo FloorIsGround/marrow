@@ -201,6 +201,7 @@ public final class Mc264LightAccelHooks {
 
     private static final String DESC_FIND_LOWEST_BELOW =
         "(" + D_BLOCK_GETTER + D_BLOCK_POS + D_BLOCK_STATE + ")I";
+    private static final String D_TASK_TYPE = CD_TASK_TYPE.descriptorString();
     private static final String DESC_FLUSH = "(" + D_TLLE + ")V";
 
     private static final Map<String, List<Hook>> HOOKS = Map.of(
@@ -208,6 +209,11 @@ public final class Mc264LightAccelHooks {
             Hook.headVeto("checkBlock", "(" + D_BLOCK_POS + ")V",
                 RUNTIME, "onThreadedCheckBlock", "(" + D_TLLE + D_BLOCK_POS + ")Z",
                 Arg.THIS, Arg.aload(1)),
+            Hook.tail("lambda$addTask$0", "(" + D_TASK_TYPE + "Ljava/lang/Runnable;)V",
+                RUNTIME, "onThreadedTaskQueued", "(" + D_TLLE + "Ljava/lang/Enum;)V",
+                Arg.THIS, Arg.aload(1)),
+            Hook.tail("lambda$tryScheduleUpdate$0", "()V",
+                RUNTIME, "onThreadedScheduledUpdateDone", DESC_FLUSH, Arg.THIS),
             Hook.head("tryScheduleUpdate", "()V",
                 RUNTIME, "onThreadedFlush", DESC_FLUSH,
                 Arg.THIS),

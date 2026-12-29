@@ -13,7 +13,7 @@ import java.util.concurrent.atomic.LongAdder;
  *
  * <p>Disabled by default on bare Marrow. Enable via {@code -Dmarrow.accel.light=true} or
  * {@code -Dmarrow.accel.force=true}, and ablate individual features via
- * {@code -Dmarrow.accel.disable=light_sky_height,light_threaded,light_cow,light_block_bfs,light_sky_bfs}. Contains zero client-only
+ * {@code -Dmarrow.accel.disable=light_sky_height,light_threaded,light_eager_flush,light_cow,light_block_bfs,light_sky_bfs}. Contains zero client-only
  * references so it loads cleanly on dedicated servers.
  */
 public final class LightAccelState {
@@ -32,6 +32,7 @@ public final class LightAccelState {
     /** Static ablation kill-switches parsed once from {@code -Dmarrow.accel.disable=...}. */
     public static final boolean DISABLE_SKY_HEIGHT;
     public static final boolean DISABLE_THREADED;
+    public static final boolean DISABLE_EAGER_FLUSH;
     public static final boolean DISABLE_COW;
     public static final boolean DISABLE_BLOCK_BFS;
     public static final boolean DISABLE_SKY_BFS;
@@ -45,6 +46,7 @@ public final class LightAccelState {
     public static final LongAdder threadedCheckBlockCoalesced = new LongAdder();
     public static final LongAdder threadedCheckBlockDeduped = new LongAdder();
     public static final LongAdder threadedFlushes = new LongAdder();
+    public static final LongAdder threadedEagerFlushes = new LongAdder();
     public static final LongAdder threadedSlicesSubmitted = new LongAdder();
     public static final LongAdder threadedRunUpdates = new LongAdder();
     public static final LongAdder cowSnapshots = new LongAdder();
@@ -62,6 +64,7 @@ public final class LightAccelState {
         boolean all = disabled.contains("all") || disabled.contains("light");
         DISABLE_SKY_HEIGHT = all || disabled.contains("light_sky_height");
         DISABLE_THREADED = all || disabled.contains("light_threaded");
+        DISABLE_EAGER_FLUSH = all || disabled.contains("light_eager_flush");
         DISABLE_COW = all || disabled.contains("light_cow");
         DISABLE_BLOCK_BFS = all || disabled.contains("light_block_bfs");
         DISABLE_SKY_BFS = all || disabled.contains("light_sky_bfs");
@@ -111,6 +114,10 @@ public final class LightAccelState {
         return !DISABLE_SKY_HEIGHT && isActive();
     }
 
+    public static boolean isEagerFlushEnabled() {
+        return !DISABLE_EAGER_FLUSH && isActive();
+    }
+
     /** Returns {@code true} when {@code ThreadedLevelLightEngine} coalescing and fast drain are active. */
     public static boolean isThreadedEnabled() {
         return !DISABLE_THREADED && isActive();
@@ -139,6 +146,7 @@ public final class LightAccelState {
             + " threaded(coalesced=" + threadedCheckBlockCoalesced.sum()
             + ",deduped=" + threadedCheckBlockDeduped.sum()
             + ",flushes=" + threadedFlushes.sum()
+            + ",eagerFlushes=" + threadedEagerFlushes.sum()
             + ",slices=" + threadedSlicesSubmitted.sum()
             + ",runs=" + threadedRunUpdates.sum() + ")"
             + " cow(snaps=" + cowSnapshots.sum()
@@ -165,6 +173,7 @@ public final class LightAccelState {
         threadedCheckBlockCoalesced.reset();
         threadedCheckBlockDeduped.reset();
         threadedFlushes.reset();
+        threadedEagerFlushes.reset();
         threadedSlicesSubmitted.reset();
         threadedRunUpdates.reset();
         cowSnapshots.reset();
