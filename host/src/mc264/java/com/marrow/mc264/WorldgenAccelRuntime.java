@@ -974,11 +974,24 @@ public final class WorldgenAccelRuntime {
             return new PalettedContainerRO.PackedData<>(new SingleEntryList<>(v0), Optional.empty(), 0);
         }
 
-        if (storage.getClass() != SimpleBitStorage.class) {
+        int bits;
+        long[] raw;
+        int rawWords;
+        if (storage.getClass() == SimpleBitStorage.class) {
+            SimpleBitStorage sbs = (SimpleBitStorage) storage;
+            bits = sbs.getBits();
+            raw = sbs.getRaw();
+            rawWords = raw != null ? raw.length : -1;
+        } else if (storage instanceof CompressedBitStorage cbs) {
+            bits = cbs.getBits();
+            rawWords = cbs.rawLength();
+            if (bits < 1 || bits > 8 || rawWords <= 0) {
+                return recordPackFallback();
+            }
+            raw = cbs.readRawReadOnly(Lz4BlockCodec.borrowLongScratch(rawWords));
+        } else {
             return recordPackFallback();
         }
-        SimpleBitStorage sbs = (SimpleBitStorage) storage;
-        int bits = sbs.getBits();
         if (bits < 1 || bits > 8) {
             return recordPackFallback();
         }
@@ -989,8 +1002,7 @@ public final class WorldgenAccelRuntime {
         }
         int valuesPerLong = 64 / bits;
         int expectedWords = (entryCount + valuesPerLong - 1) / valuesPerLong;
-        long[] raw = sbs.getRaw();
-        if (raw == null || raw.length != expectedWords) {
+        if (raw == null || rawWords != expectedWords) {
             return recordPackFallback();
         }
 
@@ -1135,7 +1147,7 @@ public final class WorldgenAccelRuntime {
 
         int usedBitsPerFullWord = valuesPerLong * bits;
         if (identity) {
-            long[] out = raw.clone();
+            long[] out = Arrays.copyOf(raw, expectedWords);
             if (usedBitsPerFullWord < 64) {
                 long fullMask = (1L << usedBitsPerFullWord) - 1L;
                 for (int w = 0; w < lastWordIdx; w++) {

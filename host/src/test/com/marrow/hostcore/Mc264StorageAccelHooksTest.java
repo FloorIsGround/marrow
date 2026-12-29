@@ -406,7 +406,12 @@ public final class Mc264StorageAccelHooksTest {
                         check(hasInterface(pm, Mc264WorldgenAccelHooks.PACK_BRIDGE_INTERNAL),
                             "PalettedContainer implements PackBridge");
                         int detCalls = 0, zbCalls = 0, rawDetNews = 0, rawZbNews = 0;
+                        boolean hasReplaceStorage = false;
                         for (var mm : pm.methods()) {
+                            if ("marrow$replaceStorage".equals(mm.methodName().stringValue())
+                                && "(Ljava/lang/Object;Ljava/lang/Object;)Z".equals(mm.methodType().stringValue())) {
+                                hasReplaceStorage = true;
+                            }
                             var cm = mm.code().orElse(null);
                             if (cm == null) continue;
                             for (var ce : cm) {
@@ -421,6 +426,7 @@ public final class Mc264StorageAccelHooksTest {
                                 }
                             }
                         }
+                        check(hasReplaceStorage, "PalettedContainer defines PackBridge.marrow$replaceStorage");
                         check(detCalls == 4 && rawDetNews == 0,
                             "PalettedContainer rewrote all 4 ThreadingDetector allocations: " + detCalls + "/" + rawDetNews);
                         check(zbCalls == 2 && rawZbNews == 0,

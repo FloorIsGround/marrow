@@ -4321,6 +4321,7 @@ public final class HostCoreRuntime {
         "marrow.accel.lightPollSmoothBurst",
         "marrow.accel.lightPollMaxBurst",
         "marrow.accel.worldgen",
+        "marrow.accel.worldgen.compress_dormant",
         "marrow.accel.features",
         "marrow.accel.features.parallel",
         "marrow.accel.net_sync",
@@ -4552,6 +4553,7 @@ public final class HostCoreRuntime {
                 || "marrow.accel.lightPollSmoothBurst".equals(name)
                 || "marrow.accel.lightPollMaxBurst".equals(name)
                 || "marrow.accel.worldgen".equals(name)
+                || "marrow.accel.worldgen.compress_dormant".equals(name)
                 || "marrow.accel.features".equals(name)
                 || "marrow.accel.features.parallel".equals(name)
                 || "marrow.accel.net_sync".equals(name)

@@ -9801,6 +9801,18 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (mc.level != null) {
             ad.runtime.setClientDimension(dimensionId(asLevel(mc.level)));
         }
+        if (WorldgenAccelState.isCompressDormantEnabled()) {
+            Entity cam = mc.getCameraEntity();
+            if (cam == null && mc.player != null) {
+                cam = asPlayer(mc.player);
+            }
+            if (cam != null) {
+                ChunkPos cp = cam.chunkPosition();
+                DormantChunkCompression.onClientTick(mc.level != null ? asLevel(mc.level) : null, cp.x(), cp.z(), true);
+            } else {
+                DormantChunkCompression.onClientTick(mc.level != null ? asLevel(mc.level) : null, 0, 0, false);
+            }
+        }
         ad.syncViewport(mc);
         if (ad.packSyncClient != null) {
             ad.packSyncClient.onClientTick(mc);
@@ -13981,6 +13993,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (loaded && Mc264BlockExtras.hasAnyLightImitates()) {
             Mc264BlockExtras.onChunkLoaded(chunk);
         }
+        if (loaded && WorldgenAccelState.isCompressDormantEnabled()
+                && chunk.getLevel() instanceof ServerLevel sl) {
+            DormantChunkCompression.onServerChunkLoaded(sl, chunk.getPos());
+        }
         if (!loaded && ad.hasTrackedChunkGen && chunk.getLevel() instanceof ServerLevel sl) {
             MinecraftServer srv = sl.getServer();
             if (srv != null && Thread.currentThread() == srv.getRunningThread()) {
@@ -14132,6 +14148,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.chunkIngestQueue.enqueueColumnUnload(dim, cx, cz);
             ad.warnIfChunkQueueOverflowed();
             return;
+        }
+        if (status.isOrAfter(FullChunkStatus.FULL) && WorldgenAccelState.isCompressDormantEnabled()) {
+            DormantChunkCompression.onServerChunkLoaded(level, pos);
         }
         if (!ad.shouldEnqueueChunkIngest() || ad.chunkIngestQueue.isColumnActiveOrQueued(dim, cx, cz)) {
             return;
@@ -14792,6 +14811,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         com.marrow.mc264.bloodstream.BloodstreamEngine bs = ad.bloodstream;
         if (bs != null) {
             bs.onChunkDirty(pos.x(), pos.z());
+        }
+        if (WorldgenAccelState.isCompressDormantEnabled()) {
+            DormantChunkCompression.onClientChunkLoaded(asLevel(level), pos);
         }
         if (!ad.isClientChunkOwner()) {
             return;
@@ -15586,15 +15608,18 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 }
                 if (srcBits <= ChunkIngestBridge.MAX_INDIRECT_BPE
                     && !(palette instanceof GlobalPalette<?>)
-                    && storage instanceof SimpleBitStorage) {
+                    && (storage instanceof SimpleBitStorage || storage instanceof CompressedBitStorage)) {
                     // HashMapPalette.idFor appends before calling onResize, so clamp to 1 << srcBits.
                     int srcPalLen = Math.min(palette.getSize(), 1 << srcBits);
                     for (int p = 0; p < srcPalLen; p++) {
                         paletteScratch[p] = encodeMirrorStateId((BlockState) palette.valueFor(p));
                     }
+                    long[] srcRaw = storage instanceof CompressedBitStorage cbs
+                        ? cbs.readRawReadOnly(Lz4BlockCodec.borrowLongScratch(cbs.rawLength()))
+                        : storage.getRaw();
                     int res = encoder.encodePalettedAndWriteIfFits(
                         ring, dim, sx, sy, sz, generation, playerEdit,
-                        paletteScratch, srcPalLen, storage.getRaw(), srcBits,
+                        paletteScratch, srcPalLen, srcRaw, srcBits,
                         skyFill, blockFill, skyArr, blockArr, biomes, extraFlags
                     );
                     if (res != ChunkIngestBridge.SectionEncoder.ENCODE_PALETTE_MISS) {
@@ -16686,6 +16711,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             Mc264BlockCollider.beginServerTick();
             Mc264ChunkTickets.onServerTickBefore(ad, srv);
             Mc264ExplosionAnimalOps.tickActivePanics();
+            if (WorldgenAccelState.isCompressDormantEnabled()) {
+                DormantChunkCompression.onServerTick(srv);
+            }
         }
         if (ad.runtime.isDedicatedServer()) {
             OffHeapRegion frame = ad.runtime.hostFrame();
