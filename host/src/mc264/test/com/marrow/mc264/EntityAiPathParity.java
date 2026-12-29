@@ -32,6 +32,7 @@ import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.monster.zombie.Zombie;
 import net.minecraft.world.level.PathNavigationRegion;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.DoorBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.pathfinder.AmphibiousNodeEvaluator;
 import net.minecraft.world.level.pathfinder.FlyNodeEvaluator;
@@ -52,10 +53,14 @@ final class EntityAiPathParity {
     private static final class Region extends PathNavigationRegion {
         int collisions;
         BlockState state;
+        Map<BlockPos, BlockState> blocks;
 
         private Region() { super(null, null, null); }
         @Override public int getMinY() { return -64; }
-        @Override public BlockState getBlockState(BlockPos pos) { return state; }
+        @Override public BlockState getBlockState(BlockPos pos) {
+            if (blocks != null) return blocks.getOrDefault(pos, Blocks.AIR.defaultBlockState());
+            return state;
+        }
         @Override public boolean noCollision(Entity entity, AABB box) {
             collisions++;
             return box.minX < 0;
@@ -96,7 +101,7 @@ final class EntityAiPathParity {
         set(mob, Mob.class, "pathfindingMalus", new EnumMap<PathType, Float>(PathType.class));
         var cells = new Cells(region, mob);
         terrain(cells);
-        volumes(cells, mob);
+        volumes(region, mob);
         dispatch(region, cells, mob);
         caches(region, cells, mob);
         searches();
@@ -172,47 +177,82 @@ final class EntityAiPathParity {
         }
     }
 
-    private static void volumes(Cells cells, Mob mob) {
-        var unit = new Walk(cells, mob, 1, 1, 1);
-        cells.types.clear();
-        for (boolean pass : new boolean[] { false, true }) {
-            for (boolean open : new boolean[] { false, true }) {
-                unit.setCanPassDoors(pass);
-                unit.setCanOpenDoors(open);
-                for (PathType door : List.of(DOOR_WOOD_CLOSED, DOOR_OPEN, DOOR_IRON_CLOSED)) {
-                    cells.types.put(BlockPos.ZERO, door);
-                    unit.evaluate("door " + door + "/" + pass + "/" + open);
+    private static WalkNodeEvaluator exactWalk(Mob subject, int width, int height, int depth) {
+        var evaluator = new WalkNodeEvaluator();
+        set(evaluator, NodeEvaluator.class, "mob", subject);
+        set(evaluator, NodeEvaluator.class, "entityWidth", width);
+        set(evaluator, NodeEvaluator.class, "entityHeight", height);
+        set(evaluator, NodeEvaluator.class, "entityDepth", depth);
+        return evaluator;
+    }
+
+    private static PathType evalExact(String label, WalkNodeEvaluator evaluator, PathfindingContext ctx, Mob mob) {
+        long before = EntityAiAccelState.pathEvalMobCalls.sum();
+        PathType result = parity(label, () -> evaluator.getPathTypeOfMob(ctx, 0, 0, 0, mob));
+        check(EntityAiAccelState.pathEvalMobCalls.sum() == before + 1, label + " must hit accelerated pathEvalMob");
+        return result;
+    }
+
+    private static void volumes(Region region, Mob mob) {
+        Map<BlockPos, BlockState> blocks = new HashMap<>();
+        region.blocks = blocks;
+        try {
+            var standard = new PathfindingContext(region, mob);
+            var unit = exactWalk(mob, 1, 1, 1);
+            BlockState woodClosed = Blocks.OAK_DOOR.defaultBlockState().setValue(DoorBlock.OPEN, false);
+            BlockState woodOpen = Blocks.OAK_DOOR.defaultBlockState().setValue(DoorBlock.OPEN, true);
+            BlockState ironClosed = Blocks.IRON_DOOR.defaultBlockState().setValue(DoorBlock.OPEN, false);
+            for (boolean pass : new boolean[] { false, true }) {
+                for (boolean open : new boolean[] { false, true }) {
+                    unit.setCanPassDoors(pass);
+                    unit.setCanOpenDoors(open);
+                    for (BlockState door : List.of(woodClosed, woodOpen, ironClosed)) {
+                        blocks.clear();
+                        blocks.put(BlockPos.ZERO, door);
+                        evalExact("door " + door + "/" + pass + "/" + open, unit, standard, mob);
+                    }
                 }
             }
+            blocks.clear();
+            blocks.put(BlockPos.ZERO, Blocks.RAIL.defaultBlockState());
+            for (BlockPos rail : List.of(mob.blockPosition(), mob.blockPosition().below())) {
+                blocks.put(rail, Blocks.RAIL.defaultBlockState());
+                check(evalExact("on rail " + rail, unit, standard, mob) == RAIL, "passable rail");
+                blocks.remove(rail);
+            }
+            check(evalExact("off rail", unit, standard, mob) == UNPASSABLE_RAIL, "unpassable rail");
+
+            var tall = exactWalk(mob, 1, 2, 1);
+            blocks.put(BlockPos.ZERO.above(), Blocks.OAK_FENCE.defaultBlockState());
+            check(evalExact("fence over rail", tall, standard, mob) == FENCE, "fence precedence");
+
+            blocks.clear();
+            blocks.put(BlockPos.ZERO, Blocks.FIRE.defaultBlockState());
+            blocks.put(BlockPos.ZERO.above(), Blocks.WATER.defaultBlockState());
+            mob.setPathfindingMalus(WATER, -2);
+            mob.setPathfindingMalus(FIRE, -1);
+            check(evalExact("negative", tall, standard, mob) == WATER, "first negative by ordinal");
+            mob.setPathfindingMalus(WATER, 5);
+            mob.setPathfindingMalus(FIRE, 5);
+            check(evalExact("tie", tall, standard, mob) == FIRE, "last positive tie by ordinal");
+
+            blocks.clear();
+            blocks.put(new BlockPos(0, -1, 1), Blocks.STONE.defaultBlockState());
+            var deep = exactWalk(mob, 1, 1, 2);
+            check(evalExact("zero tie", deep, standard, mob) == OPEN, "open origin");
+
+            check(evalExact("zero width", exactWalk(mob, 0, 1, 1), standard, mob) == BLOCKED, "empty volume");
+
+            blocks.clear();
+            blocks.put(new BlockPos(1, 1, 1), Blocks.FIRE.defaultBlockState());
+            var large = exactWalk(mob, 2, 2, 2);
+            mob.setPathfindingMalus(BIG_MOBS_CLOSE_TO_DANGER, 1);
+            check(evalExact("large", large, standard, mob) == BIG_MOBS_CLOSE_TO_DANGER, "big mob danger");
+            mob.setPathfindingMalus(BIG_MOBS_CLOSE_TO_DANGER, 5);
+            check(evalExact("threshold", large, standard, mob) == FIRE, "big mob threshold");
+        } finally {
+            region.blocks = null;
         }
-        cells.types.put(BlockPos.ZERO, RAIL);
-        for (BlockPos rail : List.of(mob.blockPosition(), mob.blockPosition().below())) {
-            cells.types.put(rail, RAIL);
-            check(unit.evaluate("on rail " + rail) == RAIL, "passable rail");
-            cells.types.remove(rail);
-        }
-        check(unit.evaluate("off rail") == UNPASSABLE_RAIL, "unpassable rail");
-        var tall = new Walk(cells, mob, 1, 2, 1);
-        cells.types.put(BlockPos.ZERO.above(), FENCE);
-        check(tall.evaluate("fence over rail") == FENCE, "fence precedence");
-        cells.types.put(BlockPos.ZERO, FIRE);
-        cells.types.put(BlockPos.ZERO.above(), WATER);
-        mob.setPathfindingMalus(WATER, -2);
-        mob.setPathfindingMalus(FIRE, -1);
-        check(tall.evaluate("negative") == WATER, "first negative by ordinal");
-        mob.setPathfindingMalus(WATER, 5);
-        mob.setPathfindingMalus(FIRE, 5);
-        check(tall.evaluate("tie") == FIRE, "last positive tie by ordinal");
-        cells.types.put(BlockPos.ZERO, OPEN);
-        cells.types.put(BlockPos.ZERO.above(), WALKABLE);
-        check(tall.evaluate("zero tie") == OPEN, "open origin");
-        check(new Walk(cells, mob, 0, 1, 1).evaluate("zero width") == BLOCKED, "empty volume");
-        var large = new Walk(cells, mob, 2, 2, 2);
-        cells.types.put(new BlockPos(1, 1, 1), FIRE);
-        mob.setPathfindingMalus(BIG_MOBS_CLOSE_TO_DANGER, 1);
-        check(large.evaluate("large") == BIG_MOBS_CLOSE_TO_DANGER, "big mob danger");
-        mob.setPathfindingMalus(BIG_MOBS_CLOSE_TO_DANGER, 5);
-        check(large.evaluate("threshold") == FIRE, "big mob threshold");
     }
 
     private static void dispatch(Region region, Cells cells, Mob mob) {

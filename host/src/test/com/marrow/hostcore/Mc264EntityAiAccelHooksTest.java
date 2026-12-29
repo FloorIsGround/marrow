@@ -265,26 +265,30 @@ public final class Mc264EntityAiAccelHooksTest {
         String env = System.getenv("MARROW_MC264_JAR");
         Path jar = Path.of("host", "build", "mc-cache", "26.4.1", "client.jar");
         if (env != null && !env.isBlank() && Files.isRegularFile(Path.of(env.trim()))) jar = Path.of(env.trim());
-        int verified = 0;
-        if (Files.isRegularFile(jar)) {
-            List<URL> urls = new ArrayList<>();
-            urls.add(jar.toUri().toURL());
-            if (cp != null && !cp.isBlank()) {
-                for (String entry : cp.split(Pattern.quote(File.pathSeparator))) {
-                    if (!entry.isBlank()) urls.add(Path.of(entry.trim()).toUri().toURL());
-                }
+        List<URL> urls = new ArrayList<>();
+        if (Files.isRegularFile(jar)) urls.add(jar.toUri().toURL());
+        if (cp != null && !cp.isBlank()) {
+            for (String entry : cp.split(Pattern.quote(File.pathSeparator))) {
+                if (entry.isBlank()) continue;
+                Path p = Path.of(entry.trim());
+                if (Files.exists(p)) urls.add(p.toUri().toURL());
             }
+        }
+        int verified = 0;
+        if (!urls.isEmpty()) {
             try (URLClassLoader loader = new URLClassLoader(urls.toArray(URL[]::new))) {
-                Map<String, byte[]> originals = new java.util.HashMap<>();
-                for (String name : CALLS.keySet()) {
-                    try (InputStream in = loader.getResourceAsStream(name + ".class")) {
-                        check(in != null, "missing target " + name);
-                        originals.put(name, in.readAllBytes());
+                if (loader.getResource(CLS_WALK_NODE_EVALUATOR + ".class") != null) {
+                    Map<String, byte[]> originals = new java.util.HashMap<>();
+                    for (String name : CALLS.keySet()) {
+                        try (InputStream in = loader.getResourceAsStream(name + ".class")) {
+                            check(in != null, "missing target " + name);
+                            originals.put(name, in.readAllBytes());
+                        }
                     }
+                    new Mc264EntityAiAccelHooksTest(loader, originals).transform(loader, originals,
+                        adapter ? exports(RUNTIME) : null, adapter ? exports(STATE) : null);
+                    verified = CALLS.size();
                 }
-                new Mc264EntityAiAccelHooksTest(loader, originals).transform(loader, originals,
-                    adapter ? exports(RUNTIME) : null, adapter ? exports(STATE) : null);
-                verified = CALLS.size();
             }
         }
         System.out.println("[Mc264EntityAiAccelHooksTest] PASS (" + checks

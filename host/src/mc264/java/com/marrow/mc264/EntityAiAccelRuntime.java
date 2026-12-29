@@ -465,7 +465,8 @@ public final class EntityAiAccelRuntime {
             }
         } finally {
             if (nested == null) {
-                Arrays.fill(scratch.buf, 0, count, null);
+                if (scratch.buf.length > 64) scratch.buf = new BehaviorControl<?>[8];
+                else Arrays.fill(scratch.buf, 0, count, null);
                 scratch.inUse = false;
             }
         }
@@ -497,7 +498,10 @@ public final class EntityAiAccelRuntime {
 
     public static boolean exists(Object self, BlockPos pos, Predicate<Holder<PoiType>> type) {
         PoiSection rawSection = load((PoiManagerBridge) self, SectionPos.asLong(pos)).orElse(null);
-        if (rawSection instanceof PoiSectionBridge section) return poiSectionExists(section, pos, type);
+        if (rawSection != null && rawSection.getClass() == PoiSection.class
+            && rawSection instanceof PoiSectionBridge section) {
+            return poiSectionExists(section, pos, type);
+        }
         if (rawSection != null) return rawSection.exists(pos, type);
         if (STATS) EntityAiAccelState.poiExistsCalls.increment();
         return false;
@@ -608,7 +612,7 @@ public final class EntityAiAccelRuntime {
                 for (long y = min; y <= max; y++) {
                     PoiSection raw = load(manager, SectionPos.asLong(cx, (int) y, cz)).orElse(null);
                     if (raw == null) continue;
-                    if (!(raw instanceof PoiSectionBridge section)) {
+                    if (raw.getClass() != PoiSection.class || !(raw instanceof PoiSectionBridge section)) {
                         // The optional section patch may be absent even when the manager is patched.
                         try (Stream<PoiRecord> records = raw.getRecords(type, occupancy)) {
                             for (Iterator<PoiRecord> it = records.iterator(); it.hasNext();) {

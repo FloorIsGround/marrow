@@ -247,7 +247,7 @@ public final class EntityAiAccelParityTest {
         }
     }
 
-    // GoalSelector must retain the EnumSet iterator snapshot even when a lock mutates the flags.
+    // GoalSelector is intentionally unhooked; this guards vanilla EnumSet iterator snapshot semantics only.
     private static void testGoals() throws Exception {
         Method replace = method(GoalSelector.class, "goalCanBeReplacedForAllFlags", WrappedGoal.class, Map.class);
         var flags = EnumSet.of(Goal.Flag.MOVE, Goal.Flag.LOOK);

@@ -295,6 +295,23 @@ final class EntityAiPoiParity {
         }
     }
 
+    private static final class CustomSection extends PoiSection {
+        int getTypeCalls;
+        int getRecordsCalls;
+
+        CustomSection() { super(() -> {}); }
+
+        @Override public Optional<Holder<PoiType>> getType(BlockPos pos) {
+            getTypeCalls++;
+            return Optional.of(CUSTOM);
+        }
+
+        @Override public Stream<PoiRecord> getRecords(Predicate<Holder<PoiType>> type, Occupancy occupancy) {
+            getRecordsCalls++;
+            return Stream.of(new PoiSection(() -> {}).add(BlockPos.ZERO, CUSTOM));
+        }
+    }
+
     private static void subclass() {
         var manager = allocate(CustomManager.class);
         long before = EntityAiAccelState.poiDirectTerminalCalls.sum();
@@ -303,5 +320,19 @@ final class EntityAiPoiParity {
         check(parity("closest override", () -> manager.findClosest(ALL, BlockPos.ZERO, 4, Occupancy.ANY))
             .orElseThrow().equals(BlockPos.ZERO), "subclass closest");
         check(EntityAiAccelState.poiDirectTerminalCalls.sum() == before, "subclass uses vanilla terminals");
+
+        var section = new CustomSection();
+        long existsBefore = EntityAiAccelState.poiExistsCalls.sum();
+        check(parity("custom section exists", () -> section.exists(BlockPos.ZERO, ONLY)), "custom section exists");
+        check(EntityAiAccelState.poiExistsCalls.sum() == existsBefore && section.getTypeCalls == 2,
+            "custom section falls back to vanilla exists");
+        Sections source = new Sections();
+        source.sections.put(SectionPos.asLong(BlockPos.ZERO), section);
+        check(source.compare("manager custom section exists", () -> source.manager.exists(BlockPos.ZERO, ONLY)),
+            "manager uses custom section exists");
+        check(source.compare("manager custom section count",
+            () -> source.manager.getCountInRange(ONLY, BlockPos.ZERO, 2, Occupancy.ANY)) == 1,
+            "manager uses custom section getRecords");
+        check(section.getRecordsCalls == 2, "custom section getRecords invoked in both arms");
     }
 }

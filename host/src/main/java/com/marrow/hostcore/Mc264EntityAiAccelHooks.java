@@ -422,7 +422,8 @@ public final class Mc264EntityAiAccelHooks {
                 code.aload(0).aload(1).invokestatic(CD_RUNTIME, "isStandardWalkEvaluator",
                     MethodTypeDesc.ofDescriptor(STANDARD_WALK)).ifeq(vanilla);
             }
-            if (owner.equals(CLS_BRAIN) || (owner.equals(CLS_POI_MANAGER) && !target.equals("getInChunk"))) {
+            if (owner.equals(CLS_BRAIN) || owner.equals(CLS_POI_SECTION)
+                || (owner.equals(CLS_POI_MANAGER) && !target.equals("getInChunk"))) {
                 code.aload(0).invokevirtual(ConstantDescs.CD_Object, "getClass",
                     MethodTypeDesc.of(ConstantDescs.CD_Class)).ldc(ClassDesc.ofInternalName(owner)).if_acmpne(vanilla);
             }
