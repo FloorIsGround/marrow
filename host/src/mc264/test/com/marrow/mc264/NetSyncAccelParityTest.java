@@ -603,6 +603,26 @@ public final class NetSyncAccelParityTest {
                 }
             }
         }
+        for (int r : new int[] {33, 48, 64, 96, 125}) {
+            ChunkPos c = new ChunkPos(11, -7);
+            var f = new NetSyncAccelRuntime.ForwardPresendView(c, r, 2, -1);
+            var vanilla = ChunkTrackingView.of(c, r);
+            Set<ChunkPos> seen = new HashSet<>();
+            f.forEach(p -> check(seen.add(p) && Math.abs(p.x() - c.x()) <= r + 3
+                && Math.abs(p.z() - c.z()) <= r + 3 && f.contains(p.x(), p.z(), true),
+                "extended rd=" + r + " union & cache bounds"));
+            vanilla.forEach(p -> check(seen.contains(p), "extended rd=" + r + " rear retained"));
+            var next = new NetSyncAccelRuntime.ForwardPresendView(new ChunkPos(12, -7), r, 2, 0);
+            Set<ChunkPos> removed = new HashSet<>(seen), added = new HashSet<>();
+            next.forEach(p -> { if (!removed.remove(p)) added.add(p); });
+            check(NetSyncAccelRuntime.onTrackingViewDifference(f, next,
+                p -> check(added.remove(p), "extended rd=" + r + " unexpected add"),
+                p -> check(removed.remove(p), "extended rd=" + r + " unexpected remove")),
+                "extended rd=" + r + " fast diff");
+            check(added.isEmpty() && removed.isEmpty(), "extended rd=" + r + " complete diff");
+        }
+        check(failure(() -> new NetSyncAccelRuntime.ForwardPresendView(new ChunkPos(0, 0), 126, 1, 0))
+            == IllegalArgumentException.class, "reject rd 126");
         // An existing ForwardPresendView still diffs smoothly even when tracking and presend gates are off.
         NetSyncAccelState.netSyncAccel = false;
         NetSyncAccelState.forwardPresend = false;
@@ -847,7 +867,10 @@ public final class NetSyncAccelParityTest {
         difference(a, a, true);
         difference(a, view(99, -20, 8), true);
         difference(a, view(0, 0, 0), false);
-        difference(view(0, 0, 33), a, false);
+        for (int r : new int[] {33, 48, 64, 96, 125}) {
+            difference(view(0, 0, r), view(1, -1, r), true);
+        }
+        difference(view(0, 0, 126), a, false);
         difference(ChunkTrackingView.EMPTY, a, false);
         difference(a, ChunkTrackingView.EMPTY, false);
         difference(ChunkTrackingView.of(null, 8), a, false);
