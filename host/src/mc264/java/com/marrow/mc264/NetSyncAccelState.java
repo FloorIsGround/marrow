@@ -50,6 +50,13 @@ public final class NetSyncAccelState {
 
     private NetSyncAccelState() {}
 
+    /** Updates {@link #netSyncAccel} from local Vessel packs, preserving explicit JVM overrides. */
+    public static void syncFromVessel(boolean vesselRequested) {
+        netSyncAccel = !EXPLICIT_OFF && (FORCE || (vesselRequested
+            && !PerfAccelConfig.isVesselMasterOrParityDisabled()
+            && !PerfAccelConfig.isVesselNetSyncAccelDisabled()));
+    }
+
     public static boolean isActive() {
         return netSyncAccel && !EXPLICIT_OFF && !PerfAccelConfig.isVesselMasterOrParityDisabled();
     }

@@ -7,7 +7,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.LongAdder;
 
 /**
- * Runtime gates and startup ablation switches for the opt-in
+ * Runtime gates and startup ablation switches for the
  * {@code ChunkStatus.FEATURES} accelerator. Parallel dispatch changes cross-chunk decoration
  * order relative to vanilla's serial ConsecutiveExecutor. Overlapping 3x3 writes can be
  * schedule-dependent, so parallelism requires -Dmarrow.accel.features.parallel=true
@@ -18,8 +18,10 @@ import java.util.concurrent.atomic.LongAdder;
  * {@code -Dmarrow.accel.disable=feature_region_cache,feature_ore_fast,feature_deco_cache}.
  */
 public final class FeatureAccelState {
-    public static final boolean FORCE =
-        Boolean.getBoolean("marrow.accel.features") || Boolean.getBoolean("marrow.accel.force");
+    public static final boolean EXPLICIT_OFF =
+        PerfAccelConfig.isExplicitlyFalse(System.getProperty("marrow.accel.features"));
+    public static final boolean FORCE = !EXPLICIT_OFF
+        && (Boolean.getBoolean("marrow.accel.features") || Boolean.getBoolean("marrow.accel.force"));
     public static volatile boolean featureAccel = FORCE;
     public static final boolean STATS = Boolean.getBoolean("marrow.accel.stats");
 
@@ -74,6 +76,13 @@ public final class FeatureAccelState {
 
     private FeatureAccelState() {}
 
+    /** Updates {@link #featureAccel} from local Vessel packs, preserving explicit JVM overrides. */
+    public static void syncFromVessel(boolean vesselRequested) {
+        featureAccel = !EXPLICIT_OFF && (FORCE || (vesselRequested
+            && !PerfAccelConfig.isVesselMasterOrParityDisabled()
+            && !PerfAccelConfig.isVesselFeatureAccelDisabled()));
+    }
+
     /** Parses a comma-separated {@code marrow.accel.disable} list into lowercase trimmed tokens. */
     static Set<String> parseDisableSet(String raw) {
         if (raw == null || raw.isBlank()) {
@@ -91,7 +100,7 @@ public final class FeatureAccelState {
 
     /** Returns {@code true} when feature acceleration is enabled and not blocked by Vessel parity/off mode. */
     public static boolean isActive() {
-        return featureAccel && !PerfAccelConfig.isVesselMasterOrParityDisabled();
+        return featureAccel && !EXPLICIT_OFF && !PerfAccelConfig.isVesselMasterOrParityDisabled();
     }
 
     /** Returns {@code true} when the {@code WorldGenRegion} 3x3 section/biome read cache is active. */
