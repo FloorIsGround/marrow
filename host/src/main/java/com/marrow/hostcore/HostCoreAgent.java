@@ -1244,6 +1244,8 @@ public final class HostCoreAgent {
         public static final String PATCH_SET_NET_SYNC_ACCEL = "Mc264NetSyncAccelHooks";
         /** Patch-set name for optional {@link Mc264SimBlockAccelHooks}. */
         public static final String PATCH_SET_SIM_BLOCK_ACCEL = "Mc264SimBlockAccelHooks";
+        /** Patch-set name for optional {@link Mc264TickAccelHooks}. */
+        public static final String PATCH_SET_TICK_ACCEL = "Mc264TickAccelHooks";
 
         static final String DIAG_TRANSFORM_ERROR = "MC264_TRANSFORM_ERROR";
         static final String DIAG_MISSING_TARGET = "MC264_MISSING_TARGET";
@@ -1424,6 +1426,12 @@ public final class HostCoreAgent {
                     false,
                     Mc264SimBlockAccelHooks.targetClasses(dedicatedServer),
                     (cls, bytes, r) -> Mc264SimBlockAccelHooks.patchClass(cls, bytes, dedicatedServer, r)
+                ),
+                new PatchSet(
+                    PATCH_SET_TICK_ACCEL,
+                    false,
+                    Mc264TickAccelHooks.targetClasses(dedicatedServer),
+                    (cls, bytes, r) -> Mc264TickAccelHooks.patchClass(cls, bytes, dedicatedServer, r)
                 )
             );
         }
