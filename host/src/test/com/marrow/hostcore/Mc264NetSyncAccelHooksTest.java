@@ -31,7 +31,8 @@ public final class Mc264NetSyncAccelHooksTest {
     private static int checks;
     private static final ClassFile CF = ClassFile.of();
     private static final String STATE = "com/marrow/mc264/NetSyncAccelState";
-    private static final Set<String> TARGETS = Set.of(
+    private static final String MAP = Mc264NetSyncAccelHooks.CLS_CHUNK_MAP;
+    private static final Set<String> TARGETS = Set.of(MAP,
         "net/minecraft/server/network/PlayerChunkSender", "net/minecraft/server/level/ChunkTrackingView");
 
     private Mc264NetSyncAccelHooksTest() {}
@@ -43,8 +44,13 @@ public final class Mc264NetSyncAccelHooksTest {
 
     private static void ownership(boolean server) {
         check(TARGETS.equals(Mc264NetSyncAccelHooks.targetClasses(server)), "target ownership");
-        for (var others : List.of(Mc264Hooks.targetClasses(server, true, true),
-            Mc264Hooks.targetClasses(server, false, false), Mc264RenderAccelHooks.targetClasses(server),
+        for (var core : List.of(Mc264Hooks.targetClasses(server, true, true),
+            Mc264Hooks.targetClasses(server, false, false))) {
+            check(TARGETS.stream().filter(core::contains).allMatch(MAP::equals), "unexpected core overlap");
+        }
+        for (var others : List.of(Mc264SimBlockAccelHooks.targetClasses(server), Mc264TickAccelHooks.targetClasses(server),
+            Mc264EntityAiAccelHooks.targetClasses(server), Mc264EntityPhysicsAccelHooks.targetClasses(server),
+            Mc264RenderAccelHooks.targetClasses(server),
             Mc264TerrainHooks.targetClasses(server), Mc264SceneHooks.targetClasses(server),
             Mc264LightAccelHooks.targetClasses(server), Mc264StorageAccelHooks.targetClasses(server),
             Mc264WorldgenAccelHooks.targetClasses(server), Mc264FeatureAccelHooks.targetClasses(server))) {
@@ -107,6 +113,7 @@ public final class Mc264NetSyncAccelHooksTest {
         Set<String> methods = exports(runtime);
         String view = "Lnet/minecraft/server/level/ChunkTrackingView;";
         for (String sig : List.of(
+            "onUpdateChunkTracking(Lnet/minecraft/server/level/ChunkMap;Lnet/minecraft/server/level/ServerPlayer;)Z",
             "onCollectChunksToSend(Lnet/minecraft/server/network/PlayerChunkSender;"
                 + "Lnet/minecraft/server/level/ChunkMap;Lnet/minecraft/world/level/ChunkPos;)Ljava/util/List;",
             "onTrackingViewDifference(" + view + view + "Ljava/util/function/Consumer;Ljava/util/function/Consumer;)Z")) {
@@ -129,14 +136,18 @@ public final class Mc264NetSyncAccelHooksTest {
                     .getstatic(state, "netSyncAccel", ClassDesc.ofDescriptor("Z"))
                     .invokestatic(state, "isActive", MethodTypeDesc.ofDescriptor("()Z"))
                     .invokestatic(state, "statsSummary", MethodTypeDesc.ofDescriptor("()Ljava/lang/String;"))
+                    .iconst_1().invokestatic(state, "syncFromVessel", MethodTypeDesc.ofDescriptor("(Z)V"))
+                    .invokestatic(state, "isForwardPresendEnabled", MethodTypeDesc.ofDescriptor("()Z"))
+                    .iconst_0().invokestatic(state, "syncFromVessel", MethodTypeDesc.ofDescriptor("(Z)V"))
                     .invokestatic(ClassDesc.of(Mc264NetSyncAccelHooksTest.class.getName()), "checkState",
-                        MethodTypeDesc.ofDescriptor("(ZZZZLjava/lang/String;)V")).return_()));
+                        MethodTypeDesc.ofDescriptor("(ZZZZLjava/lang/String;Z)V")).return_()));
             defineClass(probe, bytes, 0, bytes.length);
             Class.forName(probe, true, this);
         }
     }
 
-    public static void checkState(boolean off, boolean force, boolean enabled, boolean active, String stats) {
+    public static void checkState(boolean off, boolean force, boolean enabled, boolean active, String stats, boolean forward) {
+        if (!Boolean.getBoolean("marrow.accel.net_sync.forward_presend")) check(!forward, "Vessel cannot opt in");
         String property = System.getProperty("marrow.accel.net_sync");
         check(off == PerfAccelConfig.isExplicitlyFalse(property), "explicit opt-out");
         check(force == (!off && (Boolean.parseBoolean(property) || Boolean.getBoolean("marrow.accel.force"))),
@@ -170,6 +181,11 @@ public final class Mc264NetSyncAccelHooksTest {
                         check(in != null, "missing " + name);
                         raw = in.readAllBytes();
                     }
+                    if (name.equals(MAP)) {
+                        byte[] standalone = Mc264NetSyncAccelHooks.patchClass(name, raw, server, resolver);
+                        check(standalone != null && cf.verify(standalone).isEmpty(), "standalone map");
+                        check(Mc264NetSyncAccelHooks.patchClass(name, standalone, server, resolver) == null, "map repeat");
+                    }
                     byte[] patched = tx.transform(loader, name, null, null, raw);
                     check(patched != null, "transform " + name);
                     var errors = cf.verify(patched);
@@ -177,7 +193,7 @@ public final class Mc264NetSyncAccelHooksTest {
                     check(Mc264NetSyncAccelHooks.patchClass(name, patched, server, resolver) == null, "idempotent");
                     ClassModel model = cf.parse(patched);
                     String target = name.equals(Mc264NetSyncAccelHooks.CLS_PLAYER_CHUNK_SENDER)
-                        ? "collectChunksToSend" : "difference";
+                        ? "collectChunksToSend" : name.equals(MAP) ? "updateChunkTracking" : "difference";
                     MethodModel m = model.methods().stream().filter(x -> x.methodName().equalsString(target))
                         .findFirst().orElseThrow();
                     check(m.code().orElseThrow().elementStream().filter(e -> e instanceof InvokeInstruction call
@@ -192,18 +208,25 @@ public final class Mc264NetSyncAccelHooksTest {
                     check(cf.verify(changed).isEmpty(), "valid mutation " + target);
                     check(Mc264NetSyncAccelHooks.patchClass(name, changed, server, resolver) == null,
                         "reject mutated " + target);
-                    int bridges = name.equals(Mc264NetSyncAccelHooks.CLS_PLAYER_CHUNK_SENDER) ? 3 : 0;
+                    int bridges = name.equals(Mc264NetSyncAccelHooks.CLS_CHUNK_TRACKING_VIEW) ? 0 : 3;
+                    if (name.equals(MAP)) {
+                        for (String hook : List.of("onChunkMapInit", "onServerFullChunkStatusChange", "onServerBiomesChanged")) {
+                            check(model.methods().stream().flatMap(method -> method.code().stream())
+                                .flatMap(code -> code.elementStream()).anyMatch(e -> e instanceof InvokeInstruction call
+                                    && call.name().equalsString(hook)), hook);
+                        }
+                    }
                     check(model.methods().stream().filter(x -> x.methodName().stringValue().startsWith("marrow$")
                         && (x.flags().flagsMask() & ClassFile.ACC_SYNTHETIC) != 0).count() == bridges, "bridges");
                     String desc = m.methodType().stringValue();
                     String wrong = desc.replaceFirst("net/minecraft", "net/minecrafX");
                     byte[] mismatch = replace(raw, desc, wrong);
-                    check(tx.transform(loader, name, null, null, mismatch) == null, "wrong descriptor " + target);
-                    String anchor = target.equals("collectChunksToSend") ? "getChunkToSend" : "squareIntersects";
-                    check(tx.transform(loader, name, null, null, replace(raw, anchor, "X" + anchor.substring(1)))
+                    check(Mc264NetSyncAccelHooks.patchClass(name, mismatch, server, resolver) == null, "wrong descriptor " + target);
+                    String anchor = target.equals("collectChunksToSend") ? "getChunkToSend" : name.equals(MAP) ? "chunkPosition" : "squareIntersects";
+                    check(Mc264NetSyncAccelHooks.patchClass(name, replace(raw, anchor, "X" + anchor.substring(1)), server, resolver)
                         == null, "missing anchor " + anchor);
                 }
-                check(tx.failureCount() == 0 && tx.transformedCount() == 2 && tx.patchedRequiredClasses().isEmpty(),
+                check(tx.failureCount() == 0 && tx.transformedCount() == 3 && tx.patchedRequiredClasses().equals(Set.of(MAP)),
                     "optional transforms " + tx.failures());
             }
         }
@@ -217,6 +240,9 @@ public final class Mc264NetSyncAccelHooksTest {
                 if (!changed[0] && target.equals("collectChunksToSend") && e instanceof BranchInstruction b
                     && b.opcode() == Opcode.IF_ICMPGT) {
                     code.if_icmple(b.target());
+                } else if (!changed[0] && target.equals("updateChunkTracking") && e instanceof BranchInstruction b
+                    && b.opcode() == Opcode.IF_ICMPNE) {
+                    code.if_icmpeq(b.target());
                 } else if (!changed[0] && target.equals("difference") && e instanceof InvokeInstruction call
                     && call.owner().asInternalName().equals("java/lang/Math") && call.name().equalsString("min")) {
                     code.invokestatic(call.owner().asSymbol(), "max", call.typeSymbol());

@@ -69,11 +69,20 @@ public final class Mc264NetSyncAccelHooks {
         float marrow$batchQuota();
     }
 
-    private static final String MAP = "net/minecraft/server/level/ChunkMap";
+    public interface ChunkMapTrackingBridge {
+        int marrow$getPlayerViewDistance(Object player);
+        void marrow$applyChunkTrackingView(Object player, Object view);
+        Object marrow$level();
+    }
+
+    private static final String PLAYER = "Lnet/minecraft/server/level/ServerPlayer;";
+    private static final String DISTANCE = "(" + PLAYER + ")I";
+    private static final String APPLY = "(" + PLAYER + "L" + CLS_CHUNK_TRACKING_VIEW + ";)V";
+    public static final String CLS_CHUNK_MAP = "net/minecraft/server/level/ChunkMap";
     private static final String POS = "net/minecraft/world/level/ChunkPos";
     private static final String LONG_SET = "it/unimi/dsi/fastutil/longs/LongSet";
     private static final String CONSUMER = "Ljava/util/function/Consumer;";
-    private static final String COLLECT = "(L" + MAP + ";L" + POS + ";)Ljava/util/List;";
+    private static final String COLLECT = "(L" + CLS_CHUNK_MAP + ";L" + POS + ";)Ljava/util/List;";
     private static final String DIFFERENCE =
         "(L" + CLS_CHUNK_TRACKING_VIEW + ";L" + CLS_CHUNK_TRACKING_VIEW + ";" + CONSUMER + CONSUMER + ")V";
     private static final int BRIDGE_FLAGS = ClassFile.ACC_PUBLIC | ClassFile.ACC_SYNTHETIC;
@@ -83,6 +92,10 @@ public final class Mc264NetSyncAccelHooks {
 
     // SHA-256 over the symbolic instruction and exception streams in Minecraft 26.4.1.
     private static final Map<String, Target> TARGETS = Map.of(
+        CLS_CHUNK_MAP, new Target("updateChunkTracking", "(" + PLAYER + ")V", ClassFile.ACC_PRIVATE,
+            "2cd2ca255fb341f274ef41e19fe5bb8fa26001f84af543aa8e935ce3cfef5858",
+            ChunkMapTrackingBridge.class.describeConstable().orElseThrow(),
+            Map.of("level", "Lnet/minecraft/server/level/ServerLevel;")),
         CLS_PLAYER_CHUNK_SENDER, new Target("collectChunksToSend", COLLECT, ClassFile.ACC_PRIVATE,
             "9620770a904a8e10d7e160215e959dad6754b04865b79d8be2b7a81f6ddbd608",
             PlayerChunkSenderBridge.class.describeConstable().orElseThrow(),
@@ -120,16 +133,25 @@ public final class Mc264NetSyncAccelHooks {
                 return null;
             }
         }
+        boolean map = name.equals(CLS_CHUNK_MAP);
+        boolean distance = false, apply = false;
         MethodModel method = null;
         for (MethodModel m : model.methods()) {
             String n = m.methodName().stringValue();
+            if (map) {
+                if (n.equals("marrow$getPlayerViewDistance") || n.equals("marrow$applyChunkTrackingView")) return null;
+                if (m.flags().flagsMask() == ClassFile.ACC_PRIVATE) {
+                    distance |= n.equals("getPlayerViewDistance") && m.methodType().equalsString(DISTANCE);
+                    apply |= n.equals("applyChunkTrackingView") && m.methodType().equalsString(APPLY);
+                }
+            }
             if (n.startsWith("marrow$") && target.fields.containsKey(n.substring("marrow$".length()))) return null;
             if (n.equals(target.name) && m.methodType().equalsString(target.descriptor)) {
                 if (method != null || m.flags().flagsMask() != target.flags || !matches(m, target)) return null;
                 method = m;
             }
         }
-        if (method == null) return null;
+        if (method == null || (map && !(distance && apply))) return null;
         MethodModel matched = method;
         return cf.transformClass(model, new ClassTransform() {
             @Override public void accept(ClassBuilder cb, ClassElement element) {
@@ -147,6 +169,17 @@ public final class Mc264NetSyncAccelHooks {
                 interfaces.add(target.bridge);
                 cb.withInterfaceSymbols(interfaces);
                 ClassDesc owner = model.thisClass().asSymbol();
+                if (map) {
+                    ClassDesc player = ClassDesc.ofDescriptor(PLAYER);
+                    cb.withMethodBody("marrow$getPlayerViewDistance", MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;)I"),
+                        BRIDGE_FLAGS, code -> code.aload(0).aload(1).checkcast(player)
+                            .invokevirtual(owner, "getPlayerViewDistance", MethodTypeDesc.ofDescriptor(DISTANCE)).ireturn());
+                    cb.withMethodBody("marrow$applyChunkTrackingView",
+                        MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;Ljava/lang/Object;)V"), BRIDGE_FLAGS,
+                        code -> code.aload(0).aload(1).checkcast(player).aload(2)
+                            .checkcast(ClassDesc.ofInternalName(CLS_CHUNK_TRACKING_VIEW))
+                            .invokevirtual(owner, "applyChunkTrackingView", MethodTypeDesc.ofDescriptor(APPLY)).return_());
+                }
                 target.fields.entrySet().stream().sorted(Map.Entry.comparingByKey()).forEach(entry -> {
                     String field = entry.getKey();
                     ClassDesc type = ClassDesc.ofDescriptor(entry.getValue());
@@ -285,6 +318,9 @@ public final class Mc264NetSyncAccelHooks {
             ClassDesc runtime = ClassDesc.ofInternalName(RUNTIME);
             code.aload(0).aload(1);
             switch (owner) {
+                case CLS_CHUNK_MAP -> code.invokestatic(runtime, "onUpdateChunkTracking",
+                    MethodTypeDesc.ofDescriptor("(L" + owner + ";" + PLAYER + ")Z"))
+                    .ifeq(vanilla).return_().labelBinding(vanilla);
                 case CLS_PLAYER_CHUNK_SENDER -> code.aload(2).invokestatic(runtime, "onCollectChunksToSend",
                     MethodTypeDesc.ofDescriptor("(L" + owner + ";" + COLLECT.substring(1)))
                     .dup().ifnull(vanilla).areturn().labelBinding(vanilla).pop();

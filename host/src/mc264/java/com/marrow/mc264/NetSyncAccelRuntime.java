@@ -1,13 +1,17 @@
 package com.marrow.mc264;
 
+import com.marrow.hostcore.Mc264NetSyncAccelHooks.ChunkMapTrackingBridge;
 import com.marrow.hostcore.Mc264NetSyncAccelHooks.PlayerChunkSenderBridge;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.util.Arrays;
 import java.util.List;
+import java.util.WeakHashMap;
 import java.util.function.Consumer;
 import java.util.function.LongConsumer;
 import java.util.stream.Stream;
+import net.minecraft.network.protocol.game.ClientboundSetChunkCacheCenterPacket;
 import net.minecraft.server.level.ChunkMap;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.level.ChunkTrackingView;
 import net.minecraft.server.network.PlayerChunkSender;
 import net.minecraft.util.Mth;
@@ -213,44 +217,201 @@ public final class NetSyncAccelRuntime {
         }
     }
 
-    /** Emits the same x-major, then z-major callback sequence as the vanilla square scan. */
+    static final class MoveState {
+        int lastChunkX, lastChunkZ, leadX, leadZ;
+        long lastNanos;
+        double vx, vz;
+        boolean initialized;
+
+        boolean update(ChunkPos center, long now) {
+            int dx = center.x() - lastChunkX, dz = center.z() - lastChunkZ;
+            double dt = (now - lastNanos) * 1e-9;
+            boolean reset = !initialized || Math.abs(dx) > 4 || Math.abs(dz) > 4 || dt <= 0 || dt > 3;
+            if (!reset && dx == 0 && dz == 0) {
+                // Measure velocity and idle time from the last horizontal step.
+                if (dt > 2) leadX = leadZ = 0;
+                return true;
+            }
+            initialized = true;
+            lastChunkX = center.x();
+            lastChunkZ = center.z();
+            lastNanos = now;
+            if (reset) {
+                vx = vz = 0;
+                leadX = leadZ = 0;
+                return false;
+            }
+            vx = (vx + dx / dt) * 0.5;
+            vz = (vz + dz / dt) * 0.5;
+            double speed = Math.hypot(vx, vz);
+            if (speed < 0.25) {
+                leadX = leadZ = 0;
+                return true;
+            }
+            int mag = speed < 0.55 ? 1 : NetSyncAccelState.FORWARD_PRESEND_MAX_LEAD;
+            int tx = (int) Math.round(vx / speed * mag);
+            int tz = (int) Math.round(vz / speed * mag);
+            // Rounding a diagonal of length two can leave both components at one.
+            if (Math.abs(vx) >= Math.abs(vz)) tx = vx < 0 ? -mag : mag;
+            if (Math.abs(vz) >= Math.abs(vx)) tz = vz < 0 ? -mag : mag;
+            if (tx * dx + tz * dz > 0) {
+                leadX = tx;
+                leadZ = tz;
+            }
+            return true;
+        }
+    }
+
+    private static final class Movement {
+        static final WeakHashMap<ServerPlayer, MoveState> players = new WeakHashMap<>();
+    }
+
+    public static boolean onUpdateChunkTracking(ChunkMap map, ServerPlayer player) {
+        if (!NetSyncAccelState.isForwardPresendEnabled() || player == null || player.connection == null
+            || !(map instanceof ChunkMapTrackingBridge bridge)) return false;
+        if (player.level() != bridge.marrow$level()) {
+            Movement.players.remove(player);
+            return false;
+        }
+        ChunkTrackingView old = player.getChunkTrackingView();
+        if (!(old instanceof ChunkTrackingView.Positioned) && !(old instanceof ForwardPresendView)) {
+            Movement.players.remove(player);
+            return false;
+        }
+        ChunkPos center = player.chunkPosition();
+        int rd = bridge.marrow$getPlayerViewDistance(player);
+        if (rd < 4 || rd > 32) return false;
+        MoveState move = Movement.players.computeIfAbsent(player, ignored -> new MoveState());
+        if (!move.update(center, System.nanoTime())) return false;
+        ChunkTrackingView next;
+        if (move.leadX == 0 && move.leadZ == 0) {
+            if (old instanceof ChunkTrackingView.Positioned p && rd == p.viewDistance() && center.equals(p.center())) {
+                return true;
+            }
+            next = ChunkTrackingView.of(center, rd);
+        } else {
+            if (old instanceof ForwardPresendView f && rd == f.viewDistance && center.equals(f.center)
+                && move.leadX == f.leadX && move.leadZ == f.leadZ) return true;
+            next = new ForwardPresendView(center, rd, move.leadX, move.leadZ);
+        }
+        // Vanilla only sends a center packet for Positioned. Center the cache before any additions.
+        if (next instanceof ForwardPresendView && !center.equals(centerOf(old))) {
+            player.connection.send(new ClientboundSetChunkCacheCenterPacket(center.x(), center.z()));
+        }
+        bridge.marrow$applyChunkTrackingView(player, next);
+        if (next instanceof ForwardPresendView && NetSyncAccelState.STATS) {
+            NetSyncAccelState.forwardPresendViews.increment();
+        }
+        return true;
+    }
+
+    static final class ForwardPresendView implements ChunkTrackingView {
+        final ChunkPos center;
+        final int viewDistance, leadX, leadZ;
+
+        ForwardPresendView(ChunkPos center, int viewDistance, int leadX, int leadZ) {
+            if (center == null || viewDistance < 1 || viewDistance > 32 || leadX < -2 || leadX > 2
+                || leadZ < -2 || leadZ > 2 || (leadX == 0 && leadZ == 0)) throw new IllegalArgumentException();
+            this.center = center;
+            this.viewDistance = viewDistance;
+            this.leadX = leadX;
+            this.leadZ = leadZ;
+        }
+
+        @Override public boolean contains(int x, int z, boolean outer) {
+            return ChunkTrackingView.isWithinDistance(center.x(), center.z(), viewDistance, x, z, outer)
+                || ChunkTrackingView.isWithinDistance(center.x() + leadX, center.z() + leadZ, viewDistance, x, z, outer);
+        }
+
+        @Override public boolean isInViewDistance(int x, int z) {
+            return contains(x, z, false);
+        }
+
+        @Override public void forEach(Consumer<ChunkPos> consumer) {
+            scan(center, viewDistance, leadX, leadZ, consumer);
+        }
+
+        @Override public boolean equals(Object obj) {
+            return obj instanceof ForwardPresendView other && center.equals(other.center)
+                && viewDistance == other.viewDistance && leadX == other.leadX && leadZ == other.leadZ;
+        }
+
+        @Override public int hashCode() {
+            return ((center.hashCode() * 31 + viewDistance) * 31 + leadX) * 31 + leadZ;
+        }
+    }
+
+    private static ChunkPos centerOf(ChunkTrackingView view) {
+        return view instanceof ChunkTrackingView.Positioned p ? p.center()
+            : view instanceof ForwardPresendView f ? f.center : null;
+    }
+
+    // Pack inclusive z endpoints. Both half-widths are >= 2 and |leadZ| <= 2, so any
+    // two nonempty slices overlap. An empty column has inverted endpoints.
+    private static long column(ChunkPos c, int r, int lx, int lz, int x) {
+        int dx = x - c.x();
+        int lo = Integer.MAX_VALUE, hi = Integer.MIN_VALUE;
+        if (Math.abs(dx) <= r + 1) {
+            int w = HALF_WIDTH[r][Math.abs(dx)];
+            lo = c.z() - w;
+            hi = c.z() + w;
+        }
+        if ((lx != 0 || lz != 0) && Math.abs(dx - lx) <= r + 1) {
+            int w = HALF_WIDTH[r][Math.abs(dx - lx)];
+            lo = Math.min(lo, c.z() + lz - w);
+            hi = Math.max(hi, c.z() + lz + w);
+        }
+        return ((long) lo << 32) | (hi & 0xffffffffL);
+    }
+
+    private static void scan(ChunkPos c, int r, int lx, int lz, Consumer<ChunkPos> out) {
+        int end = c.x() + r + 1 + Math.max(0, lx);
+        for (int x = c.x() - r - 1 + Math.min(0, lx); x <= end; x++) {
+            long slice = column(c, r, lx, lz, x);
+            emit(out, x, (int) (slice >> 32), (int) slice);
+        }
+    }
+
     public static boolean onTrackingViewDifference(ChunkTrackingView oldView, ChunkTrackingView newView,
                                                    Consumer<ChunkPos> onAdd, Consumer<ChunkPos> onRemove) {
-        if (!NetSyncAccelState.isTrackingViewEnabled()) return false;
-        if (!(oldView instanceof ChunkTrackingView.Positioned oldPos)
-            || !(newView instanceof ChunkTrackingView.Positioned newPos)) return trackingFallback();
-        if (oldPos.equals(newPos)) {
+        ForwardPresendView a = oldView instanceof ForwardPresendView f ? f : null;
+        ForwardPresendView b = newView instanceof ForwardPresendView f ? f : null;
+        if (a == null && b == null && !NetSyncAccelState.isTrackingViewEnabled()) return false;
+        if ((a == null && !(oldView instanceof ChunkTrackingView.Positioned))
+            || (b == null && !(newView instanceof ChunkTrackingView.Positioned))) return trackingFallback();
+        if (oldView.equals(newView)) {
             if (NetSyncAccelState.STATS) NetSyncAccelState.trackingViewEqualsHits.increment();
             return true;
         }
         if (onAdd == null || onRemove == null) return trackingFallback();
-        ChunkPos c0 = oldPos.center(), c1 = newPos.center();
-        int r0 = oldPos.viewDistance(), r1 = newPos.viewDistance();
+        ChunkPos c0 = centerOf(oldView), c1 = centerOf(newView);
+        int r0 = a == null ? ((ChunkTrackingView.Positioned) oldView).viewDistance() : a.viewDistance;
+        int r1 = b == null ? ((ChunkTrackingView.Positioned) newView).viewDistance() : b.viewDistance;
         if (!supported(c0, r0) || !supported(c1, r1)) return trackingFallback();
-        int minX0 = c0.x() - r0 - 1, maxX0 = c0.x() + r0 + 1;
-        int minX1 = c1.x() - r1 - 1, maxX1 = c1.x() + r1 + 1;
-        int minZ0 = c0.z() - r0 - 1, maxZ0 = c0.z() + r0 + 1;
-        int minZ1 = c1.z() - r1 - 1, maxZ1 = c1.z() + r1 + 1;
-        if (minX0 > maxX1 || maxX0 < minX1 || minZ0 > maxZ1 || maxZ0 < minZ1) return trackingFallback();
-
+        int x0 = a == null ? 0 : a.leadX, z0 = a == null ? 0 : a.leadZ;
+        int x1 = b == null ? 0 : b.leadX, z1 = b == null ? 0 : b.leadZ;
+        int minX0 = c0.x() - r0 - 1 + Math.min(0, x0), maxX0 = c0.x() + r0 + 1 + Math.max(0, x0);
+        int minX1 = c1.x() - r1 - 1 + Math.min(0, x1), maxX1 = c1.x() + r1 + 1 + Math.max(0, x1);
+        // Skip teleport gaps and preserve vanilla removal-before-addition for disjoint squares.
+        if (minX0 > maxX1 || maxX0 < minX1 || Math.abs(c0.z() - c1.z()) > r0 + r1 + 2 + Math.abs(z0) + Math.abs(z1)) {
+            scan(c0, r0, x0, z0, onRemove);
+            scan(c1, r1, x1, z1, onAdd);
+            if (NetSyncAccelState.STATS) NetSyncAccelState.trackingViewFastHits.increment();
+            return true;
+        }
         for (int x = Math.min(minX0, minX1); x <= Math.max(maxX0, maxX1); x++) {
-            int dx0 = Math.abs(x - c0.x()), dx1 = Math.abs(x - c1.x());
-            if (dx0 > r0 + 1) {
-                if (dx1 <= r1 + 1) {
-                    int w = HALF_WIDTH[r1][dx1];
-                    emit(onAdd, x, c1.z() - w, c1.z() + w);
-                }
+            long left = column(c0, r0, x0, z0, x), right = column(c1, r1, x1, z1, x);
+            if (left == right) continue;
+            int a0 = (int) (left >> 32), a1 = (int) left;
+            int b0 = (int) (right >> 32), b1 = (int) right;
+            if (a0 > a1) {
+                emit(onAdd, x, b0, b1);
                 continue;
             }
-            int w0 = HALF_WIDTH[r0][dx0];
-            int a0 = c0.z() - w0, a1 = c0.z() + w0;
-            if (dx1 > r1 + 1) {
+            if (b0 > b1) {
                 emit(onRemove, x, a0, a1);
                 continue;
             }
-            int w1 = HALF_WIDTH[r1][dx1];
-            int b0 = c1.z() - w1, b1 = c1.z() + w1;
-            if (a0 == b0 && a1 == b1) continue;
             // Clip each tail at the other interval. Disjoint intervals emit only their
             // nearer tails, in order, and the empty gap is skipped.
             if (a0 < b0) emit(onRemove, x, a0, Math.min(a1, b0 - 1));

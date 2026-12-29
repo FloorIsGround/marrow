@@ -13,6 +13,15 @@ public final class NetSyncAccelState {
         PerfAccelConfig.isExplicitlyFalse(System.getProperty("marrow.accel.net_sync"));
     public static final boolean FORCE = !EXPLICIT_OFF
         && (Boolean.getBoolean("marrow.accel.net_sync") || Boolean.getBoolean("marrow.accel.force"));
+    public static final boolean FORWARD_PRESEND_EXPLICIT_OFF =
+        PerfAccelConfig.isExplicitlyFalse(System.getProperty("marrow.accel.net_sync.forward_presend"));
+    public static final boolean FORCE_FORWARD_PRESEND = !FORWARD_PRESEND_EXPLICIT_OFF
+        && Boolean.getBoolean("marrow.accel.net_sync.forward_presend");
+    public static volatile boolean forwardPresend = FORCE_FORWARD_PRESEND;
+    public static final int FORWARD_PRESEND_MAX_LEAD =
+        parseLead(System.getProperty("marrow.accel.net_sync.forward_presend_lead", "2"));
+    public static final boolean DISABLE_FORWARD_PRESEND;
+    public static final LongAdder forwardPresendViews = new LongAdder();
     public static final boolean STATS = Boolean.getBoolean("marrow.accel.stats");
     public static volatile boolean netSyncAccel = FORCE;
 
@@ -36,6 +45,7 @@ public final class NetSyncAccelState {
         boolean all = disabled.contains("all") || disabled.contains("net_sync");
         DISABLE_CHUNK_SENDER = all || disabled.contains("net_chunk_sender");
         DISABLE_CHUNK_SENDER_TOPK = DISABLE_CHUNK_SENDER || disabled.contains("net_chunk_sender_topk");
+        DISABLE_FORWARD_PRESEND = all || disabled.contains("net_forward_presend");
         DISABLE_TRACKING_VIEW = all || disabled.contains("net_tracking_view");
         if (STATS) {
             Thread hook = new Thread(NetSyncAccelState::printStatsOnce, "marrow-net-sync-accel-stats");
@@ -75,12 +85,25 @@ public final class NetSyncAccelState {
         return !DISABLE_TRACKING_VIEW && isActive();
     }
 
+    private static int parseLead(String value) {
+        try {
+            return Math.clamp(Integer.parseInt(value.trim()), 1, 2);
+        } catch (NumberFormatException ignored) {
+            return 2;
+        }
+    }
+
+    public static boolean isForwardPresendEnabled() {
+        return forwardPresend && !FORWARD_PRESEND_EXPLICIT_OFF && !EXPLICIT_OFF && !DISABLE_FORWARD_PRESEND
+            && !PerfAccelConfig.isVesselMasterOrParityDisabled() && !PerfAccelConfig.isVesselNetSyncAccelDisabled();
+    }
+
     public static String statsSummary() {
         return "netSyncAccel=" + netSyncAccel
             + " sender(k1=" + senderK1Hits.sum() + ",topK=" + senderTopKHits.sum()
             + ",fallbacks=" + senderFallbacks.sum() + ")"
             + " tracking(fast=" + trackingViewFastHits.sum() + ",equals=" + trackingViewEqualsHits.sum()
-            + ",fallbacks=" + trackingViewFallbacks.sum() + ")";
+            + ",fallbacks=" + trackingViewFallbacks.sum() + ") forwardPresendViews=" + forwardPresendViews.sum();
     }
 
     public static void printStatsOnce() {
@@ -90,6 +113,7 @@ public final class NetSyncAccelState {
     }
 
     public static void resetStats() {
+        forwardPresendViews.reset();
         senderK1Hits.reset();
         senderTopKHits.reset();
         senderFallbacks.reset();

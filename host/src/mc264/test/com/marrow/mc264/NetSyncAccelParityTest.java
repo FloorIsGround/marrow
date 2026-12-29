@@ -21,6 +21,7 @@ import java.lang.constant.MethodTypeDesc;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Random;
 import java.util.Set;
@@ -47,6 +48,8 @@ public final class NetSyncAccelParityTest {
         var saved = System.getProperties();
         System.setProperties((java.util.Properties) saved.clone());
         try {
+            System.clearProperty("marrow.accel.net_sync.forward_presend");
+            System.clearProperty("marrow.accel.net_sync.forward_presend_lead");
             System.setProperty("marrow.accel.force", "true");
             System.setProperty("marrow.accel.net_sync", "off");
             gates("", false, false, false);
@@ -78,6 +81,7 @@ public final class NetSyncAccelParityTest {
         static {
             TestLoader loader = (TestLoader) GateProbe.class.getClassLoader();
             NetSyncAccelState.syncFromVessel(true);
+            check(!NetSyncAccelState.isForwardPresendEnabled(), "global force and Vessel cannot opt in");
             if (PerfAccelConfig.isExplicitlyFalse(System.getProperty("marrow.accel.net_sync"))) {
                 check(NetSyncAccelState.EXPLICIT_OFF && !NetSyncAccelState.FORCE
                     && !NetSyncAccelState.isActive(), "explicit false overrides force and Vessel");
@@ -247,6 +251,7 @@ public final class NetSyncAccelParityTest {
             check(NetSyncAccelState.isActive(), "enabled");
             senders();
             tracking();
+            forwardPresend();
             check(NetSyncAccelState.senderK1Hits.sum() > 1 && NetSyncAccelState.senderTopKHits.sum() > 0
                 && NetSyncAccelState.senderFallbacks.sum() > 0, "live sender paths");
             check(NetSyncAccelState.trackingViewFastHits.sum() > 0 && NetSyncAccelState.trackingViewEqualsHits.sum() > 0
@@ -254,7 +259,7 @@ public final class NetSyncAccelParityTest {
             NetSyncAccelState.resetStats();
             check(NetSyncAccelState.senderK1Hits.sum() == 0 && NetSyncAccelState.trackingViewFastHits.sum() == 0,
                 "reset counters");
-            System.out.println("[NetSyncAccelParityTest] PASS (" + checks + " checks, 2 live transforms)");
+            System.out.println("[NetSyncAccelParityTest] PASS (" + checks + " checks, 3 live transforms)");
         }
     }
 
@@ -550,6 +555,71 @@ public final class NetSyncAccelParityTest {
         }
     }
 
+    private static void forwardPresend() {
+        var move = new NetSyncAccelRuntime.MoveState();
+        check(!move.update(new ChunkPos(0, 0), 0), "first sighting");
+        move.update(new ChunkPos(1, 0), 2_500_000_000L);
+        check(move.leadX == 0, "walk");
+        move.update(new ChunkPos(2, 0), 4_500_000_000L);
+        check(move.leadX == 1, "sprint");
+        move.update(new ChunkPos(3, 1), 5_000_000_000L);
+        check(move.leadX == 2 && move.leadZ != 0, "diagonal flight");
+        move.update(new ChunkPos(3, 1), 6_000_000_000L);
+        check(move.leadX == 2, "hold");
+        move.update(new ChunkPos(3, 1), 7_100_000_000L);
+        check(move.leadX == 0 && move.leadZ == 0, "idle decay");
+        move.update(new ChunkPos(4, 2), 7_200_000_000L);
+        check(!move.update(new ChunkPos(10, 2), 7_300_000_000L) && move.leadX == 0 && move.leadZ == 0
+            && move.vx == 0 && move.vz == 0, "teleport reset");
+
+        Random random = new Random(2641);
+        for (int i = 0; i < 128; i++) {
+            int r = 1 + i % 32, s = 1 + random.nextInt(32);
+            ChunkPos c = new ChunkPos(-9, 7);
+            ChunkPos d = new ChunkPos(i % 7 == 0 ? 900000 : random.nextInt(31) - 24, random.nextInt(31) - 8);
+            int lead = i % 24;
+            if (lead >= 12) lead++;
+            var f = new NetSyncAccelRuntime.ForwardPresendView(c, r, lead / 5 - 2, lead % 5 - 2);
+            Set<ChunkPos> seen = new HashSet<>();
+            f.forEach(p -> check(seen.add(p) && Math.abs(p.x() - c.x()) <= r + 3
+                && Math.abs(p.z() - c.z()) <= r + 3, "unique and inside cache"));
+            for (int x = c.x() - r - 3; x <= c.x() + r + 3; x++) {
+                for (int z = c.z() - r - 3; z <= c.z() + r + 3; z++) {
+                    check(seen.contains(new ChunkPos(x, z)) == f.contains(x, z, true), "union membership");
+                }
+            }
+            ChunkTrackingView vanilla = ChunkTrackingView.of(c, r);
+            vanilla.forEach(p -> check(seen.contains(p), "rear retained"));
+            var g = new NetSyncAccelRuntime.ForwardPresendView(d, s, -f.leadX, -f.leadZ);
+            for (ChunkTrackingView old : List.of(vanilla, f)) {
+                for (ChunkTrackingView next : List.of(ChunkTrackingView.of(d, s), g)) {
+                    Set<ChunkPos> removed = new HashSet<>(), added = new HashSet<>();
+                    old.forEach(removed::add);
+                    next.forEach(p -> { if (!removed.remove(p)) added.add(p); });
+                    check(NetSyncAccelRuntime.onTrackingViewDifference(old, next,
+                        p -> check(added.remove(p), "unexpected add"),
+                        p -> check(removed.remove(p), "unexpected remove")), "fast diff");
+                    check(added.isEmpty() && removed.isEmpty(), "complete diff");
+                }
+            }
+        }
+        // An existing ForwardPresendView still diffs smoothly even when tracking and presend gates are off.
+        NetSyncAccelState.netSyncAccel = false;
+        NetSyncAccelState.forwardPresend = false;
+        try {
+            var active = new NetSyncAccelRuntime.ForwardPresendView(new ChunkPos(0, 0), 8, 2, 0);
+            var back = ChunkTrackingView.of(new ChunkPos(0, 0), 8);
+            Set<ChunkPos> removed = new HashSet<>(), added = new HashSet<>();
+            check(NetSyncAccelRuntime.onTrackingViewDifference(active, back, added::add, removed::add),
+                "smooth downgrade diff");
+            check(added.isEmpty() && !removed.isEmpty(), "downgrade removes only lead overhang");
+            check(!NetSyncAccelRuntime.onTrackingViewDifference(back, ChunkTrackingView.of(new ChunkPos(1, 0), 8),
+                p -> { }, p -> { }), "positioned still respects gate");
+        } finally {
+            NetSyncAccelState.netSyncAccel = true;
+        }
+    }
+
     private static void tracking() {
         for (int r = 1; r <= 32; r++) {
             ChunkTrackingView a = view(-40, -50, r);
@@ -557,8 +627,7 @@ public final class NetSyncAccelParityTest {
                 for (int dz = -1; dz <= 1; dz++) {
                     for (int step = 1; step <= 10; step++) {
                         if (dx == 0 && dz == 0 && step > 1) continue;
-                        difference(a, view(-40 + dx * step, -50 + dz * step, r),
-                            (dx == 0 && dz == 0) || step <= 2 * (r + 1));
+                        difference(a, view(-40 + dx * step, -50 + dz * step, r), true);
                     }
                 }
             }
@@ -576,7 +645,7 @@ public final class NetSyncAccelParityTest {
         ChunkTrackingView a = view(0, 0, 8), b = view(2, -1, 8);
         nullConsumers(a, b);
         difference(a, a, true);
-        difference(a, view(99, -20, 8), false);
+        difference(a, view(99, -20, 8), true);
         difference(a, view(0, 0, 0), false);
         difference(view(0, 0, 33), a, false);
         difference(ChunkTrackingView.EMPTY, a, false);
