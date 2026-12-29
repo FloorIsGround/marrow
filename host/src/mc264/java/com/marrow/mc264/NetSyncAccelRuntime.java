@@ -2,10 +2,12 @@ package com.marrow.mc264;
 
 import com.marrow.hostcore.Mc264NetSyncAccelHooks.ChunkMapTrackingBridge;
 import com.marrow.hostcore.Mc264NetSyncAccelHooks.PlayerChunkSenderBridge;
+import com.marrow.hostcore.Mc264RenderDistanceHooks;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.util.Arrays;
 import java.util.List;
 import java.util.WeakHashMap;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.function.Consumer;
 import java.util.function.LongConsumer;
 import java.util.stream.Stream;
@@ -205,16 +207,31 @@ public final class NetSyncAccelRuntime {
         }
     }
 
-    private static final int[][] HALF_WIDTH = new int[33][];
+    static final int MAX_SUPPORTED_RADIUS = Mc264RenderDistanceHooks.HARD_MAX_RENDER_DISTANCE;
+    private static final AtomicReferenceArray<int[]> HALF_WIDTH =
+        new AtomicReferenceArray<>(MAX_SUPPORTED_RADIUS + 1);
     static {
-        for (int r = 1; r <= 32; r++) {
-            HALF_WIDTH[r] = new int[r + 2];
-            for (int ax = 0; ax <= r + 1; ax++) {
-                int dx = Math.max(0, ax - 2);
-                // Strict squared distance < r*r with the two-chunk padding.
-                HALF_WIDTH[r][ax] = 2 + (int) Math.sqrt(r * r - 1 - dx * dx);
-            }
+        for (int r = 1; r <= Mc264RenderDistanceHooks.DEFAULT_MAX_RENDER_DISTANCE; r++) {
+            HALF_WIDTH.set(r, computeHalfWidths(r));
         }
+    }
+
+    private static int[] computeHalfWidths(int r) {
+        int[] row = new int[r + 2];
+        for (int ax = 0; ax <= r + 1; ax++) {
+            int dx = Math.max(0, ax - 2);
+            // Strict squared distance < r*r with the two-chunk padding.
+            row[ax] = 2 + (int) Math.sqrt(r * r - 1 - dx * dx);
+        }
+        return row;
+    }
+
+    private static int[] halfWidths(int r) {
+        int[] row = HALF_WIDTH.get(r);
+        if (row != null) return row;
+        row = computeHalfWidths(r);
+        HALF_WIDTH.compareAndSet(r, null, row);
+        return HALF_WIDTH.get(r);
     }
 
     static final class MoveState {
@@ -343,7 +360,7 @@ public final class NetSyncAccelRuntime {
         }
         int rd = bridge.marrow$getPlayerViewDistance(player);
         ChunkTrackingView next;
-        if (!enabled || rd < 4 || rd > 32 || !supported(center, rd)) {
+        if (!enabled || rd < 4 || rd > MAX_SUPPORTED_RADIUS || !supported(center, rd)) {
             Movement.players.remove(player);
             if (!(old instanceof ForwardPresendView)) return false;
             next = ChunkTrackingView.of(center, rd);
@@ -380,7 +397,7 @@ public final class NetSyncAccelRuntime {
         final int viewDistance, leadX, leadZ;
 
         ForwardPresendView(ChunkPos center, int viewDistance, int leadX, int leadZ) {
-            if (center == null || viewDistance < 1 || viewDistance > 32 || leadX < -2 || leadX > 2
+            if (center == null || viewDistance < 1 || viewDistance > MAX_SUPPORTED_RADIUS || leadX < -2 || leadX > 2
                 || leadZ < -2 || leadZ > 2 || (leadX == 0 && leadZ == 0)) throw new IllegalArgumentException();
             this.center = center;
             this.viewDistance = viewDistance;
@@ -421,13 +438,14 @@ public final class NetSyncAccelRuntime {
     private static long column(ChunkPos c, int r, int lx, int lz, int x) {
         int dx = x - c.x();
         int lo = Integer.MAX_VALUE, hi = Integer.MIN_VALUE;
+        int[] widths = halfWidths(r);
         if (Math.abs(dx) <= r + 1) {
-            int w = HALF_WIDTH[r][Math.abs(dx)];
+            int w = widths[Math.abs(dx)];
             lo = c.z() - w;
             hi = c.z() + w;
         }
         if ((lx != 0 || lz != 0) && Math.abs(dx - lx) <= r + 1) {
-            int w = HALF_WIDTH[r][Math.abs(dx - lx)];
+            int w = widths[Math.abs(dx - lx)];
             lo = Math.min(lo, c.z() + lz - w);
             hi = Math.max(hi, c.z() + lz + w);
         }
@@ -495,7 +513,7 @@ public final class NetSyncAccelRuntime {
     }
 
     private static boolean supported(ChunkPos center, int radius) {
-        return center != null && radius >= 1 && radius <= 32
+        return center != null && radius >= 1 && radius <= MAX_SUPPORTED_RADIUS
             && Math.abs((long) center.x()) <= 2_000_000L && Math.abs((long) center.z()) <= 2_000_000L;
     }
 
