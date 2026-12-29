@@ -615,6 +615,37 @@ public final class RenderpearlTerrainAccel {
     public static void syncFromHooksMask(long activeHooksMask) {
         terrainRebuildEnabled = FORCE_ENABLED || (activeHooksMask & HostAbi.HOOK_TERRAIN_REBUILD) != 0L;
         terrainDrawEnabled = FORCE_ENABLED || (activeHooksMask & HostAbi.HOOK_TERRAIN_DRAW) != 0L;
+        worldGbufferActive = (activeHooksMask & HostAbi.HOOK_WORLD_GBUFFER) != 0L;
+        if (!terrainDrawEnabled || worldGbufferActive) {
+            invalidateCompactFace16IfNeeded();
+        }
+    }
+
+    static boolean canUseCompactFace16() {
+        // Even fragment-only hooks add vertex varyings that fetch the second face texel.
+        return !DISABLE_COMPACT_FACE16 && terrainDrawEnabled && TerrainShaderAccel.compactQuadActive
+            && !compactFace16ResetPending && !worldGbufferActive && !TerrainShaderAccel.isShaderpackOrGbufferActive()
+            && TerrainShaderHooks.activePlan().isEmpty() && !TerrainStrandSubdivider.isEnabled()
+            && !Mc264Adapter.isBloodstreamNativeActive() && !Mc264Adapter.isBloodstreamZipActive();
+    }
+
+    /** Keep 32-byte-only consumers off resident compact meshes until invalidateCompiledGeometry runs. */
+    public static boolean invalidateCompactFace16IfNeeded() {
+        if (anyCompactFace16Uploaded && !compactFace16ResetPending) {
+            Minecraft mc = Minecraft.getInstance();
+            if (mc != null && mc.levelExtractor != null && mc.levelRenderer != null && mc.level != null) {
+                compactFace16ResetPending = true;
+                if (mc.isSameThread()) {
+                    mc.levelExtractor.allChanged();
+                } else {
+                    mc.execute(() -> {
+                        if (compactFace16ResetPending) mc.levelExtractor.allChanged();
+                    });
+                }
+            }
+            anyCompactFace16Uploaded = false;
+        }
+        return compactFace16ResetPending;
     }
 
     /** Returns an unmodifiable snapshot of animated sprites referenced by visible terrain sections. */
@@ -753,6 +784,9 @@ public final class RenderpearlTerrainAccel {
 
     private static volatile int camSecX, camSecZ;
     private static volatile boolean camSecReady;
+    private static volatile boolean worldGbufferActive;
+    private static volatile boolean anyCompactFace16Uploaded;
+    private static volatile boolean compactFace16ResetPending;
     private static volatile int compileCacheEpoch;
 
     /** Invoked by RenderSection.setSectionNode and reset. */
@@ -771,6 +805,8 @@ public final class RenderpearlTerrainAccel {
     /** Invalidates cached draw lists and dirty-scan state on level/geometry reset. */
     public static void onLevelReset() {
         camSecReady = false;
+        anyCompactFace16Uploaded = false;
+        compactFace16ResetPending = false;
         compileCacheEpoch++;
         BlockModelAccel.invalidateCaches();
         bumpVisibleSectionsEpoch();
@@ -1363,7 +1399,11 @@ public final class RenderpearlTerrainAccel {
         LevelRenderState levelRenderState,
         OptionsRenderState optionsRenderState
     ) {
-        if (!terrainDrawEnabled) {
+        // Catch shader reloads and workers finishing a build across a hook-mask change.
+        if (anyCompactFace16Uploaded && !canUseCompactFace16()) {
+            invalidateCompactFace16IfNeeded();
+        }
+        if (!terrainDrawEnabled && !compactFace16ResetPending) {
             return null;
         }
         statPrepareCalls++;
@@ -1374,14 +1414,18 @@ public final class RenderpearlTerrainAccel {
         st.curTexW = atlasView.getWidth(0);
         st.curTexH = atlasView.getHeight(0);
         st.curSortTranslucent = sortTranslucent;
-        st.curDispatcher = levelRenderer.sectionRenderDispatcher();
+        // allChanged is deferred. Never submit a cached draw to an incompatible shader in the meantime.
+        boolean skipOldMeshes = compactFace16ResetPending
+            && (!TerrainShaderAccel.compactQuadActive || !TerrainShaderHooks.activePlan().isEmpty()
+                || worldGbufferActive || TerrainShaderAccel.isShaderpackOrGbufferActive());
+        st.curDispatcher = skipOldMeshes ? null : levelRenderer.sectionRenderDispatcher();
         initFrameParams(st, modelView, levelRenderState, optionsRenderState, sortTranslucent);
         updateFrameTimingAndMotion(st);
 
         long visEpoch = visibleSectionsEpoch;
         long meshEpoch = meshUploadEpoch;
         ChunkSectionsToRender out;
-        if (isDrawCacheHit(st, levelRenderer, visEpoch, meshEpoch)) {
+        if (!skipOldMeshes && isDrawCacheHit(st, levelRenderer, visEpoch, meshEpoch)) {
             if (st.curUseFrustum || st.curUseSwOcc) {
                 st.cachedLastSeenMvp.set(st.scratchMvp);
             }
@@ -5962,13 +6006,13 @@ public final class RenderpearlTerrainAccel {
         } else {
             anySubNibbleLight = scanFacesBoundsOnly(ctx, base, faceCount, compact);
         }
-        if (compact && terrainDrawEnabled && TerrainShaderAccel.compactQuadActive && !DISABLE_COMPACT_FACE16
-            && !layer.translucent() && layer.ordinal() < LAYER_COUNT && quadCount < 0xFFFF && ctx.active
+        if (compact && !layer.translucent() && layer.ordinal() < LAYER_COUNT && quadCount < 0xFFFF && ctx.active
             && canPackLight(anySubNibbleLight, ctx.sectionChebDist, COMPACT_FACE16_DIST)
-            && meshData instanceof MeshDataCompactAccess access
+            && canUseCompactFace16() && meshData instanceof MeshDataCompactAccess access
             && vb.remaining() == (long) faceCount * FACE_BYTES + (long) quadCount * COMPACT_BAKED_QUAD_BYTES) {
             compactFaces32To16InPlace(vb, faceCount, quadCount);
             access.marrow$setCompactVertexBytes(vb.limit() - faceCount * (FACE_BYTES - COMPACT_FACE_BYTES));
+            anyCompactFace16Uploaded = true;
             STAT_FACE16.addAndGet(faceCount);
         }
     }

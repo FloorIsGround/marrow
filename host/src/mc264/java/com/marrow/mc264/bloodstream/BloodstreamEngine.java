@@ -5,6 +5,7 @@ import com.marrow.hostcore.BszpBundle;
 import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.mc264.MarrowBlock;
 import com.marrow.mc264.Mc264WeatherControl;
+import com.marrow.mc264.RenderpearlTerrainAccel;
 import com.marrow.mc264.RenderpearlWorldBridge;
 import com.marrow.mc264.TerrainShaderHooks;
 import com.marrow.mc264.bloodstream.zip.BloodstreamZipRunner;
@@ -432,6 +433,7 @@ public final class BloodstreamEngine implements AutoCloseable {
                 && pendingBszn == null
                 && incomingState.activePack() == pkt.packIdNum();
         }
+        RenderpearlTerrainAccel.invalidateCompactFace16IfNeeded();
         profiler.invalidateStats();
         profiler.recordSwapUs(Math.round(zipRunner.lastLoadMs() * 1000.0));
         System.out.printf(java.util.Locale.ROOT,
@@ -658,6 +660,10 @@ public final class BloodstreamEngine implements AutoCloseable {
             applyPendingBszn(mc, device, runtime);
         }
         if (!isActive() && !zipWanted) {
+            return false;
+        }
+        // Bundle loading and reactivation can both occur after this frame's terrain extraction.
+        if (isActive() && RenderpearlTerrainAccel.invalidateCompactFace16IfNeeded()) {
             return false;
         }
         syncFrameState();

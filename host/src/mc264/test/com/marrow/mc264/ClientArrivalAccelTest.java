@@ -1,5 +1,6 @@
 package com.marrow.mc264;
 
+import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.Mc264TerrainHooks;
 import com.marrow.hostcore.Mc264TerrainHooks.TaskQueueAccess;
 import com.marrow.hostcore.Mc264TerrainHooks.TaskStateAccess;
@@ -1187,6 +1188,7 @@ public final class ClientArrivalAccelTest {
 
     /** Test suite entrypoint invoked by {@code build-core.sh} and {@code build-core.ps1}. */
     public static void main(String[] args) throws Exception {
+        testCompactFaceGuards();
         testCompactFaces();
         testLazySectionBb();
         testLightPollBudget();
@@ -1198,6 +1200,35 @@ public final class ClientArrivalAccelTest {
         testMovingCameraLazyHeap();
         testTerrainBucketPartition();
         System.out.println("[ClientArrivalAccelTest] OK (" + checks + " checks)");
+    }
+
+    private static void testCompactFaceGuards() {
+        boolean rebuild = RenderpearlTerrainAccel.terrainRebuildEnabled;
+        boolean draw = RenderpearlTerrainAccel.terrainDrawEnabled;
+        boolean compact = TerrainShaderAccel.compactQuadActive;
+        boolean pack = TerrainShaderAccel.shaderpackActive;
+        try {
+            TerrainShaderAccel.compactQuadActive = true;
+            TerrainShaderAccel.shaderpackActive = false;
+            RenderpearlTerrainAccel.terrainDrawEnabled = false;
+            check(!RenderpearlTerrainAccel.canUseCompactFace16(), "vanilla draw needs 32-byte faces");
+            RenderpearlTerrainAccel.terrainDrawEnabled = true;
+            TerrainShaderAccel.shaderpackActive = true;
+            check(!RenderpearlTerrainAccel.canUseCompactFace16(), "late shaderpack overrides compact latch");
+            TerrainShaderAccel.shaderpackActive = false;
+            RenderpearlTerrainAccel.syncFromHooksMask(HostAbi.HOOK_TERRAIN_DRAW | HostAbi.HOOK_WORLD_GBUFFER);
+            check(!RenderpearlTerrainAccel.canUseCompactFace16(), "G-buffer needs the second texel");
+            RenderpearlTerrainAccel.syncFromHooksMask(HostAbi.HOOK_TERRAIN_DRAW);
+            if (HAS_COMMONS_LANG3) {
+                check(RenderpearlTerrainAccel.canUseCompactFace16(), "unhooked compact shader accepts 16-byte faces");
+            }
+        } finally {
+            RenderpearlTerrainAccel.syncFromHooksMask(0L);
+            RenderpearlTerrainAccel.terrainRebuildEnabled = rebuild;
+            RenderpearlTerrainAccel.terrainDrawEnabled = draw;
+            TerrainShaderAccel.compactQuadActive = compact;
+            TerrainShaderAccel.shaderpackActive = pack;
+        }
     }
 
     private static void testCompactFaces() {
