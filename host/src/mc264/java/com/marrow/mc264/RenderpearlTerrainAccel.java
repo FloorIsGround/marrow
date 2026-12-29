@@ -201,7 +201,7 @@ public final class RenderpearlTerrainAccel {
      * unassigned, and three positive faces in this order lets 4 of the 8 camera octants merge
      * into a single {@code IndexedDraw} command (average 2.0 runs instead of 3.0).
      */
-    private static final int[] EMIT_ORDER = {
+    static final int[] EMIT_ORDER = {
         BUCKET_NEG_X, BUCKET_NEG_Y, BUCKET_NEG_Z,
         BUCKET_UNASSIGNED,
         BUCKET_POS_X, BUCKET_POS_Y, BUCKET_POS_Z
@@ -412,9 +412,14 @@ public final class RenderpearlTerrainAccel {
     private static int deferredDirtyCount;
     /** Maximum distinct dirty section nodes queued between extractions before falling back to a full scan. */
     static final int MAX_PENDING_DIRTY_NODES = 512;
+    private static final int PENDING_DIRTY_HASH_CAP = MAX_PENDING_DIRTY_NODES << 1;
+    private static final int PENDING_DIRTY_HASH_MASK = PENDING_DIRTY_HASH_CAP - 1;
     private static final int MAX_DIRTY_VIS_INDEX = 131_072;
     private static final Object DIRTY_QUEUE_LOCK = new Object();
     private static final long[] pendingDirtyNodes = new long[MAX_PENDING_DIRTY_NODES];
+    private static final long[] pendingDirtyHashKeys = new long[PENDING_DIRTY_HASH_CAP];
+    private static final int[] pendingDirtyHashStamps = new int[PENDING_DIRTY_HASH_CAP];
+    private static int pendingDirtyHashStamp = 1;
     private static int pendingDirtyCount;
     private static volatile boolean pendingDirtyOverflow = true;
     private static final long[] dirtyDrainScratch = new long[MAX_PENDING_DIRTY_NODES];
@@ -616,6 +621,13 @@ public final class RenderpearlTerrainAccel {
         VH_MESH_EPOCH.getAndAdd(1L);
     }
 
+    private static void resetPendingDirtyHashLocked() {
+        if (++pendingDirtyHashStamp == 0) {
+            Arrays.fill(pendingDirtyHashStamps, 0);
+            pendingDirtyHashStamp = 1;
+        }
+    }
+
     /**
      * Atomically increments {@link #dirtyMutationEpoch} and forces the next
      * {@link #tryExtractDirtySections} call to run a full scan (used for tracker construction,
@@ -625,14 +637,16 @@ public final class RenderpearlTerrainAccel {
         synchronized (DIRTY_QUEUE_LOCK) {
             pendingDirtyOverflow = true;
             pendingDirtyCount = 0;
+            resetPendingDirtyHashLocked();
             VH_DIRTY_EPOCH.getAndAdd(1L);
         }
     }
 
     /**
      * Hooked at the tail of {@code SectionUpdateTracker$SectionDirtyState.setDirty(boolean)}.
-     * Records {@code sectionNode} in the bounded, deduplicated pending queue (overflowing cleanly
-     * to a full scan past {@link #MAX_PENDING_DIRTY_NODES}) and bumps {@link #dirtyMutationEpoch}.
+     * Records {@code sectionNode} in the bounded, O(1)-deduplicated pending queue (overflowing
+     * cleanly to a full scan past {@link #MAX_PENDING_DIRTY_NODES}) and bumps
+     * {@link #dirtyMutationEpoch}.
      */
     public static void onSectionMarkedDirty(long sectionNode) {
         if (!terrainRebuildEnabled || DISABLE_DIRTY_SCAN) {
@@ -642,21 +656,28 @@ public final class RenderpearlTerrainAccel {
         }
         synchronized (DIRTY_QUEUE_LOCK) {
             if (!pendingDirtyOverflow) {
-                int c = pendingDirtyCount;
+                int stamp = pendingDirtyHashStamp;
+                long h = sectionNode * 0x9E3779B97F4A7C15L;
+                int slot = (int) (h ^ (h >>> 32)) & PENDING_DIRTY_HASH_MASK;
                 boolean dup = false;
-                for (int i = 0; i < c; i++) {
-                    if (pendingDirtyNodes[i] == sectionNode) {
+                while (pendingDirtyHashStamps[slot] == stamp) {
+                    if (pendingDirtyHashKeys[slot] == sectionNode) {
                         dup = true;
                         break;
                     }
+                    slot = (slot + 1) & PENDING_DIRTY_HASH_MASK;
                 }
                 if (!dup) {
+                    int c = pendingDirtyCount;
                     if (c < MAX_PENDING_DIRTY_NODES) {
+                        pendingDirtyHashKeys[slot] = sectionNode;
+                        pendingDirtyHashStamps[slot] = stamp;
                         pendingDirtyNodes[c] = sectionNode;
                         pendingDirtyCount = c + 1;
                     } else {
                         pendingDirtyOverflow = true;
                         pendingDirtyCount = 0;
+                        resetPendingDirtyHashLocked();
                     }
                 }
             }
@@ -684,6 +705,7 @@ public final class RenderpearlTerrainAccel {
             }
             pendingDirtyCount = 0;
             pendingDirtyOverflow = false;
+            resetPendingDirtyHashLocked();
             return drained;
         }
     }
@@ -2462,7 +2484,7 @@ public final class RenderpearlTerrainAccel {
         return mask;
     }
 
-    private static int emitBucketRuns(
+    static int emitBucketRuns(
         DrawState st, GroupBuilder gb, BucketData bd, int visMask, int infoIdx,
         int ox, int oy, int oz
     ) {
@@ -2479,8 +2501,9 @@ public final class RenderpearlTerrainAccel {
                 slabs = null;
             }
         }
-        // At most 4 disjoint runs can arise from 7 physical buckets in EMIT_ORDER.
-        gb.ensureSpace(4);
+        // Non-straddling (slabs == null) emits at most 4 runs from 7 buckets; straddling
+        // slab trimming can split adjacent buckets into up to 5 runs (bounded by BUCKET_COUNT).
+        gb.ensureSpace(slabs != null ? BUCKET_COUNT : 4);
         int[] cmds = gb.cmds;
         int cmdCount = gb.cmdCount;
         int runStart = -1;
@@ -2692,6 +2715,7 @@ public final class RenderpearlTerrainAccel {
             }
             drawMap.put(LAYERS[ord], list);
         }
+        st.clearOpaqueGroupEntries();
         return drawMap;
     }
 
@@ -6488,6 +6512,8 @@ public final class RenderpearlTerrainAccel {
             occTouchesBottom = false;
             animatedSprites = null;
             animSpriteIds = null;
+            animSpriteMask = 0L;
+            animIdGen = 0;
         }
     }
 
@@ -8634,7 +8660,7 @@ public final class RenderpearlTerrainAccel {
         GroupBuilder lastCutoutGroup;
         GroupBuilder lastTransGroup;
         // Stamped O(1) identity map for opaque (ib == null) vertex-buffer groups (SOLID/CUTOUT).
-        private static final int OPAQUE_GRP_INIT_CAP = 32;
+        static final int OPAQUE_GRP_INIT_CAP = 32;
         final GpuBuffer[][] opaqueGrpKeys = {
             new GpuBuffer[OPAQUE_GRP_INIT_CAP], new GpuBuffer[OPAQUE_GRP_INIT_CAP]
         };
@@ -8938,17 +8964,26 @@ public final class RenderpearlTerrainAccel {
             }
         }
 
-        void resetGroups() {
+        void clearOpaqueGroupEntries() {
             lastSolidGroup = null;
             lastCutoutGroup = null;
             lastTransGroup = null;
-            opaqueGrpCount[0] = 0;
-            opaqueGrpCount[1] = 0;
+            for (int ord = 0; ord < 2; ord++) {
+                if (opaqueGrpCount[ord] > 0) {
+                    Arrays.fill(opaqueGrpKeys[ord], null);
+                    Arrays.fill(opaqueGrpVals[ord], null);
+                    opaqueGrpCount[ord] = 0;
+                }
+            }
             if (++opaqueGrpStamp == 0) {
                 Arrays.fill(opaqueGrpStamps[0], 0);
                 Arrays.fill(opaqueGrpStamps[1], 0);
                 opaqueGrpStamp = 1;
             }
+        }
+
+        void resetGroups() {
+            clearOpaqueGroupEntries();
             int defaultInts = GroupBuilder.DEFAULT_INIT_CMDS * INDIRECT_CMD_INTS;
             for (int ord = 0; ord < LAYER_COUNT; ord++) {
                 int gc = groupCounts[ord];
@@ -8987,6 +9022,18 @@ public final class RenderpearlTerrainAccel {
                                 keep <<= 1;
                             }
                             groups[ord] = Arrays.copyOf(gs, keep);
+                            if (ord < 2 && opaqueGrpKeys[ord].length > OPAQUE_GRP_INIT_CAP) {
+                                int tblKeep = OPAQUE_GRP_INIT_CAP;
+                                int tblNeed = keep << 1;
+                                while (tblKeep < tblNeed) {
+                                    tblKeep <<= 1;
+                                }
+                                if (tblKeep < opaqueGrpKeys[ord].length) {
+                                    opaqueGrpKeys[ord] = new GpuBuffer[tblKeep];
+                                    opaqueGrpVals[ord] = new GroupBuilder[tblKeep];
+                                    opaqueGrpStamps[ord] = new int[tblKeep];
+                                }
+                            }
                             groupShrinkGrace[ord] = 0;
                             groupShrunkRecently[ord] = true;
                         }
@@ -9006,6 +9053,11 @@ public final class RenderpearlTerrainAccel {
             }
         }
 
+        private static int opaqueGroupHash(GpuBuffer vb) {
+            int h = System.identityHashCode(vb) * 0x9E3779B9;
+            return h ^ (h >>> 16);
+        }
+
         /** O(1) fast path for bucketed SOLID/CUTOUT layers (no custom index buffer). */
         GroupBuilder findOrAddOpaqueGroup(int ord, GpuBuffer vb) {
             GroupBuilder last = ord == LAYER_SOLID ? lastSolidGroup : lastCutoutGroup;
@@ -9016,7 +9068,7 @@ public final class RenderpearlTerrainAccel {
             GpuBuffer[] keys = opaqueGrpKeys[ord];
             int[] stamps = opaqueGrpStamps[ord];
             int mask = keys.length - 1;
-            int slot = (System.identityHashCode(vb) * 0x9E3779B9) & mask;
+            int slot = opaqueGroupHash(vb) & mask;
             while (stamps[slot] == stamp) {
                 if (keys[slot] == vb) {
                     GroupBuilder found = opaqueGrpVals[ord][slot];
@@ -9031,7 +9083,7 @@ public final class RenderpearlTerrainAccel {
                 keys = opaqueGrpKeys[ord];
                 stamps = opaqueGrpStamps[ord];
                 mask = keys.length - 1;
-                slot = (System.identityHashCode(vb) * 0x9E3779B9) & mask;
+                slot = opaqueGroupHash(vb) & mask;
                 while (stamps[slot] == stamp) {
                     slot = (slot + 1) & mask;
                 }
@@ -9057,7 +9109,7 @@ public final class RenderpearlTerrainAccel {
             for (int i = 0; i < oldKeys.length; i++) {
                 if (oldStamps[i] == stamp) {
                     GpuBuffer k = oldKeys[i];
-                    int slot = (System.identityHashCode(k) * 0x9E3779B9) & mask;
+                    int slot = opaqueGroupHash(k) & mask;
                     while (newStamps[slot] == stamp) {
                         slot = (slot + 1) & mask;
                     }
@@ -9072,10 +9124,19 @@ public final class RenderpearlTerrainAccel {
         }
 
         private void clearOpaqueGroupRefs() {
+            lastSolidGroup = null;
+            lastCutoutGroup = null;
+            lastTransGroup = null;
             for (int ord = 0; ord < 2; ord++) {
-                Arrays.fill(opaqueGrpKeys[ord], null);
-                Arrays.fill(opaqueGrpVals[ord], null);
-                Arrays.fill(opaqueGrpStamps[ord], 0);
+                if (opaqueGrpKeys[ord].length > OPAQUE_GRP_INIT_CAP) {
+                    opaqueGrpKeys[ord] = new GpuBuffer[OPAQUE_GRP_INIT_CAP];
+                    opaqueGrpVals[ord] = new GroupBuilder[OPAQUE_GRP_INIT_CAP];
+                    opaqueGrpStamps[ord] = new int[OPAQUE_GRP_INIT_CAP];
+                } else {
+                    Arrays.fill(opaqueGrpKeys[ord], null);
+                    Arrays.fill(opaqueGrpVals[ord], null);
+                    Arrays.fill(opaqueGrpStamps[ord], 0);
+                }
                 opaqueGrpCount[ord] = 0;
             }
         }

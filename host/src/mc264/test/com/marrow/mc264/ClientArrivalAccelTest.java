@@ -1277,6 +1277,27 @@ public final class ClientArrivalAccelTest {
                 && RenderpearlTerrainAccel.lookupNeighborReady(0L, sw) == -1,
                 "i3961: onLevelReset clears neighborReadyTable and stamp");
         }
+        // Pure extended-RD heap sizing and MeshMeta.clear() checks (slim-CP-safe).
+        check(RenderpearlTerrainAccel.selectHeapSizingTier(12, 8L << 30) == RenderpearlTerrainAccel.HEAP_TIER_COMPACT,
+            "ext-rd: RD 12 selects HEAP_TIER_COMPACT");
+        check(RenderpearlTerrainAccel.selectHeapSizingTier(32, 8L << 30) == RenderpearlTerrainAccel.HEAP_TIER_LARGE,
+            "ext-rd: RD 32 selects HEAP_TIER_LARGE");
+        check(RenderpearlTerrainAccel.selectHeapSizingTier(33, 8L << 30) == RenderpearlTerrainAccel.HEAP_TIER_XLARGE,
+            "ext-rd: RD 33 selects HEAP_TIER_XLARGE");
+        check(RenderpearlTerrainAccel.selectHeapSizingTier(125, 8L << 30) == RenderpearlTerrainAccel.HEAP_TIER_XLARGE,
+            "ext-rd: RD 125 selects HEAP_TIER_XLARGE");
+        check(RenderpearlTerrainAccel.selectHeapSizingTier(64, 2L << 30) == RenderpearlTerrainAccel.HEAP_TIER_LOW_MEM,
+            "ext-rd: <=2GiB heap retains HEAP_TIER_LOW_MEM");
+        check(RenderpearlTerrainAccel.computeMappedStagingSlotBytes(32 * 1024 * 1024) == 16 * 1024 * 1024,
+            "ext-rd: 32 MiB XLARGE staging maps to 16 MiB slot");
+        {
+            var mm = new RenderpearlTerrainAccel.MeshMeta();
+            mm.animSpriteMask = 0x55L;
+            mm.animIdGen = 7;
+            mm.clear();
+            check(mm.animSpriteMask == 0L && mm.animIdGen == 0,
+                "ext-rd: MeshMeta.clear resets animSpriteMask and animIdGen");
+        }
         try {
             // CompileContext.<init> constructs MutableBlockPos (Vec3i.<clinit> needs netty-codec).
             Class.forName("io.netty.handler.codec.DecoderException");
@@ -1535,6 +1556,15 @@ public final class ClientArrivalAccelTest {
             }
             int d27 = RenderpearlTerrainAccel.drainPendingDirtyNodes(drainedBuf, epOut);
             check(d27 == 27, "i3937: 54 duplicate dirty calls collapse to 27, got " + d27);
+            // 512 distinct nodes + duplicates collapse cleanly to 512 via O(1) stamped hash dedup.
+            for (int r = 0; r < 2; r++) {
+                for (int i = 0; i < RenderpearlTerrainAccel.MAX_PENDING_DIRTY_NODES; i++) {
+                    RenderpearlTerrainAccel.onSectionMarkedDirty(20_000L + i);
+                }
+            }
+            int dFull = RenderpearlTerrainAccel.drainPendingDirtyNodes(drainedBuf, epOut);
+            check(dFull == RenderpearlTerrainAccel.MAX_PENDING_DIRTY_NODES,
+                "i3937: MAX_PENDING_DIRTY_NODES distinct + duplicate calls collapse cleanly, got " + dFull);
             // Overflow past MAX_PENDING_DIRTY_NODES returns -1 (forces full scan), then resets.
             for (int i = 0; i <= RenderpearlTerrainAccel.MAX_PENDING_DIRTY_NODES; i++) {
                 RenderpearlTerrainAccel.onSectionMarkedDirty(5000L + i);
@@ -1565,21 +1595,9 @@ public final class ClientArrivalAccelTest {
             RenderpearlTerrainAccel.terrainRebuildEnabled = prevRb;
         }
 
-        // Extended-RD terrain draw optimizations: HEAP_TIER_XLARGE, O(1) opaque group table,
-        // inner-box fog fast-path bound, and GroupBuilder bulk ensureSpace.
-        check(RenderpearlTerrainAccel.selectHeapSizingTier(12, 8L << 30) == RenderpearlTerrainAccel.HEAP_TIER_COMPACT,
-            "ext-rd: RD 12 selects HEAP_TIER_COMPACT");
-        check(RenderpearlTerrainAccel.selectHeapSizingTier(32, 8L << 30) == RenderpearlTerrainAccel.HEAP_TIER_LARGE,
-            "ext-rd: RD 32 selects HEAP_TIER_LARGE");
-        check(RenderpearlTerrainAccel.selectHeapSizingTier(33, 8L << 30) == RenderpearlTerrainAccel.HEAP_TIER_XLARGE,
-            "ext-rd: RD 33 selects HEAP_TIER_XLARGE");
-        check(RenderpearlTerrainAccel.selectHeapSizingTier(125, 8L << 30) == RenderpearlTerrainAccel.HEAP_TIER_XLARGE,
-            "ext-rd: RD 125 selects HEAP_TIER_XLARGE");
-        check(RenderpearlTerrainAccel.selectHeapSizingTier(64, 2L << 30) == RenderpearlTerrainAccel.HEAP_TIER_LOW_MEM,
-            "ext-rd: <=2GiB heap retains HEAP_TIER_LOW_MEM");
-        check(RenderpearlTerrainAccel.computeMappedStagingSlotBytes(32 * 1024 * 1024) == 16 * 1024 * 1024,
-            "ext-rd: 32 MiB XLARGE staging maps to 16 MiB slot");
-
+        // Extended-RD terrain draw optimizations: O(1) opaque group table lifecycle,
+        // inner-box fog fast-path bound, GroupBuilder bulk ensureSpace, and 3-axis straddling
+        // 5-run emitBucketRuns capacity regression check.
         RenderpearlTerrainAccel.DrawState dsGrp = new RenderpearlTerrainAccel.DrawState();
         dsGrp.curFogRdEnd = 1025.0f;
         dsGrp.curFogEnvEnd = 1025.0f;
@@ -1604,11 +1622,62 @@ public final class ClientArrivalAccelTest {
                 "ext-rd: findOrAddGroup delegates ib==null opaque lookups to identity table");
         }
         dsGrp.resetGroups();
+        boolean anyRetained = false;
+        for (int i = 0; i < dsGrp.opaqueGrpKeys[0].length; i++) {
+            if (dsGrp.opaqueGrpKeys[0][i] != null || dsGrp.opaqueGrpVals[0][i] != null) {
+                anyRetained = true;
+                break;
+            }
+        }
+        check(!anyRetained && dsGrp.opaqueGrpCount[0] == 0,
+            "ext-rd: resetGroups clears opaqueGrpKeys and opaqueGrpVals references");
         check(dsGrp.groupCounts[0] == 0 && dsGrp.findOrAddOpaqueGroup(0, bufs[10]) != null && dsGrp.groupCounts[0] == 1,
-            "ext-rd: resetGroups invalidates stamped opaque table in O(1)");
+            "ext-rd: resetGroups invalidates stamped opaque table cleanly");
         firstGbs[0].ensureSpace(1024);
         check(firstGbs[0].cmds.length >= 1024 * 5, "ext-rd: GroupBuilder.ensureSpace grows for bulk runs");
         dsGrp.invalidateCache();
+        check(dsGrp.opaqueGrpKeys[0].length == RenderpearlTerrainAccel.DrawState.OPAQUE_GRP_INIT_CAP
+            && dsGrp.opaqueGrpVals[0].length == RenderpearlTerrainAccel.DrawState.OPAQUE_GRP_INIT_CAP
+            && dsGrp.opaqueGrpStamps[0].length == RenderpearlTerrainAccel.DrawState.OPAQUE_GRP_INIT_CAP,
+            "ext-rd: invalidateCache resets oversized opaqueGrp tables back to OPAQUE_GRP_INIT_CAP");
+
+        // 3-axis straddling section with slabs != null can split adjacent buckets into 5 disjoint
+        // runs (NEG_X, NEG_Y, NEG_Z+UNASSIGNED+POS_X, POS_Y, POS_Z); verify cmdCount == cap - 4
+        // grows cleanly without ArrayIndexOutOfBoundsException.
+        {
+            char[] slabs = new char[96];
+            int[] physStarts = { 0, 16, 32, 48, 64, 80, 96 };
+            for (int p = 0; p < 7; p++) {
+                int b = RenderpearlTerrainAccel.EMIT_ORDER[p];
+                if (b < 6) {
+                    int base = physStarts[p];
+                    for (int s = 0; s < 16; s++) {
+                        slabs[(b << 4) | s] = (char) (base + s);
+                    }
+                }
+            }
+            var bd5 = new RenderpearlTerrainAccel.BucketData(
+                16, 32, 48, 64, 80, 96, 112, slabs,
+                16f, 0f, 16f, 0f, 16f, 0f);
+            var ds5 = new RenderpearlTerrainAccel.DrawState();
+            ds5.curCamX = 8.0;
+            ds5.curCamY = 8.0;
+            ds5.curCamZ = 8.0;
+            ds5.curBucketEps = 0.0f;
+            var gb5 = new RenderpearlTerrainAccel.GroupBuilder(RenderpearlTerrainAccel.GroupBuilder.DEFAULT_INIT_CMDS);
+            int baseCmds = RenderpearlTerrainAccel.GroupBuilder.DEFAULT_INIT_CMDS - 4;
+            gb5.cmdCount = baseCmds;
+            int drawn5 = RenderpearlTerrainAccel.emitBucketRuns(ds5, gb5, bd5, 0x7F, 7, 0, 0, 0);
+            check(gb5.cmdCount == baseCmds + 5 && drawn5 == 64,
+                "ext-rd: 3-axis straddling section emits 5 disjoint runs at cap-4 without OOB (cmdCount="
+                    + gb5.cmdCount + ", drawn=" + drawn5 + ")");
+            check(gb5.cmds[baseCmds * 5 + 2] == 8 * 6 && gb5.cmds[baseCmds * 5] == 8 * 6
+                && gb5.cmds[(baseCmds + 1) * 5 + 2] == 24 * 6 && gb5.cmds[(baseCmds + 1) * 5] == 8 * 6
+                && gb5.cmds[(baseCmds + 2) * 5 + 2] == 40 * 6 && gb5.cmds[(baseCmds + 2) * 5] == 32 * 6
+                && gb5.cmds[(baseCmds + 3) * 5 + 2] == 80 * 6 && gb5.cmds[(baseCmds + 3) * 5] == 8 * 6
+                && gb5.cmds[(baseCmds + 4) * 5 + 2] == 96 * 6 && gb5.cmds[(baseCmds + 4) * 5] == 8 * 6,
+                "ext-rd: 5 straddling runs have exact expected firstIndex/indexCount spans");
+        }
 
         // #3961 (full CP): Confirm SECTION_COL_MASK matches 26.4.1 SectionPos.getZeroNode bit-for-bit.
         int[][] coords = { { 0, -4, 0 }, { -1, 19, -1 }, { 12345, -64, -54321 }, { -1875000, 127, 1875000 } };
