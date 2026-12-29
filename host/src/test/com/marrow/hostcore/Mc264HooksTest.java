@@ -5810,6 +5810,16 @@ public final class Mc264HooksTest {
         check(ChunkIngestQueue.MAX_CONFIGURABLE_MIRROR_SECTIONS == 2_097_152, "max configurable mirror sections == 2,097,152");
         check(ChunkIngestQueue.defaultMaxMirrorSections(false) == 131_072, "client default == 131,072");
         check(ChunkIngestQueue.defaultMaxMirrorSections(true) == 524_288, "server default == 524,288");
+        check(ChunkIngestQueue.defaultMaxMirrorSections(false, 32) == 131_072, "client RD 32 default unchanged");
+        check(ChunkIngestQueue.defaultMaxMirrorSections(true, 32) == 524_288, "server RD 32 default unchanged");
+        check(ChunkIngestQueue.defaultMaxMirrorSections(false, 48) == 244_824, "client RD 48 scales to 244,824");
+        check(ChunkIngestQueue.defaultMaxMirrorSections(true, 48) == 524_288, "server RD 48 keeps 524,288 floor");
+        check(ChunkIngestQueue.defaultMaxMirrorSections(false, 64) == 424_536, "client RD 64 scales to 424,536");
+        check(ChunkIngestQueue.defaultMaxMirrorSections(true, 64) == 524_288, "server RD 64 keeps 524,288 floor");
+        check(ChunkIngestQueue.defaultMaxMirrorSections(false, 96) == 931_416, "client RD 96 scales to 931,416");
+        check(ChunkIngestQueue.defaultMaxMirrorSections(true, 96) == 931_416, "server RD 96 scales to 931,416");
+        check(ChunkIngestQueue.defaultMaxMirrorSections(false, 125) == 1_560_600, "client RD 125 scales to 1,560,600");
+        check(ChunkIngestQueue.defaultMaxMirrorSections(true, 200) == 1_560_600, "RD > 125 clamps to RD 125 budget");
 
         // Dedicated-server budget admits 13 spread-out Overworld players at VD 10 (137,592 sections)
         // without overflowing pendingLoads, deferring columns, or needing eviction anchors.
