@@ -307,6 +307,31 @@ public final class ClientArrivalAccelTest {
         }
         verifyVisParity("255_solids", cut255);
 
+        // 3b. 256 solids scattered (triggers BFS early-exit when all 6 faces connect) and 4095 edge/interior holes
+        boolean[] scattered256 = new boolean[4096];
+        for (int i = 0; i < 256; i++) {
+            scattered256[(i * 13) & 4095] = true;
+        }
+        verifyVisParity("256_scattered", scattered256);
+
+        boolean[] hole4095Interior = allSolid.clone();
+        hole4095Interior[(8 << 8) | (8 << 4) | 8] = false;
+        verifyVisParity("4095_interior_hole", hole4095Interior);
+
+        boolean[] hole4095Edge = allSolid.clone();
+        hole4095Edge[(8 << 8) | (8 << 4) | 0] = false;
+        verifyVisParity("4095_edge_hole", hole4095Edge);
+
+        boolean[] checker3d = new boolean[4096];
+        for (int y = 0; y < 16; y++) {
+            for (int z = 0; z < 16; z++) {
+                for (int x = 0; x < 16; x++) {
+                    checker3d[(y << 8) | (z << 4) | x] = ((x + y + z) & 1) == 0;
+                }
+            }
+        }
+        verifyVisParity("checker_3d", checker3d);
+
         // 4. Single horizontal solid slab at y=8 (separates UP from DOWN, all sides still connected via air)
         boolean[] slabY = new boolean[4096];
         for (int z = 0; z < 16; z++) {

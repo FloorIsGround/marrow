@@ -26,6 +26,8 @@ import net.minecraft.client.renderer.block.FluidStateModelSet;
 import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
 import net.minecraft.client.renderer.chunk.RenderSectionRegion;
 import net.minecraft.client.renderer.chunk.SectionCopy;
+import net.minecraft.client.renderer.chunk.VisGraph;
+import net.minecraft.client.renderer.chunk.VisibilitySet;
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 import net.minecraft.client.resources.model.geometry.BakedQuad;
 import net.minecraft.client.resources.model.sprite.Material;
@@ -684,6 +686,133 @@ public final class SectionCompilerFastTest {
         }
     }
 
+    private static long standaloneVisOracle(boolean[] solid) {
+        int solidCount = 0;
+        for (boolean b : solid) {
+            if (b) {
+                solidCount++;
+            }
+        }
+        if (solidCount < 256) {
+            return ClientArrivalAccel.ALL_VIS_BITS;
+        }
+        if (solidCount >= 4096) {
+            return 0L;
+        }
+        boolean[] visited = new boolean[4096];
+        int[] q = new int[4096];
+        long bits = 0L;
+        for (int y0 = 0; y0 < 16; y0++) {
+            for (int z0 = 0; z0 < 16; z0++) {
+                for (int x0 = 0; x0 < 16; x0++) {
+                    if (x0 != 0 && x0 != 15 && y0 != 0 && y0 != 15 && z0 != 0 && z0 != 15) {
+                        continue;
+                    }
+                    int start = (y0 << 8) | (z0 << 4) | x0;
+                    if (solid[start] || visited[start]) {
+                        continue;
+                    }
+                    visited[start] = true;
+                    int head = 0;
+                    int tail = 0;
+                    q[tail++] = start;
+                    int faceMask = 0;
+                    while (head < tail) {
+                        int cur = q[head++];
+                        int x = cur & 15;
+                        int z = (cur >>> 4) & 15;
+                        int y = cur >>> 8;
+                        if (y == 0) faceMask |= 1 << ClientArrivalAccel.DIR_DOWN;
+                        else if (!solid[cur - 256] && !visited[cur - 256]) { visited[cur - 256] = true; q[tail++] = cur - 256; }
+                        if (y == 15) faceMask |= 1 << ClientArrivalAccel.DIR_UP;
+                        else if (!solid[cur + 256] && !visited[cur + 256]) { visited[cur + 256] = true; q[tail++] = cur + 256; }
+                        if (z == 0) faceMask |= 1 << ClientArrivalAccel.DIR_NORTH;
+                        else if (!solid[cur - 16] && !visited[cur - 16]) { visited[cur - 16] = true; q[tail++] = cur - 16; }
+                        if (z == 15) faceMask |= 1 << ClientArrivalAccel.DIR_SOUTH;
+                        else if (!solid[cur + 16] && !visited[cur + 16]) { visited[cur + 16] = true; q[tail++] = cur + 16; }
+                        if (x == 0) faceMask |= 1 << ClientArrivalAccel.DIR_WEST;
+                        else if (!solid[cur - 1] && !visited[cur - 1]) { visited[cur - 1] = true; q[tail++] = cur - 1; }
+                        if (x == 15) faceMask |= 1 << ClientArrivalAccel.DIR_EAST;
+                        else if (!solid[cur + 1] && !visited[cur + 1]) { visited[cur + 1] = true; q[tail++] = cur + 1; }
+                    }
+                    for (int a = 0; a < 6; a++) {
+                        if ((faceMask & (1 << a)) == 0) continue;
+                        for (int b = 0; b < 6; b++) {
+                            if ((faceMask & (1 << b)) != 0) bits |= 1L << (a * 6 + b);
+                        }
+                    }
+                }
+            }
+        }
+        return bits;
+    }
+
+    private static void verifyPureVisBits(String label, boolean[] solid, int[] queue) {
+        long expected = standaloneVisOracle(solid);
+        long[] opaque = new long[64];
+        int solidCount = 0;
+        for (int i = 0; i < 4096; i++) {
+            if (solid[i]) {
+                opaque[i >>> 6] |= 1L << i;
+                solidCount++;
+            }
+        }
+        long actual = ClientArrivalAccel.computeVisibilityBitsFromOpaque(opaque, solidCount, queue);
+        check(actual == expected,
+            "pure visBits mismatch for " + label
+                + ": expected=0x" + Long.toHexString(expected)
+                + " actual=0x" + Long.toHexString(actual));
+    }
+
+    private static void testFastVisGraphPure() {
+        check(!RenderpearlTerrainAccel.DISABLE_FAST_VISGRAPH || RenderpearlTerrainAccel.isDisabled("fast_visgraph")
+            || RenderpearlTerrainAccel.DISABLE_FAST_COMPILE,
+            "DISABLE_FAST_VISGRAPH matches ablation state");
+
+        int[] q = new int[4096];
+        // Boundary: 255 vs 256 vs 257 on a dividing wall.
+        boolean[] wall255 = new boolean[4096];
+        for (int z = 0; z < 16; z++) {
+            for (int x = 0; x < 16; x++) {
+                if (x != 15 || z != 15) {
+                    wall255[(8 << 8) | (z << 4) | x] = true;
+                }
+            }
+        }
+        verifyPureVisBits("wall_255", wall255, q);
+        boolean[] wall256 = wall255.clone();
+        wall256[(8 << 8) | (15 << 4) | 15] = true;
+        verifyPureVisBits("wall_256", wall256, q);
+        boolean[] wall257 = wall256.clone();
+        wall257[(7 << 8) | (0 << 4) | 0] = true;
+        verifyPureVisBits("wall_257", wall257, q);
+
+        // 4095 interior air vs 4095 edge air vs 4096 solid.
+        boolean[] full = new boolean[4096];
+        Arrays.fill(full, true);
+        verifyPureVisBits("full_4096", full, q);
+        boolean[] holeInterior = full.clone();
+        holeInterior[(8 << 8) | (8 << 4) | 8] = false;
+        verifyPureVisBits("hole_4095_interior", holeInterior, q);
+        boolean[] holeEdge = full.clone();
+        holeEdge[(8 << 8) | (8 << 4) | 0] = false;
+        verifyPureVisBits("hole_4095_edge", holeEdge, q);
+        boolean[] holeCorner = full.clone();
+        holeCorner[0] = false;
+        verifyPureVisBits("hole_4095_corner", holeCorner, q);
+
+        // 3D checkerboard (every boundary air voxel is an isolated component).
+        boolean[] checker3d = new boolean[4096];
+        for (int y = 0; y < 16; y++) {
+            for (int z = 0; z < 16; z++) {
+                for (int x = 0; x < 16; x++) {
+                    checker3d[(y << 8) | (z << 4) | x] = ((x + y + z) & 1) == 0;
+                }
+            }
+        }
+        verifyPureVisBits("checker_3d", checker3d, q);
+    }
+
     private static final class StubMetaHolder implements MetaHolder {
         private Object meta;
 
@@ -734,10 +863,316 @@ public final class SectionCompilerFastTest {
             testRenderSectionRegionSubclassFallback();
             testQuadShapeCacheResetOnModelSetChange();
             testRegionBlockCacheLifecycle();
+            testFastVisGraphVanillaParity();
             testTryPrepareQuadAoFastParity();
             testFusedAoEdgeCasesParity();
             testPublishedLightDataLayerCacheParity();
             testTesselateFluidFastParity();
+        }
+
+        private static void assertVisibilitySetMatches(String label, VisibilitySet expected, VisibilitySet actual) {
+            Direction[] dirs = Direction.values();
+            for (Direction d1 : dirs) {
+                for (Direction d2 : dirs) {
+                    boolean exp = expected.visibilityBetween(d1, d2);
+                    boolean act = actual.visibilityBetween(d1, d2);
+                    check(exp == act,
+                        label + ": visibilityBetween(" + d1 + ", " + d2 + ") expected=" + exp + " actual=" + act);
+                }
+            }
+            check(expected.toString().equals(actual.toString()), label + ": VisibilitySet.toString() mismatch");
+        }
+
+        private static void assertVisGraphParity(
+            String label,
+            RenderpearlTerrainAccel.CompileContext ctx,
+            boolean[] solid,
+            int originX, int originY, int originZ
+        ) {
+            VisGraph vg = new VisGraph();
+            BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
+            long[] opaque = ctx.visOpaqueBits;
+            if (ctx.visOpaqueDirty) {
+                Arrays.fill(opaque, 0L);
+                ctx.visOpaqueDirty = false;
+            }
+            int solidCount = 0;
+            for (int z = 0; z < 16; z++) {
+                int vzOff = z << 4;
+                for (int y = 0; y < 16; y++) {
+                    int visYZ = (y << 8) | vzOff;
+                    for (int x = 0; x < 16; x++) {
+                        int visIdx = visYZ | x;
+                        if (solid[visIdx]) {
+                            cursor.set(originX + x, originY + y, originZ + z);
+                            vg.setOpaque(cursor);
+                            opaque[visIdx >>> 6] |= 1L << visIdx;
+                            solidCount++;
+                        }
+                    }
+                }
+            }
+            if (solidCount > 0) {
+                ctx.visOpaqueDirty = true;
+            }
+            VisibilitySet expected = vg.resolve();
+            VisibilitySet actual = RenderpearlTerrainAccel.resolveVisibilitySetFast(ctx, opaque, solidCount);
+            assertVisibilitySetMatches(label, expected, actual);
+        }
+
+        private static boolean[] makeHollowBox() {
+            boolean[] box = new boolean[4096];
+            for (int y = 0; y < 16; y++) {
+                for (int z = 0; z < 16; z++) {
+                    for (int x = 0; x < 16; x++) {
+                        if (x == 0 || x == 15 || y == 0 || y == 15 || z == 0 || z == 15) {
+                            box[(y << 8) | (z << 4) | x] = true;
+                        }
+                    }
+                }
+            }
+            return box;
+        }
+
+        private static void testFastVisGraphVanillaParity() {
+            RenderpearlTerrainAccel.CompileContext ctx = new RenderpearlTerrainAccel.CompileContext();
+            check(ctx.visOpaqueBits.length == 64 && !ctx.visOpaqueDirty && ctx.visQueue == null,
+                "fresh CompileContext vis scratch starts clean with lazy queue");
+
+            // 1. Empty (0 solids): visOpaqueDirty stays false, visQueue stays null.
+            assertVisGraphParity("empty_0", ctx, new boolean[4096], 0, 0, 0);
+            check(!ctx.visOpaqueDirty && ctx.visQueue == null,
+                "0-solid compile keeps visOpaqueDirty=false and visQueue=null");
+
+            // 2. Sparse (< 256 solids): 1, 100, 255 solids (even 255 of 256 on a dividing plane).
+            boolean[] oneSolid = new boolean[4096];
+            oneSolid[(3 << 8) | (5 << 4) | 7] = true;
+            assertVisGraphParity("sparse_1", ctx, oneSolid, 0, 64, 0);
+            check(ctx.visOpaqueDirty && ctx.visQueue == null,
+                "sparse < 256 marks opaque dirty without allocating BFS queue");
+
+            boolean[] sparse255 = new boolean[4096];
+            for (int z = 0; z < 16; z++) {
+                for (int x = 0; x < 16; x++) {
+                    if (x != 15 || z != 15) {
+                        sparse255[(8 << 8) | (z << 4) | x] = true;
+                    }
+                }
+            }
+            assertVisGraphParity("boundary_255", ctx, sparse255, -32, -64, -16);
+            check(ctx.visQueue == null, "255 solids still short-circuits before allocating BFS queue");
+
+            // 3. Exact threshold boundaries: 256 (dividing wall), 257, and 256 scattered (early-exit all-6-faces).
+            boolean[] wall256 = sparse255.clone();
+            wall256[(8 << 8) | (15 << 4) | 15] = true;
+            assertVisGraphParity("boundary_256_wall", ctx, wall256, -32, -64, -16);
+            check(ctx.visQueue != null && ctx.visQueue.length == 4096,
+                "256 solids triggers BFS and lazily allocates 4096-int queue");
+
+            boolean[] wall257 = wall256.clone();
+            wall257[(4 << 8) | (2 << 4) | 9] = true;
+            assertVisGraphParity("boundary_257_wall", ctx, wall257, 16, 0, -48);
+
+            boolean[] scattered256 = new boolean[4096];
+            for (int i = 0; i < 256; i++) {
+                scattered256[(i * 13) & 4095] = true;
+            }
+            assertVisGraphParity("boundary_256_scattered", ctx, scattered256, 0, 0, 0);
+
+            // 4. Full & near-full boundaries: 4096, 4095 interior air, 4095 single air on each face & corner.
+            boolean[] allSolid = new boolean[4096];
+            Arrays.fill(allSolid, true);
+            assertVisGraphParity("boundary_4096", ctx, allSolid, -16, -16, -16);
+
+            boolean[] airInterior4095 = allSolid.clone();
+            airInterior4095[(7 << 8) | (8 << 4) | 9] = false;
+            assertVisGraphParity("boundary_4095_interior", ctx, airInterior4095, 0, 0, 0);
+
+            int[][] faceHoles = {
+                { 8, 0, 8 }, { 8, 15, 8 }, { 8, 8, 0 }, { 8, 8, 15 }, { 0, 8, 8 }, { 15, 8, 8 },
+                { 0, 0, 0 }, { 15, 15, 15 }, { 0, 15, 0 }, { 15, 0, 15 }
+            };
+            for (int i = 0; i < faceHoles.length; i++) {
+                boolean[] g = allSolid.clone();
+                g[(faceHoles[i][1] << 8) | (faceHoles[i][2] << 4) | faceHoles[i][0]] = false;
+                assertVisGraphParity("boundary_4095_hole_" + i, ctx, g, -48, 32, 16);
+            }
+
+            // 5. All 6 individual sealed faces and 5-sealed / 1-open boxes.
+            for (int face = 0; face < 6; face++) {
+                boolean[] singleFace = new boolean[4096];
+                for (int y = 0; y < 16; y++) {
+                    for (int z = 0; z < 16; z++) {
+                        for (int x = 0; x < 16; x++) {
+                            boolean onFace = switch (face) {
+                                case 0 -> y == 0;
+                                case 1 -> y == 15;
+                                case 2 -> z == 0;
+                                case 3 -> z == 15;
+                                case 4 -> x == 0;
+                                default -> x == 15;
+                            };
+                            if (onFace) {
+                                singleFace[(y << 8) | (z << 4) | x] = true;
+                            }
+                        }
+                    }
+                }
+                assertVisGraphParity("sealed_face_" + face, ctx, singleFace, 0, 0, 0);
+            }
+
+            // 6. Single-voxel pinholes in a sealed hollow box.
+            boolean[] hollow = makeHollowBox();
+            assertVisGraphParity("hollow_sealed", ctx, hollow, 0, 0, 0);
+
+            boolean[] pinWest = hollow.clone();
+            pinWest[(6 << 8) | (9 << 4) | 0] = false;
+            assertVisGraphParity("pinhole_west_only", ctx, pinWest, 0, 0, 0);
+
+            boolean[] pinWestEast = pinWest.clone();
+            pinWestEast[(10 << 8) | (3 << 4) | 15] = false;
+            assertVisGraphParity("pinhole_west_east", ctx, pinWestEast, 0, 0, 0);
+
+            boolean[] pinNorthSouth = hollow.clone();
+            pinNorthSouth[(5 << 8) | (0 << 4) | 5] = false;
+            pinNorthSouth[(11 << 8) | (15 << 4) | 12] = false;
+            assertVisGraphParity("pinhole_north_south", ctx, pinNorthSouth, 0, 0, 0);
+
+            boolean[] pinDownUp = hollow.clone();
+            pinDownUp[(0 << 8) | (4 << 4) | 4] = false;
+            pinDownUp[(15 << 8) | (12 << 4) | 12] = false;
+            assertVisGraphParity("pinhole_down_up", ctx, pinDownUp, 0, 0, 0);
+
+            boolean[] pinCorner = hollow.clone();
+            pinCorner[(15 << 8) | (15 << 4) | 15] = false;
+            assertVisGraphParity("pinhole_corner_eus", ctx, pinCorner, 0, 0, 0);
+
+            // 7. Cave tunnels: winding 1x1x1 tunnel, disconnected twin tunnels, T-junction.
+            boolean[] windingCave = allSolid.clone();
+            for (int x = 0; x <= 7; x++) windingCave[(3 << 8) | (4 << 4) | x] = false;
+            for (int z = 4; z <= 12; z++) windingCave[(3 << 8) | (z << 4) | 7] = false;
+            for (int y = 3; y <= 15; y++) windingCave[(y << 8) | (12 << 4) | 7] = false;
+            assertVisGraphParity("cave_winding_west_up", ctx, windingCave, -64, -32, -16);
+
+            boolean[] twinTunnels = allSolid.clone();
+            for (int z = 0; z < 16; z++) twinTunnels[(4 << 8) | (z << 4) | 8] = false;   // N <-> S at y=4
+            for (int x = 0; x < 16; x++) twinTunnels[(11 << 8) | (8 << 4) | x] = false;  // W <-> E at y=11
+            assertVisGraphParity("cave_twin_disconnected", ctx, twinTunnels, 0, 0, 0);
+
+            boolean[] tJunction = allSolid.clone();
+            for (int y = 0; y <= 8; y++) tJunction[(y << 8) | (8 << 4) | 8] = false;     // DOWN
+            for (int x = 8; x < 16; x++) tJunction[(8 << 8) | (8 << 4) | x] = false;     // EAST
+            for (int z = 0; z <= 8; z++) tJunction[(8 << 8) | (z << 4) | 8] = false;     // NORTH
+            assertVisGraphParity("cave_t_junction", ctx, tJunction, 0, 0, 0);
+
+            // 8. Checkerboard walls & 3D checkerboard.
+            boolean[] checkerWall1 = new boolean[4096];
+            for (int z = 0; z < 16; z++) {
+                for (int x = 0; x < 16; x++) {
+                    if (((x + z) & 1) == 0) {
+                        checkerWall1[(8 << 8) | (z << 4) | x] = true;
+                    }
+                }
+            }
+            assertVisGraphParity("checker_wall_single", ctx, checkerWall1, 0, 0, 0);
+
+            boolean[] checkerWallDouble = new boolean[4096];
+            for (int z = 0; z < 16; z++) {
+                for (int x = 0; x < 16; x++) {
+                    if (((x + z) & 1) == 0) {
+                        checkerWallDouble[(7 << 8) | (z << 4) | x] = true;
+                    } else {
+                        checkerWallDouble[(8 << 8) | (z << 4) | x] = true;
+                    }
+                }
+            }
+            assertVisGraphParity("checker_wall_double_sealed", ctx, checkerWallDouble, 0, 0, 0);
+
+            boolean[] checker3d = new boolean[4096];
+            for (int y = 0; y < 16; y++) {
+                for (int z = 0; z < 16; z++) {
+                    for (int x = 0; x < 16; x++) {
+                        checker3d[(y << 8) | (z << 4) | x] = ((x + y + z) & 1) == 0;
+                    }
+                }
+            }
+            assertVisGraphParity("checker_3d_2048", ctx, checker3d, 0, 0, 0);
+
+            // 9. Recovery after simulated exception-dirty state + subsequent empty section.
+            Arrays.fill(ctx.visOpaqueBits, -1L);
+            ctx.visOpaqueDirty = true;
+            assertVisGraphParity("post_dirty_recovery_tunnel", ctx, twinTunnels, 0, 0, 0);
+            assertVisGraphParity("post_tunnel_empty", ctx, new boolean[4096], 0, 0, 0);
+
+            // 10. Nested compile isolation: outer marks first half, nested runs cross-wall, outer finishes.
+            RenderpearlTerrainAccel.CompileContext outer = new RenderpearlTerrainAccel.CompileContext();
+            outer.active = true;
+            Arrays.fill(outer.visOpaqueBits, 0L);
+            int outerSolid = 0;
+            for (int i = 0; i < 2048; i++) {
+                if (windingCave[i]) {
+                    outer.visOpaqueBits[i >>> 6] |= 1L << i;
+                    outerSolid++;
+                }
+            }
+            // Nested compile uses a fresh CompileContext (matching tryCompileSectionFast when outer.active).
+            RenderpearlTerrainAccel.CompileContext inner = new RenderpearlTerrainAccel.CompileContext();
+            assertVisGraphParity("nested_inner_twin", inner, twinTunnels, 0, 0, 0);
+            for (int i = 2048; i < 4096; i++) {
+                if (windingCave[i]) {
+                    outer.visOpaqueBits[i >>> 6] |= 1L << i;
+                    outerSolid++;
+                }
+            }
+            outer.visOpaqueDirty = true;
+            VisGraph expectedOuterVg = new VisGraph();
+            BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+            for (int y = 0; y < 16; y++) {
+                for (int z = 0; z < 16; z++) {
+                    for (int x = 0; x < 16; x++) {
+                        if (windingCave[(y << 8) | (z << 4) | x]) {
+                            pos.set(x, y, z);
+                            expectedOuterVg.setOpaque(pos);
+                        }
+                    }
+                }
+            }
+            VisibilitySet outerActual = RenderpearlTerrainAccel.resolveVisibilitySetFast(
+                outer, outer.visOpaqueBits, outerSolid
+            );
+            assertVisibilitySetMatches("nested_outer_winding", expectedOuterVg.resolve(), outerActual);
+
+            // 11. Exhaustive applyVisibilityBits check across all 64 face-subset masks + 0L + ALL_VIS_BITS.
+            Direction[] dirs = Direction.values();
+            for (int faceMask = 0; faceMask < 64; faceMask++) {
+                VisibilitySet expSet = new VisibilitySet();
+                long visBits = 0L;
+                for (int d1 = 0; d1 < 6; d1++) {
+                    if ((faceMask & (1 << d1)) == 0) continue;
+                    for (int d2 = 0; d2 < 6; d2++) {
+                        if ((faceMask & (1 << d2)) != 0) {
+                            expSet.set(dirs[d1], dirs[d2], true);
+                            visBits |= 1L << (d1 * 6 + d2);
+                        }
+                    }
+                }
+                VisibilitySet actSet = new VisibilitySet();
+                RenderpearlTerrainAccel.applyVisibilityBits(actSet, visBits);
+                assertVisibilitySetMatches("applyVisibilityBits_mask_" + faceMask, expSet, actSet);
+            }
+
+            // 12. 240 randomized mixed sections spanning sparse, percolation, and near-solid densities.
+            Random rng = new Random(0x2641FA57L);
+            int[] densitiesPct = { 5, 10, 20, 40, 60, 68, 72, 75, 80, 88, 95, 98 };
+            for (int d : densitiesPct) {
+                for (int trial = 0; trial < 20; trial++) {
+                    boolean[] grid = new boolean[4096];
+                    for (int i = 0; i < 4096; i++) {
+                        grid[i] = rng.nextInt(100) < d;
+                    }
+                    assertVisGraphParity("rand_" + d + "_" + trial, ctx, grid, -16 * trial, 16 * (trial & 3), 16 * d);
+                }
+            }
         }
 
         private static final class StubSectionCopy implements SectionCopyAccess {
@@ -1685,6 +2120,7 @@ public final class SectionCompilerFastTest {
         testFastLightCacheAnchoringAndAoMismatch();
         testTryCompileSectionFastGatingPure();
         testFluidQuadCachePureAndOverflow();
+        testFastVisGraphPure();
         if (hasRuntimeClasspath()) {
             BootstrapRunner.runAll();
             System.out.println("[SectionCompilerFastTest] PASS (" + checks + " checks, full runtime)");
