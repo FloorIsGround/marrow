@@ -141,6 +141,18 @@ public final class Mc264StorageAccelHooksTest {
         return false;
     }
 
+    private static boolean callsRuntime(ClassModel model, String method, String hook) {
+        for (var mm : model.methods()) {
+            if (!mm.methodName().equalsString(method) || mm.code().isEmpty()) continue;
+            for (var el : mm.code().get()) {
+                if (el instanceof java.lang.classfile.instruction.InvokeInstruction call
+                        && call.owner().asInternalName().equals(Mc264WorldgenAccelHooks.RUNTIME)
+                        && call.name().equalsString(hook)) return true;
+            }
+        }
+        return false;
+    }
+
     private static boolean hasVolatileField(ClassModel model, String fieldName) {
         for (FieldModel fm : model.fields()) {
             if (fieldName.equals(fm.fieldName().stringValue())) {
@@ -310,6 +322,8 @@ public final class Mc264StorageAccelHooksTest {
         Class<?> was = Class.forName("com.marrow.mc264.WorldgenAccelState");
         if (!was.getField("FORCE").getBoolean(null)) {
             check(!was.getField("worldgenAccel").getBoolean(null), "worldgenAccel defaults to false on bare Marrow");
+            check(!(boolean) was.getMethod("isImposterSectionElisionEnabled").invoke(null), "imposter default off");
+            check(!(boolean) was.getMethod("isInternUniformEnabled").invoke(null), "uniform default off");
         }
         String ws = (String) was.getMethod("statsSummary").invoke(null);
         check(ws != null && ws.contains("worldgenAccel=") && ws.contains("biome(")
@@ -374,7 +388,7 @@ public final class Mc264StorageAccelHooksTest {
                     "transformer has zero storage accel failures (server=" + dedicatedServer + ")");
 
                 Set<String> wgTargets = Mc264WorldgenAccelHooks.targetClasses(dedicatedServer);
-                check(wgTargets.size() == 8, "exactly 8 worldgen accel targets");
+                check(wgTargets.size() == 9, "exactly 9 worldgen accel targets");
                 check(!Mc264WorldgenAccelHooks.isTargetClass(null, dedicatedServer), "wg null name -> false");
                 check(!Mc264WorldgenAccelHooks.isTargetClass("java/lang/String", dedicatedServer), "wg non-target -> false");
                 check(Mc264WorldgenAccelHooks.patchClass("java/lang/String", new byte[4], dedicatedServer, null) == null,
@@ -469,10 +483,19 @@ public final class Mc264StorageAccelHooksTest {
                         "wg composed bytecode verification passed for " + internal + ": " + txErrs);
                     if (Mc264WorldgenAccelHooks.CLS_PALETTED_CONTAINER.equals(internal)) {
                         ClassModel cpm = verifier.parse(viaTx);
+                        check(callsRuntime(cpm, "<init>", "uniformData"), "uniform constructor hook");
+                        check(callsRuntime(cpm, "read", "readUniform"), "uniform read hook");
                         check(hasInterface(cpm, Mc264WorldgenAccelHooks.PACK_BRIDGE_INTERNAL),
                             "composed PalettedContainer implements PackBridge");
                         check(hasInterface(cpm, "com/marrow/bridge/MarrowPalettedContainerAccess"),
                             "composed PalettedContainer keeps MarrowPalettedContainerAccess");
+                    }
+                    if (Mc264WorldgenAccelHooks.CLS_CHUNK_ACCESS.equals(internal)) {
+                        ClassModel chunk = verifier.parse(viaTx);
+                        check(callsRuntime(chunk, "<init>", "allocateSections"), "section allocation hook");
+                        check(callsRuntime(chunk, "collectBiomesInPalette", "collectImposterBiome"), "biome scan hook");
+                        check(chunk.fields().stream().anyMatch(f -> f.fieldName().equalsString("sections")
+                            && f.flags().has(AccessFlag.FINAL)), "sections stays final");
                     }
                     if (!dedicatedServer) {
                         verified++;

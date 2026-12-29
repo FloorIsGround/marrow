@@ -20,9 +20,12 @@ import java.lang.classfile.constantpool.ClassEntry;
 import java.lang.classfile.constantpool.ConstantValueEntry;
 import java.lang.classfile.instruction.BranchInstruction;
 import java.lang.classfile.instruction.ConstantInstruction;
+import java.lang.classfile.instruction.FieldInstruction;
 import java.lang.classfile.instruction.InvokeInstruction;
 import java.lang.classfile.instruction.LabelTarget;
 import java.lang.classfile.instruction.NewObjectInstruction;
+import java.lang.classfile.instruction.NewReferenceArrayInstruction;
+import java.lang.classfile.instruction.StoreInstruction;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.ConstantDescs;
 import java.lang.constant.MethodTypeDesc;
@@ -52,6 +55,8 @@ public final class Mc264WorldgenAccelHooks {
         "net/minecraft/world/level/chunk/ChunkGenerator";
     public static final String CLS_PALETTED_CONTAINER =
         "net/minecraft/world/level/chunk/PalettedContainer";
+    public static final String CLS_CHUNK_ACCESS =
+        "net/minecraft/world/level/chunk/ChunkAccess";
     public static final String CLS_HEIGHTMAP =
         "net/minecraft/world/level/levelgen/Heightmap";
     public static final String CLS_CLIMATE_RTREE =
@@ -120,6 +125,8 @@ public final class Mc264WorldgenAccelHooks {
         ClassDesc.ofInternalName("java/util/function/Predicate");
     private static final ClassDesc CD_PALETTED_DATA =
         ClassDesc.ofInternalName("net/minecraft/world/level/chunk/PalettedContainer$Data");
+    private static final ClassDesc CD_PALETTE =
+        ClassDesc.ofInternalName("net/minecraft/world/level/chunk/Palette");
     private static final ClassDesc CD_STRATEGY =
         ClassDesc.ofInternalName("net/minecraft/world/level/chunk/Strategy");
     private static final ClassDesc CD_CONFIGURATION =
@@ -162,7 +169,7 @@ public final class Mc264WorldgenAccelHooks {
         "(Ljava/lang/Object;" + FIND_DESC.substring(1));
 
     private static final Set<String> ALL_TARGETS = Set.of(
-        CLS_CHUNK_GENERATOR,
+        CLS_CHUNK_GENERATOR, CLS_CHUNK_ACCESS,
         CLS_PALETTED_CONTAINER,
         CLS_HEIGHTMAP,
         CLS_CLIMATE_PARAMETER_LIST, CLS_CLIMATE_RTREE, CLS_CLIMATE_RTREE_NODE,
@@ -186,6 +193,11 @@ public final class Mc264WorldgenAccelHooks {
     public interface PackBridge {
         /** Reads {@code this.data} once and writes {@code palette} to {@code out[0]} and {@code storage} to {@code out[1]}. */
         void marrow$readPackData(Object[] out);
+
+        /** Constructs zero-bit Data using this container's strategy. */
+        default Object marrow$createUniformData(Object storage, Object palette) {
+            throw new UnsupportedOperationException();
+        }
 
         /** Calls {@code ((Strategy<?>) strategy).getConfigurationForPaletteSize(paletteSize).bitsInStorage()}. */
         int marrow$bitsInStorage(Object strategy, int paletteSize);
@@ -240,6 +252,7 @@ public final class Mc264WorldgenAccelHooks {
             ? resolver
             : ClassFileHooker.offlineResolver(null);
         return switch (internalName) {
+            case CLS_CHUNK_ACCESS -> patchChunkAccess(classBytes, eff);
             case CLS_CHUNK_GENERATOR -> patchChunkGenerator(classBytes, eff);
             case CLS_PALETTED_CONTAINER -> patchPalettedContainer(classBytes, eff);
             case CLS_HEIGHTMAP -> patchHeightmap(classBytes, eff);
@@ -290,6 +303,76 @@ public final class Mc264WorldgenAccelHooks {
             MethodTransform.transformingCode(head)));
     }
 
+    private static byte[] patchChunkAccess(byte[] bytes, ClassHierarchyResolver resolver) {
+        ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolver));
+        ClassModel model = cf.parse(bytes);
+        String collect = "collectBiomesInPalette";
+        String desc = "(Ljava/util/Set;)Ljava/util/Set;";
+        if (methodInvokes(model, collect, desc, RUNTIME, "collectImposterBiome")) return null;
+        ClassDesc chunk = ClassDesc.ofInternalName(CLS_CHUNK_ACCESS);
+        ClassDesc section = ClassDesc.ofInternalName("net/minecraft/world/level/chunk/LevelChunkSection");
+        int[] anchors = new int[3];
+        byte[] patched = cf.transformClass(model, (cb, elem) -> {
+            if (elem instanceof MethodModel mm && mm.methodName().equalsString("<init>")) {
+                cb.transformMethod(mm, MethodTransform.transformingCode((code, el) -> {
+                    if (el instanceof NewReferenceArrayInstruction array
+                        && section.equals(array.componentType().asSymbol())) {
+                        anchors[0]++;
+                        code.aload(0).invokestatic(CD_RUNTIME, "allocateSections",
+                            MethodTypeDesc.of(section.arrayType(), ConstantDescs.CD_int, chunk));
+                    } else if (el instanceof InvokeInstruction call && call.opcode() == Opcode.INVOKESTATIC
+                        && call.name().equalsString("replaceMissingSections") && chunk.equals(call.owner().asSymbol())) {
+                        anchors[1]++;
+                        Label fill = code.newLabel();
+                        Label done = code.newLabel();
+                        code.dup().arraylength().ifne(fill).pop2().goto_(done);
+                        code.labelBinding(fill).with(el).labelBinding(done);
+                    } else {
+                        code.with(el);
+                    }
+                }));
+            } else if (elem instanceof MethodModel mm && mm.methodName().equalsString(collect)
+                    && mm.methodType().equalsString(desc)) {
+                cb.transformMethod(mm, MethodTransform.transformingCode((code, el) -> {
+                    code.with(el);
+                    if (el instanceof FieldInstruction field && field.opcode() == Opcode.GETFIELD
+                            && field.name().equalsString("sections")) {
+                        anchors[2]++;
+                        Label skip = code.newLabel();
+                        code.dup().arraylength().ifne(skip).aload(0).aload(1)
+                            .invokestatic(CD_RUNTIME, "collectImposterBiome",
+                                MethodTypeDesc.of(ConstantDescs.CD_void, chunk, ClassDesc.of("java.util.Set")))
+                            .labelBinding(skip);
+                    }
+                }));
+            } else {
+                cb.with(elem);
+            }
+        });
+        require(anchors[0] == 1 && anchors[1] == 1 && anchors[2] == 1, CLS_CHUNK_ACCESS,
+            "section allocation, fill and biome scan");
+        return patched;
+    }
+
+    private static final String UNIFORM_CTOR = "(Ljava/lang/Object;Lnet/minecraft/world/level/chunk/Strategy;I)V";
+    private static final String READ_BUFFER = "(Lnet/minecraft/network/FriendlyByteBuf;)V";
+
+    private static void emitUniformData(CodeBuilder code, boolean read, Label done) {
+        Label skip = code.newLabel();
+        code.iload(read ? 2 : 3).ifne(skip);
+        if (!read) code.aload(1).ifnull(skip);
+        code.invokestatic(CD_STATE, "isInternUniformEnabled", MethodTypeDesc.of(ConstantDescs.CD_boolean))
+            .ifeq(skip);
+        code.aload(0).aload(0).aload(0).getfield(CD_PALETTED_CONTAINER, "strategy", CD_STRATEGY)
+            .aload(1).invokestatic(CD_RUNTIME, read ? "readUniform" : "uniformData",
+                MethodTypeDesc.of(ConstantDescs.CD_Object, ClassDesc.ofInternalName(PACK_BRIDGE_INTERNAL),
+                    CD_STRATEGY, read ? ClassDesc.of("net.minecraft.network.FriendlyByteBuf") : ConstantDescs.CD_Object))
+            .checkcast(CD_PALETTED_DATA).putfield(CD_PALETTED_CONTAINER, "data", CD_PALETTED_DATA);
+        if (read) code.goto_(done);
+        else code.return_();
+        code.labelBinding(skip);
+    }
+
     private static byte[] patchPalettedContainer(byte[] classBytes, ClassHierarchyResolver resolver) {
         ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolver));
         ClassModel model = cf.parse(classBytes);
@@ -330,6 +413,14 @@ public final class Mc264WorldgenAccelHooks {
                 cb.invokeinterface(CD_CONFIGURATION, "bitsInStorage", MTD_BITS_IN_STORAGE);
                 cb.ireturn();
             }),
+            new MethodSpec(ACC_PUBLIC_SYNTHETIC, "marrow$createUniformData",
+                "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", cb -> {
+                    cb.new_(CD_PALETTED_DATA).dup();
+                    cb.aload(0).getfield(CD_PALETTED_CONTAINER, "strategy", CD_STRATEGY).iconst_0()
+                        .invokevirtual(CD_STRATEGY, "getConfigurationForBitCount", MTD_GET_CONFIG_FOR_SIZE);
+                    cb.aload(1).checkcast(CD_BIT_STORAGE).aload(2).checkcast(CD_PALETTE)
+                        .invokespecial(CD_PALETTED_DATA, ConstantDescs.INIT_NAME, MTD_DATA_INIT).areturn();
+                }),
             new MethodSpec(ACC_PUBLIC_SYNTHETIC, "marrow$replaceStorage", "(Ljava/lang/Object;Ljava/lang/Object;)Z", cb -> {
                 Label fail = cb.newLabel();
                 cb.aload(0);
@@ -407,7 +498,8 @@ public final class Mc264WorldgenAccelHooks {
         require(zeroBitSpans.size() == 2, CLS_PALETTED_CONTAINER,
             "expected 2 ZeroBitStorage allocations, found " + zeroBitSpans.size());
 
-        return cf.transformClass(bridged, (cb, elem) -> {
+        int[] uniformAnchors = new int[4];
+        byte[] patched = cf.transformClass(bridged, (cb, elem) -> {
             if (elem instanceof MethodModel mm) {
                 if (METHOD_PACK.equals(mm.methodName().stringValue())
                     && DESC_PACK.equals(mm.methodType().stringValue())) {
@@ -432,6 +524,32 @@ public final class Mc264WorldgenAccelHooks {
                                 }
                             }
                             code.with(el);
+                            if (mm.methodType().equalsString(UNIFORM_CTOR) && el instanceof FieldInstruction field
+                                && field.opcode() == Opcode.PUTFIELD && field.name().equalsString("strategy")) {
+                                uniformAnchors[0]++;
+                                emitUniformData(code, false, null);
+                            }
+                        }
+                    }));
+                    return;
+                }
+                if (mm.methodName().equalsString("read") && mm.methodType().equalsString(READ_BUFFER)) {
+                    cb.transformMethod(mm, MethodTransform.transformingCode(new CodeTransform() {
+                        private Label done;
+
+                        @Override public void accept(CodeBuilder code, CodeElement el) {
+                            code.with(el);
+                            if (el instanceof StoreInstruction store && store.slot() == 2
+                                    && store.typeKind() == java.lang.classfile.TypeKind.INT) {
+                                uniformAnchors[1]++;
+                                done = code.newLabel();
+                                emitUniformData(code, true, done);
+                            } else if (el instanceof FieldInstruction field && field.opcode() == Opcode.PUTFIELD
+                                    && field.name().equalsString("data")) {
+                                // Rejoin the original try/finally so release runs exactly once.
+                                uniformAnchors[2]++;
+                                code.labelBinding(done);
+                            }
                         }
                     }));
                     return;
@@ -441,6 +559,17 @@ public final class Mc264WorldgenAccelHooks {
                     int newIdx = zb[0], initIdx = zb[1];
                     cb.transformMethod(mm, MethodTransform.transformingCode(new CodeTransform() {
                         private int idx;
+
+                        @Override public void atStart(CodeBuilder code) {
+                            if (!mm.methodName().equalsString("createOrReuseData")) return;
+                            uniformAnchors[3]++;
+                            // Existing shared palettes survive a live switch back to vanilla.
+                            Label skip = code.newLabel();
+                            code.aload(1).ifnull(skip).aload(1)
+                                .invokevirtual(CD_PALETTED_DATA, "palette", MTD_DATA_PALETTE)
+                                .instanceOf(ClassDesc.ofInternalName(RUNTIME + "$UniformPalette"))
+                                .ifeq(skip).aconst_null().astore(1).labelBinding(skip);
+                        }
 
                         @Override
                         public void accept(CodeBuilder code, CodeElement el) {
@@ -460,6 +589,10 @@ public final class Mc264WorldgenAccelHooks {
             }
             cb.with(elem);
         });
+        for (int count : uniformAnchors) {
+            require(count == 1, CLS_PALETTED_CONTAINER, "uniform constructor, read and reuse");
+        }
+        return patched;
     }
 
     private static int findPalettedDetectorNew(MethodModel mm) {

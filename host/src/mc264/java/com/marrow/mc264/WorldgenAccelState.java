@@ -47,6 +47,8 @@ public final class WorldgenAccelState {
     public static final boolean DISABLE_HEIGHTMAP_PRIME;
     public static final boolean DISABLE_PALETTED_DETECTOR;
     public static final boolean DISABLE_ZERO_BIT_STORAGE;
+    public static final boolean DISABLE_IMPOSTER_SECTIONS;
+    public static final boolean DISABLE_INTERN_UNIFORM;
     public static final boolean DISABLE_COMPRESS_DORMANT;
 
     /** Dynamic activation gate; {@code false} by default on bare Marrow. */
@@ -94,6 +96,8 @@ public final class WorldgenAccelState {
         DISABLE_HEIGHTMAP_PRIME = all || disabled.contains("worldgen_heightmap_prime");
         DISABLE_PALETTED_DETECTOR = all || disabled.contains("worldgen_paletted_detector");
         DISABLE_ZERO_BIT_STORAGE = all || disabled.contains("worldgen_zero_bit_storage");
+        DISABLE_IMPOSTER_SECTIONS = all || disabled.contains("worldgen_imposter_sections");
+        DISABLE_INTERN_UNIFORM = all || disabled.contains("worldgen_intern_uniform");
         DISABLE_COMPRESS_DORMANT = all || disabled.contains("worldgen_compress_dormant");
         if (STATS) {
             Thread hook = new Thread(WorldgenAccelState::printStatsOnce, "marrow-worldgen-accel-stats");
@@ -149,6 +153,14 @@ public final class WorldgenAccelState {
     /** Returns {@code true} when canonical {@code ZeroBitStorage} singletons are active. */
     public static boolean isZeroBitStorageInternEnabled() {
         return !DISABLE_ZERO_BIT_STORAGE && isActive();
+    }
+
+    public static boolean isImposterSectionElisionEnabled() {
+        return !DISABLE_IMPOSTER_SECTIONS && isActive();
+    }
+
+    public static boolean isInternUniformEnabled() {
+        return !DISABLE_INTERN_UNIFORM && isActive();
     }
 
     /** Returns {@code true} when opt-in dormant chunk {@code SimpleBitStorage} compression is active. */

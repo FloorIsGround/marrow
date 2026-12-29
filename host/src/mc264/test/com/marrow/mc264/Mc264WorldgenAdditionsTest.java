@@ -40,7 +40,18 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.network.chat.Component;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.chunk.ChunkAccess;
+import net.minecraft.world.level.chunk.ImposterProtoChunk;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.chunk.PalettedContainer;
+import net.minecraft.world.level.chunk.PalettedContainerFactory;
+import net.minecraft.world.level.chunk.ProtoChunk;
+import net.minecraft.world.level.chunk.Strategy;
+import net.minecraft.world.level.chunk.UpgradeData;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.world.level.biome.Climate;
 import com.marrow.hostcore.Mc264WorldgenAccelHooks;
@@ -97,6 +108,7 @@ import net.minecraft.world.level.levelgen.structure.templatesystem.StructureProc
  */
 public final class Mc264WorldgenAdditionsTest {
     private static final String[] REQUIRED_RUNTIME_RESOURCES = {
+        "io/netty/handler/codec/DecoderException.class",
         "org/slf4j/LoggerFactory.class",
         "com/mojang/logging/LogUtils.class",
         "org/apache/logging/log4j/LogManager.class",
@@ -116,8 +128,8 @@ public final class Mc264WorldgenAdditionsTest {
         return true;
     }
 
-    public static void main(String[] args) {
-        int standalone = WorldgenAccelStandalone.runAll();
+    public static void main(String[] args) throws ReflectiveOperationException {
+        int standalone = WorldgenAccelStandalone.runAll() + testDisableTokens();
         if (!hasRuntimeDeps()) {
             System.out.println(
                 "[Mc264WorldgenAdditionsTest] PASS (" + standalone
@@ -125,8 +137,236 @@ public final class Mc264WorldgenAdditionsTest {
             );
             return;
         }
-        int passed = standalone + Runner.runAll();
+        int passed = standalone + Runner.runAll() + testMemoryHooks();
         System.out.println("[Mc264WorldgenAdditionsTest] PASS (" + passed + " checks)");
+    }
+
+    // Define the game and adapter together so the injected code sees the real Data nestmate.
+    private static final class PatchedLoader extends ClassLoader {
+        @Override protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+            if (!name.startsWith("net.minecraft.") && !name.startsWith("com.marrow.mc264.")
+                    && !name.startsWith("com.mojang.math.") && !name.startsWith("com.mojang.blaze3d.")) {
+                return super.loadClass(name, resolve);
+            }
+            synchronized (getClassLoadingLock(name)) {
+                Class<?> type = findLoadedClass(name);
+                if (type == null) {
+                    String key = name.replace('.', '/');
+                    try (var in = getResourceAsStream(key + ".class")) {
+                        if (in == null) throw new ClassNotFoundException(name);
+                        byte[] bytes = in.readAllBytes();
+                        if (key.equals(Mc264WorldgenAccelHooks.CLS_PALETTED_CONTAINER)
+                                || key.equals(Mc264WorldgenAccelHooks.CLS_CHUNK_ACCESS)) {
+                            bytes = Mc264WorldgenAccelHooks.patchClass(key, bytes, false,
+                                com.marrow.hostcore.ClassFileHooker.resolverFor(this));
+                        }
+                        type = defineClass(name, bytes, 0, bytes.length);
+                    } catch (IOException e) {
+                        throw new ClassNotFoundException(name, e);
+                    }
+                }
+                if (resolve) resolveClass(type);
+                return type;
+            }
+        }
+    }
+
+    private static int testDisableTokens() throws ReflectiveOperationException {
+        String key = "marrow.accel.disable";
+        String saved = System.getProperty(key);
+        try {
+            for (String token : List.of("worldgen_imposter_sections", "worldgen_intern_uniform", "worldgen", "all")) {
+                System.setProperty(key, token);
+                Class<?> state = Class.forName(WorldgenAccelState.class.getName(), true, new PatchedLoader());
+                state.getField("worldgenAccel").setBoolean(null, true);
+                boolean sections = (boolean) state.getMethod("isImposterSectionElisionEnabled").invoke(null);
+                boolean uniform = (boolean) state.getMethod("isInternUniformEnabled").invoke(null);
+                if (sections != token.equals("worldgen_intern_uniform")
+                        || uniform != token.equals("worldgen_imposter_sections")) {
+                    throw new AssertionError("Incorrect worldgen gates for " + token);
+                }
+            }
+            return 4;
+        } finally {
+            if (saved == null) System.clearProperty(key);
+            else System.setProperty(key, saved);
+        }
+    }
+
+    private static int testMemoryHooks() throws ReflectiveOperationException {
+        Thread thread = Thread.currentThread();
+        ClassLoader saved = thread.getContextClassLoader();
+        try {
+            var loader = new PatchedLoader();
+            thread.setContextClassLoader(loader);
+            return (int) loader.loadClass(MemoryHooks.class.getName()).getMethod("run").invoke(null);
+        } finally {
+            thread.setContextClassLoader(saved);
+            PerfAccelConfig.resetFromSystemProperties();
+        }
+    }
+
+    public static final class MemoryHooks {
+        private static int checks;
+
+        private static void check(boolean ok, String message) {
+            checks++;
+            if (!ok) throw new AssertionError(message);
+        }
+
+        public static int run() throws ReflectiveOperationException {
+            SharedConstants.tryDetectVersion();
+            Bootstrap.bootStrap();
+            WorldgenAccelState.worldgenAccel = true;
+            testUniformData();
+            testImposter();
+            return checks;
+        }
+
+        private static void testUniformData() throws ReflectiveOperationException {
+            var data = PalettedContainer.class.getDeclaredField("data");
+            data.setAccessible(true);
+            var ids = new net.minecraft.core.IdMapper<Object>();
+            for (int i = 0; i <= 4096; i++) ids.add(new Object());
+            var strategy = Strategy.createForBlockStates(ids);
+            Object a = ids.byIdOrThrow(0), b = ids.byIdOrThrow(1);
+            var equal = new String("equal");
+            var distinct = new String("equal");
+            var identity = Strategy.createForNoiseBiomes(ids);
+            check(new PalettedContainer<>(equal, identity).get(0, 0, 0) == equal
+                && new PalettedContainer<>(distinct, identity).get(0, 0, 0) == distinct, "preserve registry identity");
+            var first = new PalettedContainer<>(a, strategy);
+            var peer = new PalettedContainer<>(a, strategy, 0);
+            var other = new PalettedContainer<>(b, strategy);
+            Object shared = data.get(first);
+            check(shared == data.get(peer) && shared != data.get(other), "intern by value");
+            var packed = WorldgenAccelRuntime.tryPack(first, strategy);
+            check(packed != null && packed.storage().isEmpty() && packed.bitsPerEntry() == 0
+                && packed.paletteEntries().equals(List.of(a)), "interned data keeps the zero-bit pack path");
+            check(shared != data.get(new PalettedContainer<>(a, Strategy.createForBlockStates(ids))),
+                "strategy isolation");
+            check(shared != data.get(new PalettedContainer<>(a, strategy, 4)), "nonzero constructor");
+            first.set(1, 2, 3, a);
+            check(shared == data.get(first), "same value stays uniform");
+            first.set(1, 2, 3, b);
+            check(first.bitsPerEntry() > 0 && first.get(1, 2, 3) == b && first.get(0, 0, 0) == a,
+                "resize preserves other cells");
+            check(peer.get(1, 2, 3) == a && peer.bitsPerEntry() == 0, "peer survives resize");
+
+            var buf = new FriendlyByteBuf(io.netty.buffer.Unpooled.buffer());
+            try {
+                var target = new PalettedContainer<>(a, strategy);
+                other.write(buf);
+                first.write(buf);
+                target.read(buf);
+                check(data.get(target) == data.get(other) && peer.get(0, 0, 0) == a, "uniform read replaces data");
+                target.read(buf);
+                check(!buf.isReadable() && target.get(1, 2, 3) == b && target.get(0, 0, 0) == a,
+                    "next nonuniform packet stays aligned");
+                check(other.get(0, 0, 0) == b, "nonuniform read leaves peer intact");
+                peer.write(buf);
+                target.read(buf);
+                check(data.get(target) == shared, "read rejoins shared data");
+                buf.writeByte(0);
+                buf.writeVarInt(5000);
+                try {
+                    target.read(buf);
+                    throw new AssertionError("accepted unknown palette id");
+                } catch (IllegalArgumentException expected) {
+                    check(data.get(target) == shared && !buf.isReadable(), "invalid read leaves data intact");
+                }
+
+                var copy = target.copy();
+                PerfAccelConfig.applyConfig("vessel.profile", "off");
+                for (var pc : List.of(target, copy)) {
+                    other.write(buf);
+                    pc.read(buf);
+                    check(pc.get(0, 0, 0) == b && data.get(pc) != data.get(other), "disabled read detaches");
+                    check(peer.get(0, 0, 0) == a, "shared palette survives live disable");
+                }
+                check(data.get(new PalettedContainer<>(a, strategy)) != shared, "disabled constructor");
+                PerfAccelConfig.resetFromSystemProperties();
+
+                for (int i = 2; i < 4096; i++) {
+                    Object value = ids.byIdOrThrow(i);
+                    check(data.get(new PalettedContainer<>(value, strategy))
+                        == data.get(new PalettedContainer<>(value, strategy)), "cache entry " + i);
+                }
+                Object overflow = ids.byIdOrThrow(4096);
+                var uncached = new PalettedContainer<>(overflow, strategy);
+                check(data.get(uncached) != data.get(new PalettedContainer<>(overflow, strategy)), "4096 cap");
+                uncached.write(buf);
+                target.read(buf);
+                check(target.get(0, 0, 0) == overflow && !buf.isReadable() && data.get(target) != data.get(uncached),
+                    "overflow read consumes one id");
+                check(shared == data.get(new PalettedContainer<>(a, strategy)), "full cache still serves hits");
+                var second = Strategy.createForNoiseBiomes(ids);
+                check(data.get(new PalettedContainer<>(overflow, second))
+                    == data.get(new PalettedContainer<>(overflow, second)), "cap is per strategy");
+            } finally {
+                buf.release();
+            }
+        }
+
+        // Only the level and wrapped chunk need a server fixture. Run the real imposter constructor.
+        private static <T> T allocate(Class<T> type) throws ReflectiveOperationException {
+            var unsafe = Class.forName("sun.misc.Unsafe");
+            var field = unsafe.getDeclaredField("theUnsafe");
+            field.setAccessible(true);
+            return type.cast(unsafe.getMethod("allocateInstance", Class.class).invoke(field.get(null), type));
+        }
+
+        private static void set(Class<?> owner, Object instance, String name, Object value)
+                throws ReflectiveOperationException {
+            var field = owner.getDeclaredField(name);
+            field.setAccessible(true);
+            field.set(instance, value);
+        }
+
+        private static void testImposter() throws ReflectiveOperationException {
+            var ids = new net.minecraft.core.IdMapper<Holder<Biome>>();
+            var plains = Holder.direct(Runner.makeTestBiome(1));
+            var forest = Holder.direct(Runner.makeTestBiome(2));
+            ids.add(plains);
+            ids.add(forest);
+            var blocks = Strategy.createForBlockStates(net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY);
+            var biomes = Strategy.createForBiomes(ids);
+            var factory = new PalettedContainerFactory(blocks, Blocks.AIR.defaultBlockState(), null,
+                plains, Strategy.createForNoiseBiomes(ids), null, biomes, null);
+            var height = net.minecraft.world.level.LevelHeightAccessor.create(-64, 384);
+            var pos = new net.minecraft.world.level.ChunkPos(0, 0);
+            var level = allocate(net.minecraft.server.level.ServerLevel.class);
+            set(net.minecraft.world.level.Level.class, level, "palettedContainerFactory", factory);
+            var wrapped = allocate(LevelChunk.class);
+            set(LevelChunk.class, wrapped, "level", level);
+            set(ChunkAccess.class, wrapped, "chunkPos", pos);
+            set(ChunkAccess.class, wrapped, "levelHeightAccessor", height);
+            var sections = new ProtoChunk(pos, UpgradeData.EMPTY, height, factory, null).getSections();
+            check(sections.length == 24 && sections[23].hasOnlyAir(), "ordinary sections filled");
+            sections[5] = new LevelChunkSection(factory.createForBlockStates(), new PalettedContainer<>(forest, biomes));
+            sections[5].setBlockState(1, 0, 2, Blocks.STONE.defaultBlockState());
+            set(ChunkAccess.class, wrapped, "sections", sections);
+            var field = ChunkAccess.class.getDeclaredField("sections");
+            field.setAccessible(true);
+            var imposter = new ImposterProtoChunk(wrapped);
+            var empty = (LevelChunkSection[]) field.get(imposter);
+            check(empty.length == 0 && field.get(new ImposterProtoChunk(wrapped)) == empty, "shared empty sections");
+            check(imposter.getSections() == sections && imposter.getSection(5) == sections[5], "wrapped sections");
+            var block = new BlockPos(1, 16, 2);
+            check(imposter.getBlockState(block) == wrapped.getBlockState(block)
+                && imposter.getBlockState(block).is(Blocks.STONE), "wrapped state");
+            check(imposter.getHighestFilledSectionIndex() == 5 && wrapped.getHighestFilledSectionIndex() == 5,
+                "highest filled section");
+            check(imposter.isYSpaceEmpty(-64, 15) && !imposter.isYSpaceEmpty(16, 31), "wrapped air scan");
+            check(imposter.getBiome(1, 16, 2) == forest, "wrapped biome");
+            PerfAccelConfig.applyConfig("vessel.profile", "vanilla_parity");
+            var vanilla = new ImposterProtoChunk(wrapped);
+            check(((LevelChunkSection[]) field.get(vanilla)).length == 24, "vanilla imposter sections");
+            var expected = vanilla.collectBiomesInPalette(new java.util.HashSet<>());
+            check(expected.equals(java.util.Set.of(plains))
+                && imposter.collectBiomesInPalette(new java.util.HashSet<>()).equals(expected),
+                "default biome scan after live disable");
+        }
     }
 
     private static final class Runner {
@@ -3597,14 +3837,22 @@ public final class Mc264WorldgenAdditionsTest {
                 WorldgenAccelState.worldgenAccel = true;
                 com.marrow.hostcore.PerfAccelConfig.resetFromSystemProperties();
                 check(WorldgenAccelState.isActive(), "active when enabled and Vessel not off");
+                check(WorldgenAccelState.isImposterSectionElisionEnabled()
+                    && WorldgenAccelState.isInternUniformEnabled(), "memory hooks active when enabled and Vessel not off");
                 com.marrow.hostcore.PerfAccelConfig.applyConfig("vessel.enabled", "false");
                 check(!WorldgenAccelState.isActive(), "bypassed when vessel.enabled=false");
+                check(!WorldgenAccelState.isImposterSectionElisionEnabled()
+                    && !WorldgenAccelState.isInternUniformEnabled(), "memory hooks bypassed when vessel.enabled=false");
                 com.marrow.hostcore.PerfAccelConfig.applyConfig("vessel.enabled", "true");
                 check(WorldgenAccelState.isActive(), "active when vessel.enabled=true");
                 com.marrow.hostcore.PerfAccelConfig.applyConfig("vessel.profile", "vanilla_parity");
                 check(!WorldgenAccelState.isActive(), "bypassed when vessel.profile=vanilla_parity");
+                check(!WorldgenAccelState.isImposterSectionElisionEnabled()
+                    && !WorldgenAccelState.isInternUniformEnabled(), "memory hooks bypassed when vessel.profile=vanilla_parity");
                 com.marrow.hostcore.PerfAccelConfig.applyConfig("vessel.profile", "off");
                 check(!WorldgenAccelState.isActive(), "bypassed when vessel.profile=off");
+                check(!WorldgenAccelState.isImposterSectionElisionEnabled()
+                    && !WorldgenAccelState.isInternUniformEnabled(), "memory hooks bypassed when vessel.profile=off");
                 com.marrow.hostcore.PerfAccelConfig.resetFromSystemProperties();
                 check(WorldgenAccelState.isActive(), "active after reset");
                 for (String prof : new String[] { "safe", "safe_mode", "balanced", "max", "low_memory", "full" }) {
