@@ -261,6 +261,9 @@ public final class RenderpearlTerrainAccel {
     /** Ablation flag: {@code light_layer_cache} (also disabled by {@code fast_compile} / {@code all}). */
     public static final boolean DISABLE_LIGHT_LAYER_CACHE =
         DISABLE_FAST_COMPILE || DISABLED.contains("light_layer_cache") || DISABLED.contains("all");
+    /** Ablation flag: {@code fast_visgraph} (also disabled by {@code fast_compile} / {@code all}). */
+    public static final boolean DISABLE_FAST_VISGRAPH =
+        DISABLE_FAST_COMPILE || DISABLED.contains("fast_visgraph") || DISABLED.contains("all");
     /** Ablation flag: {@code dirty_scan}. */
     public static final boolean DISABLE_DIRTY_SCAN = DISABLED.contains("dirty_scan");
     /** Ablation flag: {@code heap_size}. */
@@ -503,7 +506,16 @@ public final class RenderpearlTerrainAccel {
     private static final AtomicLong STAT_FUSED_AO_MISSES = new AtomicLong();
     private static final AtomicLong STAT_LIGHT_LAYER_HITS = new AtomicLong();
     private static final AtomicLong STAT_LIGHT_LAYER_FALLBACKS = new AtomicLong();
+    private static final AtomicLong STAT_VIS_FAST_OPEN = new AtomicLong();
+    private static final AtomicLong STAT_VIS_FAST_SOLID = new AtomicLong();
+    private static final AtomicLong STAT_VIS_FAST_BFS = new AtomicLong();
     private static final AtomicBoolean STATS_PRINTED = new AtomicBoolean();
+
+    // Lazy holder so RenderpearlTerrainAccel.<clinit> never touches Direction.<clinit>
+    // (which requires commons-lang3, absent on the slim 18-JAR CI compile/test classpath).
+    private static final class DirectionHolder {
+        static final Direction[] VALUES = Direction.values();
+    }
 
     static {
         try {
@@ -685,7 +697,7 @@ public final class RenderpearlTerrainAccel {
                 + "quads(total=%d,drawn=%d,bucketCulled=%d,%.1f%%,occCulled=%d,unassigned=%d,unbucketed=%d) cmds=%d groups=%d "
                 + "last(vis=%d,frustum=%d,fog=%d,occ=%d/%dq/%db,quads=%d,culled=%d/%.1f%%,unassigned=%d,cmds=%d,groups=%d) "
                 + "uploads(skip=%d,run=%d) dirtyScan(skip=%d,def=%d,full=%d) resort(skip=%d,run=%d) "
-                + "compile(sec=%d,fast=%d,emptySkip=%d,solidSkip=%d,buriedBlk=%d,buriedFld=%d,aoFast=%d/%d,fusedAo=%d/%d,lightLayer=%d/%d,fluidQuad=%d/%d/%d,fluidStill=%d,bucketed=%d,compactQuads=%d,clamped=%d,lightHit=%.1f%%) "
+                + "compile(sec=%d,fast=%d,emptySkip=%d,solidSkip=%d,buriedBlk=%d,buriedFld=%d,aoFast=%d/%d,fusedAo=%d/%d,lightLayer=%d/%d,fluidQuad=%d/%d/%d,fluidStill=%d,visFast=%d/%d/%d,bucketed=%d,compactQuads=%d,clamped=%d,lightHit=%.1f%%) "
                 + "heaps(v=%dMiB,i=%dMiB,stg=%dMiB) animSprites=%d disabled=%s",
             terrainRebuildEnabled, terrainDrawEnabled, TerrainShaderAccel.compactQuadActive,
             TerrainShaderAccel.terrainMvpActive,
@@ -713,6 +725,7 @@ public final class RenderpearlTerrainAccel {
             STAT_LIGHT_LAYER_HITS.get(), STAT_LIGHT_LAYER_FALLBACKS.get(),
             STAT_FLUID_QUAD_HITS.get(), STAT_FLUID_QUAD_MISSES.get(), STAT_FLUID_QUAD_OVERFLOW.get(),
             STAT_FLUID_STILL_FAST.get(),
+            STAT_VIS_FAST_OPEN.get(), STAT_VIS_FAST_SOLID.get(), STAT_VIS_FAST_BFS.get(),
             STAT_LAYERS_BUCKETED.get(),
             STAT_COMPACT_QUADS_WRITTEN.get(), STAT_COMPACT_QUADS_CLAMPED.get(), lightHitPct,
             statLastVertexHeapBytes >>> 20, statLastIndexHeapBytes >>> 20, statLastStagingBytes >>> 20,
@@ -3201,7 +3214,16 @@ public final class RenderpearlTerrainAccel {
             }
 
             SectionCompiler.Results results = new SectionCompiler.Results();
-            VisGraph visGraph = new VisGraph();
+            boolean fastVis = !DISABLE_FAST_VISGRAPH;
+            VisGraph visGraph = fastVis ? null : new VisGraph();
+            long[] visOpaque = null;
+            if (fastVis) {
+                visOpaque = ctx.visOpaqueBits;
+                if (ctx.visOpaqueDirty) {
+                    Arrays.fill(visOpaque, 0L);
+                    ctx.visOpaqueDirty = false;
+                }
+            }
             Map<?, ?> beMap = (Map<?, ?>) sca.marrow$blockEntities();
             boolean hasAnyBlockEntities = beMap != null && !beMap.isEmpty();
 
@@ -3233,32 +3255,38 @@ public final class RenderpearlTerrainAccel {
                 flc.anchorForSection(region, originX - 2, originY - 2, originZ - 2);
             }
 
+            int solidCount;
             if (rbc != null) {
                 if (rbc.centerMode == RegionBlockCache.MODE_PALETTE) {
-                    compileSectionLoopPalette(
+                    solidCount = compileSectionLoopPalette(
                         ctx, cutoutLeaves, blockModelSet, fluidModelSet, modelBlockRenderer, fluidRenderer,
-                        region, centerCopy, rbc, flc, results, visGraph, outputs, cursor, scratchPos,
+                        region, centerCopy, rbc, flc, results, visGraph, visOpaque, outputs, cursor, scratchPos,
                         occCounts, originX, originY, originZ, hasAnyBlockEntities
                     );
                 } else {
-                    compileSectionLoopCachedFallback(
+                    solidCount = compileSectionLoopCachedFallback(
                         ctx, cutoutLeaves, blockModelSet, fluidModelSet, modelBlockRenderer, fluidRenderer,
-                        region, centerCopy, rbc, flc, results, visGraph, outputs, cursor, scratchPos,
+                        region, centerCopy, rbc, flc, results, visGraph, visOpaque, outputs, cursor, scratchPos,
                         occCounts, originX, originY, originZ, hasAnyBlockEntities
                     );
                 }
             } else {
-                compileSectionLoopDirect(
+                solidCount = compileSectionLoopDirect(
                     ctx, cutoutLeaves, blockModelSet, fluidModelSet, modelBlockRenderer, fluidRenderer,
-                    region, centerCopy, centerStates, uniformState, results, visGraph, outputs, cursor,
+                    region, centerCopy, centerStates, uniformState, results, visGraph, visOpaque, outputs, cursor,
                     occCounts, originX, originY, originZ, hasAnyBlockEntities
                 );
+            }
+            if (fastVis && solidCount > 0) {
+                ctx.visOpaqueDirty = true;
             }
 
             finishSectionLayers(results, outputs, pack, vertexSorting);
             BlockModelLighter.clearCache();
             lightCacheEnabled = false;
-            results.visibilitySet = visGraph.resolve();
+            results.visibilitySet = fastVis
+                ? resolveVisibilitySetFast(ctx, visOpaque, solidCount)
+                : visGraph.resolve();
             onSectionCompileEnd(results);
             compiledCleanly = true;
             return results;
@@ -3294,6 +3322,7 @@ public final class RenderpearlTerrainAccel {
                 ctx.active = false;
                 ctx.lastFluid = null;
                 ctx.finishedResults = null;
+                ctx.visOpaqueDirty = true;
             }
             if (pushedNestedCtx) {
                 TL_COMPILE.set(outerCtx);
@@ -3386,7 +3415,7 @@ public final class RenderpearlTerrainAccel {
         }
     }
 
-    private static void compileSectionLoopPalette(
+    private static int compileSectionLoopPalette(
         CompileContext ctx,
         boolean cutoutLeaves,
         BlockStateModelSet blockModelSet,
@@ -3399,6 +3428,7 @@ public final class RenderpearlTerrainAccel {
         FastLightCache flc,
         SectionCompiler.Results results,
         VisGraph visGraph,
+        long[] visOpaque,
         CompileOutputs outputs,
         BlockPos.MutableBlockPos cursor,
         BlockPos.MutableBlockPos scratchPos,
@@ -3413,6 +3443,7 @@ public final class RenderpearlTerrainAccel {
         byte[] pFlags = rbc.palFlags;
         ModelEntry[] pModels = rbc.palModels;
         int localBuriedBlk = 0;
+        int solidCount = 0;
         BlockState curState = null;
         try {
             // Exact vanilla BlockPos.betweenClosed iteration order: X fastest, then Y, then Z.
@@ -3442,7 +3473,12 @@ public final class RenderpearlTerrainAccel {
                                 int col = ((z >>> 2) << 2) | (x >>> 2);
                                 occCounts[(col << 4) | y]++;
                             }
-                            visGraph.setOpaque(cursor);
+                            if (visOpaque != null) {
+                                visOpaque[cIdx >>> 6] |= 1L << cIdx;
+                                solidCount++;
+                            } else {
+                                visGraph.setOpaque(cursor);
+                            }
                         }
                         if (hasAnyBlockEntities && (pf & RegionBlockCache.PAL_FLAG_BE) != 0) {
                             addBlockEntityIfPresent(results, centerCopy, cursor);
@@ -3497,9 +3533,10 @@ public final class RenderpearlTerrainAccel {
         if (STATS_ENABLED && localBuriedBlk != 0) {
             STAT_BURIED_BLOCKS_SKIPPED.addAndGet(localBuriedBlk);
         }
+        return solidCount;
     }
 
-    private static void compileSectionLoopCachedFallback(
+    private static int compileSectionLoopCachedFallback(
         CompileContext ctx,
         boolean cutoutLeaves,
         BlockStateModelSet blockModelSet,
@@ -3512,6 +3549,7 @@ public final class RenderpearlTerrainAccel {
         FastLightCache flc,
         SectionCompiler.Results results,
         VisGraph visGraph,
+        long[] visOpaque,
         CompileOutputs outputs,
         BlockPos.MutableBlockPos cursor,
         BlockPos.MutableBlockPos scratchPos,
@@ -3522,14 +3560,17 @@ public final class RenderpearlTerrainAccel {
         boolean skipBuried = !DISABLE_MODEL_CULL_SKIP;
         boolean fastFluid = !DISABLE_FLUID_FAST;
         int localBuriedBlk = 0;
+        int solidCount = 0;
         BlockState curState = null;
         try {
             for (int z = 0; z < 16; z++) {
                 int wz = originZ + z;
                 int zOff = (z + 2) * 20;
+                int vzOff = z << 4;
                 for (int y = 0; y < 16; y++) {
                     int wy = originY + y;
                     int yzBase = (y + 2) * 400 + zOff + 2;
+                    int visYZ = (y << 8) | vzOff;
                     for (int x = 0; x < 16; x++) {
                         int idx = yzBase + x;
                         BlockState state = rbc.getCenterFallback(x, y, z, idx);
@@ -3545,7 +3586,13 @@ public final class RenderpearlTerrainAccel {
                                 int col = ((z >>> 2) << 2) | (x >>> 2);
                                 occCounts[(col << 4) | y]++;
                             }
-                            visGraph.setOpaque(cursor);
+                            if (visOpaque != null) {
+                                int visIdx = visYZ | x;
+                                visOpaque[visIdx >>> 6] |= 1L << visIdx;
+                                solidCount++;
+                            } else {
+                                visGraph.setOpaque(cursor);
+                            }
                         }
                         if (hasAnyBlockEntities && state.hasBlockEntity()) {
                             addBlockEntityIfPresent(results, centerCopy, cursor);
@@ -3584,9 +3631,10 @@ public final class RenderpearlTerrainAccel {
         if (STATS_ENABLED && localBuriedBlk != 0) {
             STAT_BURIED_BLOCKS_SKIPPED.addAndGet(localBuriedBlk);
         }
+        return solidCount;
     }
 
-    private static void compileSectionLoopDirect(
+    private static int compileSectionLoopDirect(
         CompileContext ctx,
         boolean cutoutLeaves,
         BlockStateModelSet blockModelSet,
@@ -3599,18 +3647,22 @@ public final class RenderpearlTerrainAccel {
         BlockState uniformState,
         SectionCompiler.Results results,
         VisGraph visGraph,
+        long[] visOpaque,
         CompileOutputs outputs,
         BlockPos.MutableBlockPos cursor,
         byte[] occCounts,
         int originX, int originY, int originZ,
         boolean hasAnyBlockEntities
     ) {
+        int solidCount = 0;
         BlockState curState = null;
         try {
             for (int z = 0; z < 16; z++) {
                 int wz = originZ + z;
+                int vzOff = z << 4;
                 for (int y = 0; y < 16; y++) {
                     int wy = originY + y;
+                    int visYZ = (y << 8) | vzOff;
                     for (int x = 0; x < 16; x++) {
                         BlockState state = uniformState != null ? uniformState : centerStates.get(x, y, z);
                         if (state.isAir()) {
@@ -3625,7 +3677,13 @@ public final class RenderpearlTerrainAccel {
                                 int col = ((z >>> 2) << 2) | (x >>> 2);
                                 occCounts[(col << 4) | y]++;
                             }
-                            visGraph.setOpaque(cursor);
+                            if (visOpaque != null) {
+                                int visIdx = visYZ | x;
+                                visOpaque[visIdx >>> 6] |= 1L << visIdx;
+                                solidCount++;
+                            } else {
+                                visGraph.setOpaque(cursor);
+                            }
                         }
                         if (hasAnyBlockEntities && state.hasBlockEntity()) {
                             addBlockEntityIfPresent(results, centerCopy, cursor);
@@ -3654,6 +3712,69 @@ public final class RenderpearlTerrainAccel {
             }
         } catch (Throwable t) {
             rethrowTesselateCrash(t, region, cursor, curState);
+        }
+        return solidCount;
+    }
+
+    /**
+     * Resolves a {@link VisibilitySet} directly from {@code opaqueBits} (indexed by
+     * {@code (y << 8) | (z << 4) | x}) without allocating {@link VisGraph}, {@code BitSet(4096)},
+     * {@code EnumSet}, or {@code IntArrayFIFOQueue}. Mutates {@code opaqueBits} during BFS.
+     */
+    static VisibilitySet resolveVisibilitySetFast(
+        CompileContext ctx,
+        long[] opaqueBits,
+        int solidCount
+    ) {
+        if (solidCount < 256) {
+            if (STATS_ENABLED) {
+                STAT_VIS_FAST_OPEN.incrementAndGet();
+            }
+            VisibilitySet vis = new VisibilitySet();
+            vis.setAll(true);
+            return vis;
+        }
+        if (solidCount >= 4096) {
+            if (STATS_ENABLED) {
+                STAT_VIS_FAST_SOLID.incrementAndGet();
+            }
+            return new VisibilitySet();
+        }
+        int[] queue = ctx.visQueue;
+        if (queue == null) {
+            queue = new int[4096];
+            ctx.visQueue = queue;
+        }
+        if (STATS_ENABLED) {
+            STAT_VIS_FAST_BFS.incrementAndGet();
+        }
+        long visBits = ClientArrivalAccel.computeVisibilityBitsFromOpaque(opaqueBits, solidCount, queue);
+        VisibilitySet vis = new VisibilitySet();
+        applyVisibilityBits(vis, visBits);
+        return vis;
+    }
+
+    /** Populates {@code vis} from a symmetric 36-bit visibility matrix. */
+    static void applyVisibilityBits(VisibilitySet vis, long visBits) {
+        if (visBits == ClientArrivalAccel.ALL_VIS_BITS) {
+            vis.setAll(true);
+            return;
+        }
+        if (visBits == 0L) {
+            return;
+        }
+        Direction[] dirs = DirectionHolder.VALUES;
+        for (int d1 = 0; d1 < 6; d1++) {
+            int row = (int) ((visBits >>> (d1 * 6 + d1)) & (0x3FL >>> d1));
+            if (row == 0) {
+                continue;
+            }
+            Direction dir1 = dirs[d1];
+            while (row != 0) {
+                int off = Integer.numberOfTrailingZeros(row);
+                vis.set(dir1, dirs[d1 + off], true);
+                row &= row - 1;
+            }
         }
     }
 
@@ -6362,6 +6483,9 @@ public final class RenderpearlTerrainAccel {
         final Reference2IntOpenHashMap<BakedQuad> quadShapeCache = new Reference2IntOpenHashMap<>(256);
         final FluidQuadCache fluidQuadCache = new FluidQuadCache();
         BakedQuad canonicalFluidQuad;
+        final long[] visOpaqueBits = new long[64];
+        boolean visOpaqueDirty;
+        int[] visQueue;
 
         {
             quadShapeCache.defaultReturnValue(-1);

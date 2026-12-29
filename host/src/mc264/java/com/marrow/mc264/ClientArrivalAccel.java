@@ -94,6 +94,7 @@ public final class ClientArrivalAccel {
     static final int DIR_EAST = 5;
 
     private static final int[] EDGE_INDICES = buildEdgeIndices();
+    private static final long[] FACE_MASK_TO_VIS_BITS = buildFaceMaskToVisBits();
     private static final ThreadLocal<VisScratch> TL_VIS = ThreadLocal.withInitial(VisScratch::new);
 
     // Render-thread scratch for camera priority snapshots.
@@ -154,6 +155,26 @@ public final class ClientArrivalAccel {
             }
         }
         return indices;
+    }
+
+    private static long[] buildFaceMaskToVisBits() {
+        long[] table = new long[64];
+        for (int mask = 1; mask < 64; mask++) {
+            long bits = 0L;
+            for (int d1 = 0; d1 < 6; d1++) {
+                if ((mask & (1 << d1)) == 0) {
+                    continue;
+                }
+                int row = d1 * 6;
+                for (int d2 = 0; d2 < 6; d2++) {
+                    if ((mask & (1 << d2)) != 0) {
+                        bits |= 1L << (row + d2);
+                    }
+                }
+            }
+            table[mask] = bits;
+        }
+        return table;
     }
 
     /** Resets cached camera priority state and invalidates pre-vis entries on level reset. */
@@ -489,7 +510,7 @@ public final class ClientArrivalAccel {
         for (int e = 0; e < edges.length; e++) {
             int start = edges[e];
             int wordIdx = start >>> 6;
-            long bit = 1L << (start & 63);
+            long bit = 1L << start;
             if ((opaqueBits[wordIdx] & bit) != 0L) {
                 continue;
             }
@@ -503,35 +524,36 @@ public final class ClientArrivalAccel {
                 int x = cur & 15;
                 int z = (cur >>> 4) & 15;
                 int y = cur >>> 8;
+                int curW = cur >>> 6;
+                long curBit = 1L << cur;
 
+                long w = opaqueBits[curW];
                 if (x == 0) {
                     faceMask |= 1 << DIR_WEST;
                 } else {
-                    int n = cur - 1;
-                    int nw = n >>> 6;
-                    long nb = 1L << (n & 63);
-                    if ((opaqueBits[nw] & nb) == 0L) {
-                        opaqueBits[nw] |= nb;
-                        queue[tail++] = n;
+                    long nb = curBit >>> 1;
+                    if ((w & nb) == 0L) {
+                        w |= nb;
+                        queue[tail++] = cur - 1;
                     }
                 }
                 if (x == 15) {
                     faceMask |= 1 << DIR_EAST;
                 } else {
-                    int n = cur + 1;
-                    int nw = n >>> 6;
-                    long nb = 1L << (n & 63);
-                    if ((opaqueBits[nw] & nb) == 0L) {
-                        opaqueBits[nw] |= nb;
-                        queue[tail++] = n;
+                    long nb = curBit << 1;
+                    if ((w & nb) == 0L) {
+                        w |= nb;
+                        queue[tail++] = cur + 1;
                     }
                 }
+                opaqueBits[curW] = w;
+
                 if (z == 0) {
                     faceMask |= 1 << DIR_NORTH;
                 } else {
                     int n = cur - 16;
                     int nw = n >>> 6;
-                    long nb = 1L << (n & 63);
+                    long nb = 1L << n;
                     if ((opaqueBits[nw] & nb) == 0L) {
                         opaqueBits[nw] |= nb;
                         queue[tail++] = n;
@@ -542,7 +564,7 @@ public final class ClientArrivalAccel {
                 } else {
                     int n = cur + 16;
                     int nw = n >>> 6;
-                    long nb = 1L << (n & 63);
+                    long nb = 1L << n;
                     if ((opaqueBits[nw] & nb) == 0L) {
                         opaqueBits[nw] |= nb;
                         queue[tail++] = n;
@@ -551,41 +573,28 @@ public final class ClientArrivalAccel {
                 if (y == 0) {
                     faceMask |= 1 << DIR_DOWN;
                 } else {
-                    int n = cur - 256;
-                    int nw = n >>> 6;
-                    long nb = 1L << (n & 63);
-                    if ((opaqueBits[nw] & nb) == 0L) {
-                        opaqueBits[nw] |= nb;
-                        queue[tail++] = n;
+                    int nw = curW - 4;
+                    if ((opaqueBits[nw] & curBit) == 0L) {
+                        opaqueBits[nw] |= curBit;
+                        queue[tail++] = cur - 256;
                     }
                 }
                 if (y == 15) {
                     faceMask |= 1 << DIR_UP;
                 } else {
-                    int n = cur + 256;
-                    int nw = n >>> 6;
-                    long nb = 1L << (n & 63);
-                    if ((opaqueBits[nw] & nb) == 0L) {
-                        opaqueBits[nw] |= nb;
-                        queue[tail++] = n;
+                    int nw = curW + 4;
+                    if ((opaqueBits[nw] & curBit) == 0L) {
+                        opaqueBits[nw] |= curBit;
+                        queue[tail++] = cur + 256;
                     }
                 }
-            }
-            if (faceMask != 0) {
-                for (int d1 = 0; d1 < 6; d1++) {
-                    if ((faceMask & (1 << d1)) == 0) {
-                        continue;
-                    }
-                    int row = d1 * 6;
-                    for (int d2 = 0; d2 < 6; d2++) {
-                        if ((faceMask & (1 << d2)) != 0) {
-                            visBits |= (1L << (row + d2));
-                        }
-                    }
-                }
-                if (visBits == ALL_VIS_BITS) {
+                if (faceMask == 0x3F) {
                     return ALL_VIS_BITS;
                 }
+            }
+            visBits |= FACE_MASK_TO_VIS_BITS[faceMask];
+            if (visBits == ALL_VIS_BITS) {
+                return ALL_VIS_BITS;
             }
         }
         return visBits;
