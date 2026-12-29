@@ -207,6 +207,7 @@ public final class HostCoreIntegrationTest {
         props.setProperty("marrow.accel.features", "true");
         props.setProperty("marrow.accel.features.parallel", "true");
         props.setProperty("marrow.accel.net_sync", "true");
+        props.setProperty("marrow.accel.sim_blocks", "true");
         props.setProperty("marrow.vessel.lazy_dfu", "true");
         props.setProperty("marrow.agent", "true");
         props.setProperty("marrow.agent.port", "3870");
@@ -246,6 +247,8 @@ public final class HostCoreIntegrationTest {
         check(!errText.contains("marrow.accel.features.parallel"), "marrow.accel.features.parallel does not warn IGNORED_PROPERTY");
         check(!backend.configs.containsKey("accel.net_sync"), "marrow.accel.net_sync stays host-only");
         check(!errText.contains("marrow.accel.net_sync"), "marrow.accel.net_sync does not warn IGNORED_PROPERTY");
+        check(!backend.configs.containsKey("accel.sim_blocks"), "marrow.accel.sim_blocks stays host-only");
+        check(!errText.contains("marrow.accel.sim_blocks"), "marrow.accel.sim_blocks does not warn IGNORED_PROPERTY");
         checkEq("0", backend.configs.get("bloodstream.pack"), "bloodstream.pack");
         checkEq("true", backend.configs.get("vessel.lazy_dfu"), "vessel.lazy_dfu");
         checkEq("true", backend.configs.get("agent"), "agent");
