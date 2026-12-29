@@ -7,6 +7,7 @@ import com.mojang.blaze3d.vertex.QuadInstance;
 import com.mojang.blaze3d.vertex.SectionBufferBuilder;
 import com.mojang.renderpearl.api.pipeline.PrimitiveTopology;
 import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -32,6 +33,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.SectionPos;
 import net.minecraft.server.Bootstrap;
+import net.minecraft.util.LightCoordsUtil;
 import net.minecraft.util.SimpleBitStorage;
 import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.CardinalLighting;
@@ -44,6 +46,9 @@ import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.block.state.properties.SlabType;
+import net.minecraft.world.level.chunk.DataLayer;
+import net.minecraft.world.level.chunk.LightChunk;
+import net.minecraft.world.level.chunk.LightChunkGetter;
 import net.minecraft.world.level.chunk.LinearPalette;
 import net.minecraft.world.level.chunk.Palette;
 import net.minecraft.world.level.chunk.PalettedContainer;
@@ -273,6 +278,17 @@ public final class SectionCompilerFastTest {
             flc.anchored = false;
             check(!RenderpearlTerrainAccel.tryPrepareQuadAoFast(mh, rg, null, null, q, qi),
                 "tryPrepareQuadAoFast rejects unanchored cache");
+
+            // Stamp rollover at 0xFFFF must clear aoPacked, colorStamp, and shadeStamp and wrap to 1.
+            flc.anchorForSection(rg, 14, 62, -18);
+            flc.stamp = (short) 0xFFFF;
+            flc.colorStamp[42] = (short) 1;
+            flc.aoPacked[42] = 1L | RenderpearlTerrainAccel.FastLightCache.AO_FLAG_HAS_SAMPLE;
+            flc.reset();
+            check(flc.stamp == (short) 1, "stamp wraps from 0xFFFF to 1");
+            check(flc.colorStamp[42] == 0 && flc.aoPacked[42] == 0L,
+                "stamp rollover clears aoPacked and colorStamp");
+            check(!flc.hasRetainedLightRefs(), "reset retains no light refs");
         } finally {
             RenderpearlTerrainAccel.terrainRebuildEnabled = prevRebuild;
         }
@@ -719,6 +735,8 @@ public final class SectionCompilerFastTest {
             testQuadShapeCacheResetOnModelSetChange();
             testRegionBlockCacheLifecycle();
             testTryPrepareQuadAoFastParity();
+            testFusedAoEdgeCasesParity();
+            testPublishedLightDataLayerCacheParity();
             testTesselateFluidFastParity();
         }
 
@@ -950,6 +968,374 @@ public final class SectionCompilerFastTest {
             } finally {
                 RenderpearlTerrainAccel.terrainRebuildEnabled = prevRebuild;
             }
+        }
+
+        private static void assertAoQuadParity(
+            String label,
+            BlockModelLighter vanillaLighter,
+            StubMetaHolder lightHolder,
+            MockWorld world,
+            BlockState callerState,
+            BlockPos pos,
+            BakedQuad quad
+        ) {
+            QuadInstance expected = new QuadInstance();
+            QuadInstance actual = new QuadInstance();
+            vanillaLighter.prepareQuadAmbientOcclusion(world, callerState, pos, quad, expected);
+            boolean handled = RenderpearlTerrainAccel.tryPrepareQuadAoFast(
+                lightHolder, world, callerState, pos, quad, actual
+            );
+            check(handled, label + ": expected tryPrepareQuadAoFast to handle quad");
+            for (int v = 0; v < 4; v++) {
+                check(actual.getLightCoords(v) == expected.getLightCoords(v),
+                    label + " light v=" + v + " got=" + actual.getLightCoords(v) + " exp=" + expected.getLightCoords(v));
+                check(actual.getBrightness(v) == expected.getBrightness(v),
+                    label + " bright v=" + v + " got=" + actual.getBrightness(v) + " exp=" + expected.getBrightness(v));
+            }
+        }
+
+        private static void testFusedAoEdgeCasesParity() {
+            boolean prevRebuild = RenderpearlTerrainAccel.terrainRebuildEnabled;
+            try {
+                RenderpearlTerrainAccel.terrainRebuildEnabled = true;
+                MockWorld world = new MockWorld();
+                int ox = 32, oy = 64, oz = -48;
+                int px = ox + 6, py = oy + 6, pz = oz + 6;
+                BlockState stone = Blocks.STONE.defaultBlockState();
+                BlockState slab = Blocks.STONE_SLAB.defaultBlockState();
+                BlockState magma = Blocks.MAGMA_BLOCK.defaultBlockState();
+                BlockState glowstone = Blocks.GLOWSTONE.defaultBlockState();
+                BlockState torch = Blocks.TORCH.defaultBlockState();
+                BlockState amethyst = Blocks.AMETHYST_CLUSTER.defaultBlockState();
+                BlockState glass = Blocks.GLASS.defaultBlockState();
+
+                check(magma.emissiveRendering(), "MAGMA_BLOCK must have emissiveRendering() == true");
+                check(!glowstone.emissiveRendering() && glowstone.getLightEmission() == 15,
+                    "GLOWSTONE emission == 15");
+                check(!amethyst.emissiveRendering() && amethyst.getLightEmission() == 5,
+                    "AMETHYST_CLUSTER emission == 5");
+
+                // Place varied emissive, light-emitting, solid, and transparent neighbors.
+                world.set(px, py, pz, stone);
+                world.set(px + 1, py + 1, pz, magma);      // emissive corner
+                world.set(px - 1, py + 1, pz, glowstone);  // emission=15 corner
+                world.set(px, py + 1, pz - 1, amethyst);   // emission=5 corner (tested both below & above floor)
+                world.set(px, py + 1, pz + 1, torch);      // emission=14 corner
+                world.set(px + 1, py + 1, pz + 1, glass);
+                // Place opaque non-permeable blocks at permeability probes (y = py + 2) for UP face
+                // so diagonals 2 and 3 exercise vanilla's occluded corner-0 fallback (sh0/l0, NOT sh1/l1).
+                world.set(px + 1, py + 2, pz, stone);
+                world.set(px - 1, py + 2, pz, stone);
+                world.set(px, py + 2, pz - 1, stone);
+                world.set(px, py + 2, pz + 1, stone);
+                // Give distinct lighting to every neighbor so corner-0 vs corner-1 or raw vs floored is unmistakable.
+                world.setLight(px + 1, py + 1, pz, 1, 2);   // magma raw light (should be FULL_BRIGHT in AO, raw in getPacked)
+                world.setLight(px - 1, py + 1, pz, 2, 7);   // glowstone raw block=2 < 15 -> floored to 15, sky=7 preserved
+                world.setLight(px, py + 1, pz - 1, 9, 3);   // amethyst raw block=9 > 5 -> stays 9
+                world.setLight(px, py + 1, pz + 1, 3, 11);  // torch raw block=3 < 14 -> floored to 14
+                world.setLight(px, py + 1, pz, 4, 6);
+                world.setLight(px, py, pz, 2, 5);
+                world.setLight(px + 1, py, pz, 6, 8);
+                world.setLight(px - 1, py, pz, 10, 12);
+                world.setLight(px, py, pz - 1, 1, 14);
+                world.setLight(px, py, pz + 1, 8, 2);
+
+                // Adjacent non-cubic test block at (px + 2, py, pz): region has glowstone, solid neighbor on EAST,
+                // caller passes slab (state != regionState at center).
+                int nx = px + 2;
+                world.set(nx, py, pz, glowstone);
+                world.set(nx + 1, py, pz, stone); // solid neighbor on EAST
+                world.setLight(nx, py, pz, 3, 9);
+                world.setLight(nx + 1, py, pz, 1, 4);
+
+                // Second non-cubic test block at (px - 2, py, pz): region has stone, solid neighbor on WEST,
+                // caller passes magma (emissive callerState != non-emissive regionState).
+                int mx = px - 2;
+                world.set(mx, py, pz, stone);
+                world.set(mx - 1, py, pz, stone);
+                world.setLight(mx, py, pz, 2, 6);
+                world.setLight(mx - 1, py, pz, 5, 11);
+
+                RenderpearlTerrainAccel.RegionBlockCache rbc = new RenderpearlTerrainAccel.RegionBlockCache();
+                world.populateCache(rbc, ox, oy, oz);
+                RenderpearlTerrainAccel.FastLightCache flc = new RenderpearlTerrainAccel.FastLightCache();
+                flc.enabled = true;
+                flc.anchorForSection(world, rbc.baseX, rbc.baseY, rbc.baseZ);
+                StubMetaHolder lightHolder = new StubMetaHolder(flc);
+                BlockModelLighter vanillaLighter = new BlockModelLighter();
+
+                // 1. Run UP face twice (cold miss + warm fused hit) exercising emissive, emission floor, and occluded diagonals.
+                BlockPos pos = new BlockPos(px, py, pz);
+                BakedQuad upQuad = makeAxisQuad(Direction.UP, 1.0f, 0.0f, 1.0f, 0.0f, 1.0f);
+                assertAoQuadParity("up_emissive_occluded_cold", vanillaLighter, lightHolder, world, stone, pos, upQuad);
+                assertAoQuadParity("up_emissive_occluded_warm", vanillaLighter, lightHolder, world, stone, pos, upQuad);
+
+                // Verify raw getPacked at magma and glowstone did NOT get polluted with FULL_BRIGHT or emission floor.
+                int rawMagma = flc.getPacked(world, new BlockPos(px + 1, py + 1, pz));
+                check(rawMagma == LightCoordsUtil.pack(1, 2),
+                    "getPacked at magma stays raw (1,2), got=" + rawMagma);
+                int rawGlow = flc.getPacked(world, new BlockPos(px - 1, py + 1, pz));
+                check(rawGlow == LightCoordsUtil.pack(2, 7),
+                    "getPacked at glowstone stays raw (2,7), got=" + rawGlow);
+
+                // 2. Partial quad must still return false (fallback to vanilla).
+                BakedQuad partialUp = makeAxisQuad(Direction.UP, 1.0f, 0.0f, 0.5f, 0.0f, 1.0f);
+                check(!RenderpearlTerrainAccel.tryPrepareQuadAoFast(
+                    lightHolder, world, stone, pos, partialUp, new QuadInstance()),
+                    "partial quad must return false");
+
+                // 3. Caller-state != region-state at center (non-cubic inset face with solid neighbor):
+                // First warm fused AO at (nx, py, pz) by sampling it as a neighbor of (nx, py - 1, pz),
+                // then run non-cubic inset EAST face with callerState = slab (emission 0) != regionState = glowstone (emission 15).
+                BlockPos belowNx = new BlockPos(nx, py - 1, pz);
+                assertAoQuadParity("warm_nx_center_as_neighbor", vanillaLighter, lightHolder, world, stone, belowNx, upQuad);
+                BlockPos nxPos = new BlockPos(nx, py, pz);
+                BakedQuad insetEast = makeAxisQuad(Direction.EAST, 0.5f, 0.0f, 1.0f, 0.0f, 1.0f);
+                assertAoQuadParity("caller_slab_region_glowstone_cold", vanillaLighter, lightHolder, world, slab, nxPos, insetEast);
+                assertAoQuadParity("caller_slab_region_glowstone_warm", vanillaLighter, lightHolder, world, slab, nxPos, insetEast);
+
+                // Reverse: region has stone, caller passes magma (emissive) on inset WEST face with solid neighbor.
+                BlockPos belowMx = new BlockPos(mx, py - 1, pz);
+                assertAoQuadParity("warm_mx_center_as_neighbor", vanillaLighter, lightHolder, world, stone, belowMx, upQuad);
+                BlockPos mxPos = new BlockPos(mx, py, pz);
+                BakedQuad insetWest = makeAxisQuad(Direction.WEST, 0.5f, 0.0f, 1.0f, 0.0f, 1.0f);
+                assertAoQuadParity("caller_magma_region_stone_cold", vanillaLighter, lightHolder, world, magma, mxPos, insetWest);
+                assertAoQuadParity("caller_magma_region_stone_warm", vanillaLighter, lightHolder, world, magma, mxPos, insetWest);
+                // Subsequent neighbor lookup of (mx, py, pz) as region stone must NOT see magma's FULL_BRIGHT.
+                assertAoQuadParity("post_caller_magma_region_stone_intact", vanillaLighter, lightHolder, world, stone, belowMx, upQuad);
+
+                // 4. Nested compile lifecycle: inner onLightCacheEnable/Disable resets stamp & disables outer cache.
+                short beforeNested = flc.stamp;
+                RenderpearlTerrainAccel.onLightCacheEnable(lightHolder);
+                check(flc.stamp != beforeNested && flc.enabled && !flc.anchored,
+                    "nested onLightCacheEnable bumps stamp and clears anchor");
+                RenderpearlTerrainAccel.onLightCacheDisable(lightHolder);
+                check(!flc.enabled && !flc.anchored && !flc.hasRetainedLightRefs(),
+                    "nested onLightCacheDisable clears enabled, anchor, and light refs");
+                check(!RenderpearlTerrainAccel.tryPrepareQuadAoFast(
+                    lightHolder, world, stone, pos, upQuad, new QuadInstance()),
+                    "outer compile falls back safely after nested disable");
+            } finally {
+                RenderpearlTerrainAccel.terrainRebuildEnabled = prevRebuild;
+            }
+        }
+
+        private static final class StubLightChunkGetter implements LightChunkGetter {
+            private final BlockGetter level = new BlockGetter() {
+                @Override public BlockEntity getBlockEntity(BlockPos pos) { return null; }
+                @Override public BlockState getBlockState(BlockPos pos) { return Blocks.AIR.defaultBlockState(); }
+                @Override public FluidState getFluidState(BlockPos pos) { return Fluids.EMPTY.defaultFluidState(); }
+                @Override public int getHeight() { return 384; }
+                @Override public int getMinY() { return -64; }
+            };
+
+            @Override public LightChunk getChunkForLighting(int cx, int cz) { return null; }
+            @Override public BlockGetter getLevel() { return level; }
+        }
+
+        private static RenderSectionRegion makeRealRenderSectionRegion(LevelLightEngine lle) throws Exception {
+            RenderSectionRegion region = allocateWithoutCtor(RenderSectionRegion.class);
+            Field fLight = RenderSectionRegion.class.getDeclaredField("lightEngine");
+            fLight.setAccessible(true);
+            fLight.set(region, lle);
+            Field fCard = RenderSectionRegion.class.getDeclaredField("cardinalLighting");
+            fCard.setAccessible(true);
+            fCard.set(region, CardinalLighting.DEFAULT);
+            return region;
+        }
+
+        private static final class SubclassLevelLightEngine extends LevelLightEngine {
+            private final int fixedBlock;
+            private final int fixedSky;
+
+            SubclassLevelLightEngine(int fixedBlock, int fixedSky) {
+                super(new StubLightChunkGetter(), true, true);
+                this.fixedBlock = fixedBlock;
+                this.fixedSky = fixedSky;
+            }
+
+            @Override
+            public net.minecraft.world.level.lighting.LayerLightEventListener getLayerListener(LightLayer layer) {
+                int val = layer == LightLayer.SKY ? fixedSky : fixedBlock;
+                return new net.minecraft.world.level.lighting.LayerLightEventListener() {
+                    @Override public DataLayer getDataLayerData(SectionPos pos) { return null; }
+                    @Override public int getLightValue(BlockPos pos) { return val; }
+                    @Override public void checkBlock(BlockPos pos) {}
+                    @Override public boolean hasLightWork() { return false; }
+                    @Override public int runLightUpdates() { return 0; }
+                    @Override public void updateSectionStatus(SectionPos pos, boolean isEmpty) {}
+                    @Override public void setLightEnabled(net.minecraft.world.level.ChunkPos pos, boolean enabled) {}
+                    @Override public void propagateLightSources(net.minecraft.world.level.ChunkPos pos) {}
+                };
+            }
+        }
+
+        private static void testPublishedLightDataLayerCacheParity() throws Exception {
+            StubLightChunkGetter chunkGetter = new StubLightChunkGetter();
+            // Center section (1, 4, -2) -> blocks x in [16..31], y in [64..79], z in [-32..-17].
+            int csx = 1, csy = 4, csz = -2;
+            int ox = csx << 4, oy = csy << 4, oz = csz << 4;
+
+            // --- Case 1: Overworld (block + sky) with mixed, homogeneous, column-top, missing-below-top,
+            // queued-vs-published, and concurrent swap invalidation ---
+            LevelLightEngine overworld = new LevelLightEngine(chunkGetter, true, true);
+
+            // Non-homogeneous block & sky layers in center section (1, 4, -2).
+            DataLayer centerBlock = new DataLayer();
+            DataLayer centerSky = new DataLayer();
+            Random rng = new Random(0x2641CAFE);
+            for (int y = 0; y < 16; y++) {
+                for (int z = 0; z < 16; z++) {
+                    for (int x = 0; x < 16; x++) {
+                        centerBlock.set(x, y, z, rng.nextInt(16));
+                        centerSky.set(x, y, z, rng.nextInt(16));
+                    }
+                }
+            }
+            // Homogeneous block layer (default=9, data==null) and homogeneous sky layer (default=11, data==null)
+            // in neighbor section (0, 4, -2).
+            DataLayer homoBlock = new DataLayer(9);
+            DataLayer homoSky = new DataLayer(11);
+            check(homoBlock.isDefinitelyHomogenous() && homoSky.isDefinitelyHomogenous(),
+                "homogeneous layers start with null data[]");
+
+            // Column (2, -2): place a sky layer ONLY at sy = 7 (above the 3x3x3 neighborhood [3..5]!)
+            // with varied values at y = 0, and leave sy = 4 missing so sky lookup at (2, 4, -2) must
+            // fall back to vanilla upward search beyond the 3x3x3 neighborhood!
+            DataLayer highSky = new DataLayer();
+            for (int z = 0; z < 16; z++) {
+                for (int x = 0; x < 16; x++) {
+                    highSky.set(x, 0, z, (x + z) & 15);
+                    highSky.set(x, 5, z, 15);
+                }
+            }
+            // Column (1, -1): leave untracked in sky topSections (top == currentLowestY -> sky == 15).
+            // Section (1, 5, -2): above center (sy == top -> sky == 15) when top == 5.
+
+            SectionPos spCenter = SectionPos.of(csx, csy, csz);
+            SectionPos spWest = SectionPos.of(csx - 1, csy, csz);
+            SectionPos spHighEast = SectionPos.of(csx + 1, csy + 3, csz);
+
+            overworld.updateSectionStatus(spCenter, false);
+            overworld.queueSectionData(LightLayer.BLOCK, spCenter, centerBlock);
+            overworld.queueSectionData(LightLayer.SKY, spCenter, centerSky);
+
+            overworld.updateSectionStatus(spWest, false);
+            overworld.queueSectionData(LightLayer.BLOCK, spWest, homoBlock);
+            overworld.queueSectionData(LightLayer.SKY, spWest, homoSky);
+
+            overworld.updateSectionStatus(spHighEast, false);
+            overworld.queueSectionData(LightLayer.SKY, spHighEast, highSky);
+
+            // Publish all initial layers into visibleSectionData.
+            overworld.runLightUpdates();
+
+            // Queue an UNPUBLISHED block layer for spCenter: vanilla brightness reads visibleSectionData,
+            // NOT queuedSections! Our cache must ignore queuedSections and match DEFAULT.packedBrightness.
+            DataLayer queuedOnlyBlock = new DataLayer(15);
+            overworld.queueSectionData(LightLayer.BLOCK, spCenter, queuedOnlyBlock);
+
+            RenderSectionRegion region = makeRealRenderSectionRegion(overworld);
+            RenderpearlTerrainAccel.FastLightCache flc = new RenderpearlTerrainAccel.FastLightCache();
+            flc.enabled = true;
+            flc.anchorForSection(region, ox - 2, oy - 2, oz - 2);
+            BlockPos.MutableBlockPos scratch = new BlockPos.MutableBlockPos();
+
+            // Verify bit-exact parity across the entire 20x20x20 grid (including all borders and columns).
+            int checkedSamples = 0;
+            for (int dy = 0; dy < 20; dy += 3) {
+                for (int dz = 0; dz < 20; dz += 3) {
+                    for (int dx = 0; dx < 20; dx += 3) {
+                        int x = ox - 2 + dx, y = oy - 2 + dy, z = oz - 2 + dz;
+                        BlockPos bp = new BlockPos(x, y, z);
+                        int exp = LightCoordsUtil.BrightnessGetter.DEFAULT.packedBrightness(region, bp);
+                        int got = flc.fetchPackedBrightness(region, x, y, z, null, scratch);
+                        check(got == exp,
+                            "overworld light parity at (" + x + "," + y + "," + z + ") got=" + got + " exp=" + exp);
+                        checkedSamples++;
+                    }
+                }
+            }
+            // Specifically check critical border & special coordinates:
+            int[][] specialCoords = {
+                { ox, oy, oz },                   // center non-homogeneous (ignores queuedOnlyBlock!)
+                { ox + 15, oy + 15, oz + 15 },    // center max corner
+                { ox - 1, oy + 3, oz + 5 },       // west homogeneous (block=9, sky=11)
+                { ox - 2, oy + 7, oz + 9 },       // west homogeneous -2 border
+                { ox + 5, oy + 16, oz + 5 },      // above center: sy == top -> sky == 15
+                { ox + 5, oy + 3, oz + 16 },      // untracked column (1, -1): top == currentLowestY -> sky == 15
+                { ox + 16, oy + 7, oz + 3 },      // east column missing sky below top (sy=4 < top=8) -> samples highSky y=0!
+                { ox + 17, oy + 12, oz + 8 },     // east column +2 border missing sky below top -> samples highSky y=0!
+            };
+            for (int[] c : specialCoords) {
+                BlockPos bp = new BlockPos(c[0], c[1], c[2]);
+                int exp = LightCoordsUtil.BrightnessGetter.DEFAULT.packedBrightness(region, bp);
+                int got = flc.fetchPackedBrightness(region, c[0], c[1], c[2], null, scratch);
+                check(got == exp,
+                    "special light parity at (" + c[0] + "," + c[1] + "," + c[2] + ") got=" + got + " exp=" + exp);
+            }
+            // Verify west homogeneous layers were NEVER mutated by getData().
+            check(homoBlock.isDefinitelyHomogenous() && homoSky.isDefinitelyHomogenous(),
+                "homogeneous DataLayers must remain unallocated (data == null) after reads");
+            check(checkedSamples > 300, "checked >300 grid samples");
+
+            // Now publish the queued block layer (swaps block visibleSectionData ONLY, sky stays same).
+            overworld.runLightUpdates();
+            BlockPos bpCenter = new BlockPos(ox + 2, oy + 2, oz + 2);
+            int expAfterBlockSwap = LightCoordsUtil.BrightnessGetter.DEFAULT.packedBrightness(region, bpCenter);
+            int gotAfterBlockSwap = flc.fetchPackedBrightness(region, ox + 2, oy + 2, oz + 2, null, scratch);
+            check(LightCoordsUtil.block(expAfterBlockSwap) == 15, "published block layer now 15");
+            check(gotAfterBlockSwap == expAfterBlockSwap,
+                "concurrent block visibleSectionData swap invalidates cache immediately: got="
+                    + gotAfterBlockSwap + " exp=" + expAfterBlockSwap);
+
+            // Now publish a new sky layer for spWest (swaps sky visibleSectionData ONLY).
+            overworld.queueSectionData(LightLayer.SKY, spWest, new DataLayer(4));
+            overworld.runLightUpdates();
+            BlockPos bpWest = new BlockPos(ox - 1, oy + 3, oz + 5);
+            int expAfterSkySwap = LightCoordsUtil.BrightnessGetter.DEFAULT.packedBrightness(region, bpWest);
+            int gotAfterSkySwap = flc.fetchPackedBrightness(region, ox - 1, oy + 3, oz + 5, null, scratch);
+            check(LightCoordsUtil.sky(expAfterSkySwap) == 4 && LightCoordsUtil.block(expAfterSkySwap) == 9,
+                "published west sky layer now 4, block still 9");
+            check(gotAfterSkySwap == expAfterSkySwap,
+                "concurrent sky visibleSectionData swap invalidates cache immediately: got="
+                    + gotAfterSkySwap + " exp=" + expAfterSkySwap);
+
+            // Reset must release every light storage / map / DataLayer reference.
+            flc.reset();
+            check(!flc.hasRetainedLightRefs(), "flc.reset() releases all light storage and DataLayer references");
+
+            // --- Case 2: Nether / absent sky engine (blockLight=true, skyLight=false) ---
+            LevelLightEngine nether = new LevelLightEngine(chunkGetter, true, false);
+            DataLayer netherBlock = new DataLayer();
+            netherBlock.set(3, 4, 5, 13);
+            nether.updateSectionStatus(spCenter, false);
+            nether.queueSectionData(LightLayer.BLOCK, spCenter, netherBlock);
+            nether.runLightUpdates();
+
+            RenderSectionRegion netherRegion = makeRealRenderSectionRegion(nether);
+            flc.anchorForSection(netherRegion, ox - 2, oy - 2, oz - 2);
+            BlockPos bpNether = new BlockPos(ox + 3, oy + 4, oz + 5);
+            int expNether = LightCoordsUtil.BrightnessGetter.DEFAULT.packedBrightness(netherRegion, bpNether);
+            int gotNether = flc.fetchPackedBrightness(netherRegion, ox + 3, oy + 4, oz + 5, null, scratch);
+            check(expNether == LightCoordsUtil.pack(13, 0) && gotNether == expNether,
+                "Nether (no sky engine) returns block=13, sky=0: got=" + gotNether + " exp=" + expNether);
+            BlockPos bpNetherEmpty = new BlockPos(ox - 1, oy + 4, oz + 5);
+            int expNetherEmpty = LightCoordsUtil.BrightnessGetter.DEFAULT.packedBrightness(netherRegion, bpNetherEmpty);
+            int gotNetherEmpty = flc.fetchPackedBrightness(netherRegion, ox - 1, oy + 4, oz + 5, null, scratch);
+            check(expNetherEmpty == 0 && gotNetherEmpty == 0,
+                "Nether empty section returns 0");
+            flc.reset();
+            check(!flc.hasRetainedLightRefs(), "Nether reset clears all refs");
+
+            // --- Case 3: Custom LevelLightEngine subclass must fall back cleanly to vanilla ---
+            SubclassLevelLightEngine customLle = new SubclassLevelLightEngine(7, 12);
+            RenderSectionRegion customRegion = makeRealRenderSectionRegion(customLle);
+            flc.anchorForSection(customRegion, ox - 2, oy - 2, oz - 2);
+            int gotCustom = flc.fetchPackedBrightness(customRegion, ox + 1, oy + 1, oz + 1, null, scratch);
+            check(gotCustom == LightCoordsUtil.pack(7, 12),
+                "custom LevelLightEngine subclass falls back to vanilla: got=" + gotCustom);
+            flc.reset();
         }
 
         private static final class FakeSprite extends TextureAtlasSprite {

@@ -27,6 +27,7 @@ import com.mojang.renderpearl.api.device.GpuDevice;
 import com.mojang.renderpearl.api.pipeline.IndexType;
 import com.mojang.renderpearl.api.pipeline.PrimitiveTopology;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
+import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.objects.Object2IntMap;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
@@ -126,6 +127,7 @@ import net.minecraft.util.random.Weighted;
 import net.minecraft.util.random.WeightedList;
 import net.minecraft.world.level.BlockAndLightGetter;
 import net.minecraft.world.level.CardinalLighting;
+import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.HalfTransparentBlock;
@@ -133,6 +135,7 @@ import net.minecraft.world.level.block.LeavesBlock;
 import net.minecraft.world.level.block.RenderShape;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.DataLayer;
 import net.minecraft.world.level.chunk.HashMapPalette;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
@@ -141,6 +144,15 @@ import net.minecraft.world.level.chunk.Palette;
 import net.minecraft.world.level.chunk.PalettedContainer;
 import net.minecraft.world.level.chunk.SingleValuePalette;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
+import net.minecraft.world.level.lighting.BlockLightEngine;
+import net.minecraft.world.level.lighting.BlockLightSectionStorage;
+import net.minecraft.world.level.lighting.DataLayerStorageMap;
+import net.minecraft.world.level.lighting.LayerLightEventListener;
+import net.minecraft.world.level.lighting.LayerLightSectionStorage;
+import net.minecraft.world.level.lighting.LevelLightEngine;
+import net.minecraft.world.level.lighting.LightEngine;
+import net.minecraft.world.level.lighting.SkyLightEngine;
+import net.minecraft.world.level.lighting.SkyLightSectionStorage;
 import net.minecraft.world.level.material.Fluid;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.level.material.LavaFluid;
@@ -243,6 +255,12 @@ public final class RenderpearlTerrainAccel {
     /** Ablation flag: {@code fast_ao} (also disabled by {@code fast_compile} / {@code all}). */
     public static final boolean DISABLE_FAST_AO =
         DISABLE_FAST_COMPILE || DISABLED.contains("fast_ao") || DISABLED.contains("all");
+    /** Ablation flag: {@code fused_ao_cache} (also disabled by {@code fast_ao} / {@code fast_compile} / {@code all}). */
+    public static final boolean DISABLE_FUSED_AO_CACHE =
+        DISABLE_FAST_AO || DISABLED.contains("fused_ao_cache");
+    /** Ablation flag: {@code light_layer_cache} (also disabled by {@code fast_compile} / {@code all}). */
+    public static final boolean DISABLE_LIGHT_LAYER_CACHE =
+        DISABLE_FAST_COMPILE || DISABLED.contains("light_layer_cache") || DISABLED.contains("all");
     /** Ablation flag: {@code dirty_scan}. */
     public static final boolean DISABLE_DIRTY_SCAN = DISABLED.contains("dirty_scan");
     /** Ablation flag: {@code heap_size}. */
@@ -481,6 +499,10 @@ public final class RenderpearlTerrainAccel {
     private static final AtomicLong STAT_FLUID_QUAD_MISSES = new AtomicLong();
     private static final AtomicLong STAT_FLUID_QUAD_OVERFLOW = new AtomicLong();
     private static final AtomicLong STAT_FLUID_STILL_FAST = new AtomicLong();
+    private static final AtomicLong STAT_FUSED_AO_HITS = new AtomicLong();
+    private static final AtomicLong STAT_FUSED_AO_MISSES = new AtomicLong();
+    private static final AtomicLong STAT_LIGHT_LAYER_HITS = new AtomicLong();
+    private static final AtomicLong STAT_LIGHT_LAYER_FALLBACKS = new AtomicLong();
     private static final AtomicBoolean STATS_PRINTED = new AtomicBoolean();
 
     static {
@@ -663,7 +685,7 @@ public final class RenderpearlTerrainAccel {
                 + "quads(total=%d,drawn=%d,bucketCulled=%d,%.1f%%,occCulled=%d,unassigned=%d,unbucketed=%d) cmds=%d groups=%d "
                 + "last(vis=%d,frustum=%d,fog=%d,occ=%d/%dq/%db,quads=%d,culled=%d/%.1f%%,unassigned=%d,cmds=%d,groups=%d) "
                 + "uploads(skip=%d,run=%d) dirtyScan(skip=%d,def=%d,full=%d) resort(skip=%d,run=%d) "
-                + "compile(sec=%d,fast=%d,emptySkip=%d,solidSkip=%d,buriedBlk=%d,buriedFld=%d,aoFast=%d/%d,fluidQuad=%d/%d/%d,fluidStill=%d,bucketed=%d,compactQuads=%d,clamped=%d,lightHit=%.1f%%) "
+                + "compile(sec=%d,fast=%d,emptySkip=%d,solidSkip=%d,buriedBlk=%d,buriedFld=%d,aoFast=%d/%d,fusedAo=%d/%d,lightLayer=%d/%d,fluidQuad=%d/%d/%d,fluidStill=%d,bucketed=%d,compactQuads=%d,clamped=%d,lightHit=%.1f%%) "
                 + "heaps(v=%dMiB,i=%dMiB,stg=%dMiB) animSprites=%d disabled=%s",
             terrainRebuildEnabled, terrainDrawEnabled, TerrainShaderAccel.compactQuadActive,
             TerrainShaderAccel.terrainMvpActive,
@@ -687,6 +709,8 @@ public final class RenderpearlTerrainAccel {
             STAT_EMPTY_SECTIONS_SKIPPED.get(), STAT_SOLID_SECTIONS_SKIPPED.get(),
             STAT_BURIED_BLOCKS_SKIPPED.get(), STAT_BURIED_FLUIDS_SKIPPED.get(),
             STAT_FAST_AO_HITS.get(), STAT_FAST_AO_FALLBACKS.get(),
+            STAT_FUSED_AO_HITS.get(), STAT_FUSED_AO_MISSES.get(),
+            STAT_LIGHT_LAYER_HITS.get(), STAT_LIGHT_LAYER_FALLBACKS.get(),
             STAT_FLUID_QUAD_HITS.get(), STAT_FLUID_QUAD_MISSES.get(), STAT_FLUID_QUAD_OVERFLOW.get(),
             STAT_FLUID_STILL_FAST.get(),
             STAT_LAYERS_BUCKETED.get(),
@@ -4524,24 +4548,8 @@ public final class RenderpearlTerrainAccel {
         Direction dir = quad.direction();
         int dOrd = dir.ordinal();
         int dirOff = DIR_GRID_OFF[dOrd];
-        int ddx = DIR_DX[dOrd];
-        int ddy = DIR_DY[dOrd];
-        int ddz = DIR_DZ[dOrd];
-
         int posIdx = (dy * 20 + dz) * 20 + dx;
-        int baseIdx;
-        int bx, by, bz;
-        if (faceCubic) {
-            baseIdx = posIdx + dirOff;
-            bx = wx + ddx;
-            by = wy + ddy;
-            bz = wz + ddz;
-        } else {
-            baseIdx = posIdx;
-            bx = wx;
-            by = wy;
-            bz = wz;
-        }
+        int baseIdx = faceCubic ? (posIdx + dirOff) : posIdx;
 
         int[] cDirs = AO_CORNER_DIRS[dOrd];
         int c0Ord = cDirs[0], c1Ord = cDirs[1], c2Ord = cDirs[2], c3Ord = cDirs[3];
@@ -4551,7 +4559,249 @@ public final class RenderpearlTerrainAccel {
         int c3Off = DIR_GRID_OFF[c3Ord];
 
         BlockPos.MutableBlockPos scratch = ctx.aoScratchPos;
+        if (DISABLE_FUSED_AO_CACHE) {
+            int ddx = DIR_DX[dOrd], ddy = DIR_DY[dOrd], ddz = DIR_DZ[dOrd];
+            int bx = faceCubic ? wx + ddx : wx;
+            int by = faceCubic ? wy + ddy : wy;
+            int bz = faceCubic ? wz + ddz : wz;
+            return prepareQuadAoUnfused(
+                flc, rbc, getter, state, dir, dOrd, dirOff, ddx, ddy, ddz,
+                wx, wy, wz, posIdx, baseIdx, bx, by, bz, faceCubic,
+                c0Ord, c1Ord, c2Ord, c3Ord, c0Off, c1Off, c2Off, c3Off,
+                scratch, quad, out
+            );
+        }
 
+        int sInt = flc.stamp & 0xFFFF;
+        int aoValidKey = sInt | FastLightCache.AO_FLAG_HAS_SAMPLE;
+        long[] aoPacked = flc.aoPacked;
+
+        int c0Idx = baseIdx + c0Off;
+        long e0 = aoPacked[c0Idx];
+        if (((int) e0 & FastLightCache.AO_SAMPLE_MASK) != aoValidKey) {
+            e0 = flc.populateAoSample(getter, rbc, c0Idx, scratch, sInt);
+        } else if (STATS_ENABLED) {
+            flc.localFusedAoHits++;
+        }
+        int l0 = FastLightCache.unpackAoLight(e0);
+        float sh0 = FastLightCache.unpackAoShade(e0);
+
+        int c1Idx = baseIdx + c1Off;
+        long e1 = aoPacked[c1Idx];
+        if (((int) e1 & FastLightCache.AO_SAMPLE_MASK) != aoValidKey) {
+            e1 = flc.populateAoSample(getter, rbc, c1Idx, scratch, sInt);
+        } else if (STATS_ENABLED) {
+            flc.localFusedAoHits++;
+        }
+        int l1 = FastLightCache.unpackAoLight(e1);
+        float sh1 = FastLightCache.unpackAoShade(e1);
+
+        int c2Idx = baseIdx + c2Off;
+        long e2 = aoPacked[c2Idx];
+        if (((int) e2 & FastLightCache.AO_SAMPLE_MASK) != aoValidKey) {
+            e2 = flc.populateAoSample(getter, rbc, c2Idx, scratch, sInt);
+        } else if (STATS_ENABLED) {
+            flc.localFusedAoHits++;
+        }
+        int l2 = FastLightCache.unpackAoLight(e2);
+        float sh2 = FastLightCache.unpackAoShade(e2);
+
+        int c3Idx = baseIdx + c3Off;
+        long e3 = aoPacked[c3Idx];
+        if (((int) e3 & FastLightCache.AO_SAMPLE_MASK) != aoValidKey) {
+            e3 = flc.populateAoSample(getter, rbc, c3Idx, scratch, sInt);
+        } else if (STATS_ENABLED) {
+            flc.localFusedAoHits++;
+        }
+        int l3 = FastLightCache.unpackAoLight(e3);
+        float sh3 = FastLightCache.unpackAoShade(e3);
+
+        int p0Idx = c0Idx + dirOff;
+        int pm0 = (int) aoPacked[p0Idx];
+        boolean p0 = (pm0 & 0xFFFF) == sInt
+            ? (pm0 & FastLightCache.AO_FLAG_PERMEABLE) != 0
+            : flc.populatePerm(rbc, p0Idx, sInt);
+
+        int p1Idx = c1Idx + dirOff;
+        int pm1 = (int) aoPacked[p1Idx];
+        boolean p1 = (pm1 & 0xFFFF) == sInt
+            ? (pm1 & FastLightCache.AO_FLAG_PERMEABLE) != 0
+            : flc.populatePerm(rbc, p1Idx, sInt);
+
+        int p2Idx = c2Idx + dirOff;
+        int pm2 = (int) aoPacked[p2Idx];
+        boolean p2 = (pm2 & 0xFFFF) == sInt
+            ? (pm2 & FastLightCache.AO_FLAG_PERMEABLE) != 0
+            : flc.populatePerm(rbc, p2Idx, sInt);
+
+        int p3Idx = c3Idx + dirOff;
+        int pm3 = (int) aoPacked[p3Idx];
+        boolean p3 = (pm3 & 0xFFFF) == sInt
+            ? (pm3 & FastLightCache.AO_FLAG_PERMEABLE) != 0
+            : flc.populatePerm(rbc, p3Idx, sInt);
+
+        float dSh0, dSh1, dSh2, dSh3;
+        int dL0, dL1, dL2, dL3;
+
+        if (p2 || p0) {
+            int dIdx = c0Idx + c2Off;
+            long ed = aoPacked[dIdx];
+            if (((int) ed & FastLightCache.AO_SAMPLE_MASK) != aoValidKey) {
+                ed = flc.populateAoSample(getter, rbc, dIdx, scratch, sInt);
+            } else if (STATS_ENABLED) {
+                flc.localFusedAoHits++;
+            }
+            dL0 = FastLightCache.unpackAoLight(ed);
+            dSh0 = FastLightCache.unpackAoShade(ed);
+        } else {
+            dSh0 = sh0;
+            dL0 = l0;
+        }
+
+        if (p3 || p0) {
+            int dIdx = c0Idx + c3Off;
+            long ed = aoPacked[dIdx];
+            if (((int) ed & FastLightCache.AO_SAMPLE_MASK) != aoValidKey) {
+                ed = flc.populateAoSample(getter, rbc, dIdx, scratch, sInt);
+            } else if (STATS_ENABLED) {
+                flc.localFusedAoHits++;
+            }
+            dL1 = FastLightCache.unpackAoLight(ed);
+            dSh1 = FastLightCache.unpackAoShade(ed);
+        } else {
+            dSh1 = sh0;
+            dL1 = l0;
+        }
+
+        if (p2 || p1) {
+            int dIdx = c1Idx + c2Off;
+            long ed = aoPacked[dIdx];
+            if (((int) ed & FastLightCache.AO_SAMPLE_MASK) != aoValidKey) {
+                ed = flc.populateAoSample(getter, rbc, dIdx, scratch, sInt);
+            } else if (STATS_ENABLED) {
+                flc.localFusedAoHits++;
+            }
+            dL2 = FastLightCache.unpackAoLight(ed);
+            dSh2 = FastLightCache.unpackAoShade(ed);
+        } else {
+            // Exact vanilla BlockModelLighter behavior (uses corner 0 values when occluded).
+            dSh2 = sh0;
+            dL2 = l0;
+        }
+
+        if (p3 || p1) {
+            int dIdx = c1Idx + c3Off;
+            long ed = aoPacked[dIdx];
+            if (((int) ed & FastLightCache.AO_SAMPLE_MASK) != aoValidKey) {
+                ed = flc.populateAoSample(getter, rbc, dIdx, scratch, sInt);
+            } else if (STATS_ENABLED) {
+                flc.localFusedAoHits++;
+            }
+            dL3 = FastLightCache.unpackAoLight(ed);
+            dSh3 = FastLightCache.unpackAoShade(ed);
+        } else {
+            dSh3 = sh0;
+            dL3 = l0;
+        }
+
+        int nIdx = posIdx + dirOff;
+        int centerLight;
+        float centerShade;
+        if (faceCubic) {
+            long en = aoPacked[nIdx];
+            if (((int) en & FastLightCache.AO_SAMPLE_MASK) != aoValidKey) {
+                en = flc.populateAoSample(getter, rbc, nIdx, scratch, sInt);
+            } else if (STATS_ENABLED) {
+                flc.localFusedAoHits++;
+            }
+            centerLight = FastLightCache.unpackAoLight(en);
+            centerShade = FastLightCache.unpackAoShade(en);
+        } else {
+            long ec = resolveNonCubicCenterAo(
+                flc, rbc, getter, state, posIdx, nIdx, wx, wy, wz, scratch, sInt, aoValidKey
+            );
+            centerLight = FastLightCache.unpackAoLight(ec);
+            centerShade = FastLightCache.unpackAoShade(ec);
+        }
+
+        float ao0 = (sh3 + sh0 + dSh1 + centerShade) * 0.25f;
+        float ao1 = (sh2 + sh0 + dSh0 + centerShade) * 0.25f;
+        float ao2 = (sh2 + sh1 + dSh2 + centerShade) * 0.25f;
+        float ao3 = (sh3 + sh1 + dSh3 + centerShade) * 0.25f;
+
+        int[] remap = AO_VERT_REMAP[dOrd];
+        int v0 = remap[0], v1 = remap[1], v2 = remap[2], v3 = remap[3];
+        out.setLightCoords(v0, LightCoordsUtil.smoothBlend(l3, l0, dL1, centerLight));
+        out.setLightCoords(v1, LightCoordsUtil.smoothBlend(l2, l0, dL0, centerLight));
+        out.setLightCoords(v2, LightCoordsUtil.smoothBlend(l2, l1, dL2, centerLight));
+        out.setLightCoords(v3, LightCoordsUtil.smoothBlend(l3, l1, dL3, centerLight));
+        out.setBrightness(v0, (short) ARGB.as8BitChannel(ao0));
+        out.setBrightness(v1, (short) ARGB.as8BitChannel(ao1));
+        out.setBrightness(v2, (short) ARGB.as8BitChannel(ao2));
+        out.setBrightness(v3, (short) ARGB.as8BitChannel(ao3));
+
+        CardinalLighting cl = getter.cardinalLighting();
+        Direction shadeOverride = quad.materialInfo().shadeDirectionOverride();
+        out.scaleBrightness(cl.byFace(shadeOverride != null ? shadeOverride : dir));
+        if (STATS_ENABLED) flc.localFastAoHits++;
+        return true;
+    }
+
+    private static long resolveNonCubicCenterAo(
+        FastLightCache flc,
+        RegionBlockCache rbc,
+        BlockAndTintGetter getter,
+        BlockState state,
+        int posIdx, int nIdx,
+        int wx, int wy, int wz,
+        BlockPos.MutableBlockPos scratch,
+        int sInt, int aoValidKey
+    ) {
+        long[] aoPacked = flc.aoPacked;
+        long en = aoPacked[nIdx];
+        int nm = (int) en;
+        boolean neighborSolid = (nm & 0xFFFF) == sInt
+            ? (nm & FastLightCache.AO_FLAG_SOLID) != 0
+            : flc.populateSolid(rbc, nIdx, sInt);
+        int centerLight;
+        if (!neighborSolid) {
+            en = aoPacked[nIdx];
+            if (((int) en & FastLightCache.AO_SAMPLE_MASK) != aoValidKey) {
+                en = flc.populateAoSample(getter, rbc, nIdx, scratch, sInt);
+            } else if (STATS_ENABLED) {
+                flc.localFusedAoHits++;
+            }
+            centerLight = FastLightCache.unpackAoLight(en);
+        } else {
+            // Caller-provided state may differ from region state at posIdx; never alias aoPacked[posIdx].
+            centerLight = flc.getLightCoordsAt(getter, state, posIdx, wx, wy, wz, scratch);
+        }
+        float centerShade;
+        long ep = aoPacked[posIdx];
+        if (((int) ep & FastLightCache.AO_SAMPLE_MASK) == aoValidKey) {
+            centerShade = FastLightCache.unpackAoShade(ep);
+            if (STATS_ENABLED) flc.localFusedAoHits++;
+        } else {
+            BlockState centerState = rbc.getAt(posIdx, wx, wy, wz);
+            centerShade = flc.getShadeAt(getter, centerState, posIdx, wx, wy, wz, scratch);
+        }
+        return FastLightCache.packAoEntry(sInt, centerLight, centerShade, false, false);
+    }
+
+    private static boolean prepareQuadAoUnfused(
+        FastLightCache flc,
+        RegionBlockCache rbc,
+        BlockAndTintGetter getter,
+        BlockState state,
+        Direction dir, int dOrd, int dirOff, int ddx, int ddy, int ddz,
+        int wx, int wy, int wz, int posIdx, int baseIdx, int bx, int by, int bz,
+        boolean faceCubic,
+        int c0Ord, int c1Ord, int c2Ord, int c3Ord,
+        int c0Off, int c1Off, int c2Off, int c3Off,
+        BlockPos.MutableBlockPos scratch,
+        BakedQuad quad,
+        QuadInstance out
+    ) {
         int c0Idx = baseIdx + c0Off;
         int c0x = bx + DIR_DX[c0Ord], c0y = by + DIR_DY[c0Ord], c0z = bz + DIR_DZ[c0Ord];
         BlockState s0 = rbc.getAt(c0Idx, c0x, c0y, c0z);
@@ -4667,7 +4917,7 @@ public final class RenderpearlTerrainAccel {
         CardinalLighting cl = getter.cardinalLighting();
         Direction shadeOverride = quad.materialInfo().shadeDirectionOverride();
         out.scaleBrightness(cl.byFace(shadeOverride != null ? shadeOverride : dir));
-        if (STATS_ENABLED) STAT_FAST_AO_HITS.incrementAndGet();
+        if (STATS_ENABLED) flc.localFastAoHits++;
         return true;
     }
 
@@ -4982,7 +5232,7 @@ public final class RenderpearlTerrainAccel {
             MemoryUtil.memPutLong(ptr + 8L, quad.packedUV(c));
             ptr += COMPACT_BAKED_CORNER_BYTES;
         }
-        STAT_COMPACT_QUADS_WRITTEN.incrementAndGet();
+        if (STATS_ENABLED) STAT_COMPACT_QUADS_WRITTEN.incrementAndGet();
         return true;
     }
 
@@ -4999,11 +5249,11 @@ public final class RenderpearlTerrainAccel {
     private static int packCompactCoord(float v) {
         long raw = Math.round((double) v * COMPACT_POS_SCALE) + COMPACT_POS_BIAS;
         if (raw < 0L) {
-            STAT_COMPACT_QUADS_CLAMPED.incrementAndGet();
+            if (STATS_ENABLED) STAT_COMPACT_QUADS_CLAMPED.incrementAndGet();
             return 0;
         }
         if (raw > COMPACT_POS_MAX) {
-            STAT_COMPACT_QUADS_CLAMPED.incrementAndGet();
+            if (STATS_ENABLED) STAT_COMPACT_QUADS_CLAMPED.incrementAndGet();
             return COMPACT_POS_MAX;
         }
         return (int) raw;
@@ -6385,15 +6635,133 @@ public final class RenderpearlTerrainAccel {
         }
     }
 
+    /**
+     * Lazy VarHandle accessor for published light storage maps on vanilla {@link LevelLightEngine}.
+     * Falls back cleanly to vanilla {@code LightCoordsUtil.BrightnessGetter.DEFAULT} if unavailable.
+     */
+    private static final class LightLayerAccess {
+        static final Class<?> SKY_MAP_CLASS;
+        static final VarHandle VH_ENGINE_STORAGE;
+        static final VarHandle VH_VISIBLE_SECTION_DATA;
+        static final VarHandle VH_SKY_TOP_SECTIONS;
+        static final VarHandle VH_SKY_CURRENT_LOWEST_Y;
+        static final boolean AVAILABLE;
+
+        static {
+            Class<?> skyMapCls = null;
+            VarHandle vhStorage = null;
+            VarHandle vhVisible = null;
+            VarHandle vhSkyTop = null;
+            VarHandle vhSkyLow = null;
+            boolean ok = false;
+            try {
+                MethodHandles.Lookup self = MethodHandles.lookup();
+                MethodHandles.Lookup lEng = MethodHandles.privateLookupIn(LightEngine.class, self);
+                vhStorage = lEng.findVarHandle(LightEngine.class, "storage", LayerLightSectionStorage.class);
+
+                MethodHandles.Lookup lSto = MethodHandles.privateLookupIn(LayerLightSectionStorage.class, self);
+                vhVisible = lSto.findVarHandle(
+                    LayerLightSectionStorage.class, "visibleSectionData", DataLayerStorageMap.class);
+
+                skyMapCls = Class.forName(
+                    "net.minecraft.world.level.lighting.SkyLightSectionStorage$SkyDataLayerStorageMap");
+                MethodHandles.Lookup lSky = MethodHandles.privateLookupIn(skyMapCls, self);
+                vhSkyTop = lSky.findVarHandle(skyMapCls, "topSections", Long2IntOpenHashMap.class);
+                vhSkyLow = lSky.findVarHandle(skyMapCls, "currentLowestY", int.class);
+                ok = true;
+            } catch (ReflectiveOperationException | SecurityException e) {
+                ok = false;
+            }
+            SKY_MAP_CLASS = skyMapCls;
+            VH_ENGINE_STORAGE = vhStorage;
+            VH_VISIBLE_SECTION_DATA = vhVisible;
+            VH_SKY_TOP_SECTIONS = vhSkyTop;
+            VH_SKY_CURRENT_LOWEST_Y = vhSkyLow;
+            AVAILABLE = ok;
+        }
+
+        static LayerLightSectionStorage<?> getStorage(LightEngine<?, ?> engine) {
+            return (LayerLightSectionStorage<?>) VH_ENGINE_STORAGE.get(engine);
+        }
+
+        static DataLayerStorageMap<?> getVisibleSectionData(LayerLightSectionStorage<?> storage) {
+            return (DataLayerStorageMap<?>) VH_VISIBLE_SECTION_DATA.getVolatile(storage);
+        }
+
+        static Long2IntOpenHashMap getSkyTopSections(DataLayerStorageMap<?> map) {
+            return (Long2IntOpenHashMap) VH_SKY_TOP_SECTIONS.get(map);
+        }
+
+        static int getSkyCurrentLowestY(DataLayerStorageMap<?> map) {
+            return (int) VH_SKY_CURRENT_LOWEST_Y.get(map);
+        }
+    }
+
     static final class FastLightCache {
         private static final int DIM = 20;
         private static final int SIZE = DIM * DIM * DIM;
         private static final int FB_MASK = 255;
 
+        static final int AO_FLAG_HAS_SAMPLE = 1 << 16;
+        static final int AO_FLAG_PERMEABLE = 1 << 17;
+        static final int AO_FLAG_SOLID = 1 << 18;
+        static final int AO_SAMPLE_MASK = 0x1FFFF;
+
+        private static final int LIGHT_LAYER_UNINIT = 0;
+        private static final int LIGHT_LAYER_ACTIVE = 1;
+        private static final int LIGHT_LAYER_UNSUPPORTED = 2;
+
         final int[] colorVal = new int[SIZE];
         final short[] colorStamp = new short[SIZE];
         private final float[] shadeVal = new float[SIZE];
         private final short[] shadeStamp = new short[SIZE];
+
+        // Single-array 64 KiB fused 20x20x20 AO sample cache for actual RegionBlockCache states.
+        // Low 32 bits: [0..15] stamp, [16] HAS_SAMPLE, [17] PERMEABLE, [18] SOLID,
+        //              [20..23] resolved block light (0..15), [24..27] resolved sky light (0..15).
+        // High 32 bits: Float.floatToRawIntBits(shade).
+        final long[] aoPacked = new long[SIZE];
+        private boolean hasGeneralShadeWrites;
+
+        static int unpackAoLight(long entry) {
+            int lo = (int) entry;
+            return ((lo >>> 16) & 0xF0) | ((lo >>> 4) & 0x00F00000);
+        }
+
+        static float unpackAoShade(long entry) {
+            return Float.intBitsToFloat((int) (entry >>> 32));
+        }
+
+        private static long packAoEntry(int sInt, int light, float shade, boolean permeable, boolean solid) {
+            int lo = sInt | AO_FLAG_HAS_SAMPLE
+                | ((light & 0xF0) << 16)
+                | ((light & 0x00F00000) << 4);
+            if (permeable) lo |= AO_FLAG_PERMEABLE;
+            if (solid) lo |= AO_FLAG_SOLID;
+            return (((long) Float.floatToRawIntBits(shade)) << 32) | (lo & 0xFFFFFFFFL);
+        }
+
+        /** Lazy holder for vanilla AirBlock default states (avoids triggering Bootstrap on slim CP). */
+        private static final class AirStates {
+            static final BlockState AIR = Blocks.AIR.defaultBlockState();
+            static final BlockState CAVE_AIR = Blocks.CAVE_AIR.defaultBlockState();
+        }
+
+        // Guarded 3x3x3 published visibleSectionData DataLayer cache (cleared on reset).
+        private int lightLayerState = LIGHT_LAYER_UNINIT;
+        private int minLightSecX, minLightSecY, minLightSecZ;
+        private BlockLightSectionStorage blockStorage;
+        private SkyLightSectionStorage skyStorage;
+        private DataLayerStorageMap<?> blockVisibleMap;
+        private DataLayerStorageMap<?> skyVisibleMap;
+        private Long2IntOpenHashMap skyTopSectionsMap;
+        private int skyCurrentLowestY;
+        private final DataLayer[] blockLayers = new DataLayer[27];
+        private final DataLayer[] skyLayers = new DataLayer[27];
+        private final int[] skyColTop = new int[9];
+        private int blockPopulatedMask;
+        private int skyPopulatedMask;
+        private int skyColPopulatedMask;
 
         private final long[] fbColorKey = new long[FB_MASK + 1];
         private final int[] fbColorVal = new int[FB_MASK + 1];
@@ -6403,19 +6771,97 @@ public final class RenderpearlTerrainAccel {
         private final float[] fbShadeVal = new float[FB_MASK + 1];
         private final short[] fbShadeStamp = new short[FB_MASK + 1];
 
+        // Compile-local stats counters flushed on reset() to avoid worker-thread atomic contention.
+        int localLightHits;
+        int localLightMisses;
+        int localFastAoHits;
+        int localFusedAoHits;
+        int localFusedAoMisses;
+        int localLightLayerHits;
+        int localLightLayerFallbacks;
+
         short stamp = 1;
         boolean anchored;
         boolean enabled;
         int baseX, baseY, baseZ;
         Object lastGetter;
 
+        void flushStats() {
+            if (!STATS_ENABLED) {
+                return;
+            }
+            if (localLightHits != 0) {
+                STAT_LIGHT_HITS.addAndGet(localLightHits);
+                localLightHits = 0;
+            }
+            if (localLightMisses != 0) {
+                STAT_LIGHT_MISSES.addAndGet(localLightMisses);
+                localLightMisses = 0;
+            }
+            if (localFastAoHits != 0) {
+                STAT_FAST_AO_HITS.addAndGet(localFastAoHits);
+                localFastAoHits = 0;
+            }
+            if (localFusedAoHits != 0) {
+                STAT_FUSED_AO_HITS.addAndGet(localFusedAoHits);
+                localFusedAoHits = 0;
+            }
+            if (localFusedAoMisses != 0) {
+                STAT_FUSED_AO_MISSES.addAndGet(localFusedAoMisses);
+                localFusedAoMisses = 0;
+            }
+            if (localLightLayerHits != 0) {
+                STAT_LIGHT_LAYER_HITS.addAndGet(localLightLayerHits);
+                localLightLayerHits = 0;
+            }
+            if (localLightLayerFallbacks != 0) {
+                STAT_LIGHT_LAYER_FALLBACKS.addAndGet(localLightLayerFallbacks);
+                localLightLayerFallbacks = 0;
+            }
+        }
+
+        void clearLightLayerCache() {
+            lightLayerState = LIGHT_LAYER_UNINIT;
+            blockStorage = null;
+            skyStorage = null;
+            blockVisibleMap = null;
+            skyVisibleMap = null;
+            skyTopSectionsMap = null;
+            if (blockPopulatedMask != 0) {
+                Arrays.fill(blockLayers, null);
+                blockPopulatedMask = 0;
+            }
+            if (skyPopulatedMask != 0) {
+                Arrays.fill(skyLayers, null);
+                skyPopulatedMask = 0;
+            }
+            skyColPopulatedMask = 0;
+        }
+
+        boolean hasRetainedLightRefs() {
+            if (blockStorage != null || skyStorage != null || blockVisibleMap != null
+                || skyVisibleMap != null || skyTopSectionsMap != null) {
+                return true;
+            }
+            for (int i = 0; i < 27; i++) {
+                if (blockLayers[i] != null || skyLayers[i] != null) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         void reset() {
+            flushStats();
             lastGetter = null;
             anchored = false;
+            hasGeneralShadeWrites = false;
+            clearLightLayerCache();
             int next = (stamp & 0xFFFF) + 1;
             if (next > 0xFFFF) {
                 Arrays.fill(colorStamp, (short) 0);
                 Arrays.fill(shadeStamp, (short) 0);
+                Arrays.fill(aoPacked, 0L);
                 Arrays.fill(fbColorStamp, (short) 0);
                 Arrays.fill(fbShadeStamp, (short) 0);
                 next = 1;
@@ -6424,7 +6870,7 @@ public final class RenderpearlTerrainAccel {
         }
 
         void anchorForSection(Object getter, int bx, int by, int bz) {
-            if (getter != lastGetter || (anchored && (baseX != bx || baseY != by || baseZ != bz))) {
+            if (getter != lastGetter || !anchored || baseX != bx || baseY != by || baseZ != bz) {
                 reset();
                 lastGetter = getter;
             }
@@ -6432,6 +6878,282 @@ public final class RenderpearlTerrainAccel {
             baseY = by;
             baseZ = bz;
             anchored = true;
+        }
+
+        private int initLightLayerCache(BlockAndLightGetter getter) {
+            if (getter == null || getter.getClass() != RenderSectionRegion.class) {
+                lightLayerState = LIGHT_LAYER_UNSUPPORTED;
+                return LIGHT_LAYER_UNSUPPORTED;
+            }
+            LevelLightEngine lle = ((RenderSectionRegion) getter).getLightEngine();
+            if (lle == null || lle.getClass() != LevelLightEngine.class) {
+                lightLayerState = LIGHT_LAYER_UNSUPPORTED;
+                return LIGHT_LAYER_UNSUPPORTED;
+            }
+            LayerLightEventListener bListener = lle.getLayerListener(LightLayer.BLOCK);
+            BlockLightSectionStorage bSto;
+            if (bListener == LayerLightEventListener.DummyLightLayerEventListener.INSTANCE) {
+                bSto = null;
+            } else if (bListener != null && bListener.getClass() == BlockLightEngine.class) {
+                LayerLightSectionStorage<?> st = LightLayerAccess.getStorage((LightEngine<?, ?>) bListener);
+                if (st != null && st.getClass() == BlockLightSectionStorage.class) {
+                    bSto = (BlockLightSectionStorage) st;
+                } else {
+                    lightLayerState = LIGHT_LAYER_UNSUPPORTED;
+                    return LIGHT_LAYER_UNSUPPORTED;
+                }
+            } else {
+                lightLayerState = LIGHT_LAYER_UNSUPPORTED;
+                return LIGHT_LAYER_UNSUPPORTED;
+            }
+
+            LayerLightEventListener sListener = lle.getLayerListener(LightLayer.SKY);
+            SkyLightSectionStorage sSto;
+            if (sListener == LayerLightEventListener.DummyLightLayerEventListener.INSTANCE) {
+                sSto = null;
+            } else if (sListener != null && sListener.getClass() == SkyLightEngine.class) {
+                LayerLightSectionStorage<?> st = LightLayerAccess.getStorage((LightEngine<?, ?>) sListener);
+                if (st != null && st.getClass() == SkyLightSectionStorage.class) {
+                    sSto = (SkyLightSectionStorage) st;
+                } else {
+                    lightLayerState = LIGHT_LAYER_UNSUPPORTED;
+                    return LIGHT_LAYER_UNSUPPORTED;
+                }
+            } else {
+                lightLayerState = LIGHT_LAYER_UNSUPPORTED;
+                return LIGHT_LAYER_UNSUPPORTED;
+            }
+
+            blockStorage = bSto;
+            skyStorage = sSto;
+            blockVisibleMap = null;
+            skyVisibleMap = null;
+            skyTopSectionsMap = null;
+            blockPopulatedMask = 0;
+            skyPopulatedMask = 0;
+            skyColPopulatedMask = 0;
+            minLightSecX = ((baseX + 2) >> 4) - 1;
+            minLightSecY = ((baseY + 2) >> 4) - 1;
+            minLightSecZ = ((baseZ + 2) >> 4) - 1;
+            lightLayerState = LIGHT_LAYER_ACTIVE;
+            return LIGHT_LAYER_ACTIVE;
+        }
+
+        private int fallbackPackedBrightness(
+            BlockAndLightGetter getter,
+            int x, int y, int z,
+            BlockPos existingPos,
+            BlockPos.MutableBlockPos scratch
+        ) {
+            if (STATS_ENABLED) localLightLayerFallbacks++;
+            BlockPos pos = existingPos != null ? existingPos : scratch.set(x, y, z);
+            return LightCoordsUtil.BrightnessGetter.DEFAULT.packedBrightness(getter, pos);
+        }
+
+        private DataLayer resolveBlockLayer(
+            DataLayerStorageMap<?> curBMap, int sx, int sy, int sz, int secIdx, int secBit
+        ) {
+            if (curBMap != blockVisibleMap) {
+                blockVisibleMap = curBMap;
+                if (blockPopulatedMask != 0) {
+                    Arrays.fill(blockLayers, null);
+                    blockPopulatedMask = 0;
+                }
+            }
+            DataLayer bdl = curBMap.getLayer(SectionPos.asLong(sx, sy, sz));
+            blockLayers[secIdx] = bdl;
+            blockPopulatedMask |= secBit;
+            return bdl;
+        }
+
+        private boolean refreshSkyMapAndCol(
+            DataLayerStorageMap<?> curSMap, int sx, int sz, int colIdx, int colBit
+        ) {
+            if (curSMap == null || curSMap.getClass() != LightLayerAccess.SKY_MAP_CLASS) {
+                return false;
+            }
+            if (curSMap != skyVisibleMap) {
+                skyVisibleMap = curSMap;
+                skyTopSectionsMap = LightLayerAccess.getSkyTopSections(curSMap);
+                skyCurrentLowestY = LightLayerAccess.getSkyCurrentLowestY(curSMap);
+                if (skyPopulatedMask != 0) {
+                    Arrays.fill(skyLayers, null);
+                    skyPopulatedMask = 0;
+                }
+                skyColPopulatedMask = 0;
+            }
+            Long2IntOpenHashMap topMap = skyTopSectionsMap;
+            if (topMap == null) {
+                return false;
+            }
+            skyColTop[colIdx] = topMap.get(SectionPos.getZeroNode(sx, sz));
+            skyColPopulatedMask |= colBit;
+            return true;
+        }
+
+        private DataLayer resolveSkyLayer(
+            DataLayerStorageMap<?> curSMap, int sx, int sy, int sz, int secIdx, int secBit
+        ) {
+            DataLayer sdl = curSMap.getLayer(SectionPos.asLong(sx, sy, sz));
+            skyLayers[secIdx] = sdl;
+            skyPopulatedMask |= secBit;
+            return sdl;
+        }
+
+        int fetchPackedBrightness(
+            BlockAndLightGetter getter,
+            int x, int y, int z,
+            BlockPos existingPos,
+            BlockPos.MutableBlockPos scratch
+        ) {
+            if (!DISABLE_LIGHT_LAYER_CACHE && LightLayerAccess.AVAILABLE) {
+                int state = lightLayerState;
+                if (state == LIGHT_LAYER_UNINIT) {
+                    state = initLightLayerCache(getter);
+                }
+                if (state == LIGHT_LAYER_ACTIVE) {
+                    int sx = x >> 4;
+                    int sy = y >> 4;
+                    int sz = z >> 4;
+                    int lsx = sx - minLightSecX;
+                    int lsy = sy - minLightSecY;
+                    int lsz = sz - minLightSecZ;
+                    if ((lsx | lsy | lsz) >= 0 && lsx < 3 && lsy < 3 && lsz < 3) {
+                        int secIdx = (lsy * 3 + lsz) * 3 + lsx;
+                        int secBit = 1 << secIdx;
+                        int blockLight = 0;
+                        BlockLightSectionStorage bSto = blockStorage;
+                        if (bSto != null) {
+                            DataLayerStorageMap<?> curBMap = LightLayerAccess.getVisibleSectionData(bSto);
+                            DataLayer bdl;
+                            if (curBMap == blockVisibleMap && (blockPopulatedMask & secBit) != 0) {
+                                bdl = blockLayers[secIdx];
+                            } else {
+                                if (curBMap == null) {
+                                    return fallbackPackedBrightness(getter, x, y, z, existingPos, scratch);
+                                }
+                                bdl = resolveBlockLayer(curBMap, sx, sy, sz, secIdx, secBit);
+                            }
+                            if (bdl != null) {
+                                blockLight = bdl.get(x & 15, y & 15, z & 15);
+                            }
+                        }
+
+                        int skyLight = 0;
+                        SkyLightSectionStorage sSto = skyStorage;
+                        if (sSto != null) {
+                            DataLayerStorageMap<?> curSMap = LightLayerAccess.getVisibleSectionData(sSto);
+                            int colIdx = lsz * 3 + lsx;
+                            int colBit = 1 << colIdx;
+                            int top;
+                            if (curSMap == skyVisibleMap && (skyColPopulatedMask & colBit) != 0) {
+                                top = skyColTop[colIdx];
+                            } else {
+                                if (!refreshSkyMapAndCol(curSMap, sx, sz, colIdx, colBit)) {
+                                    return fallbackPackedBrightness(getter, x, y, z, existingPos, scratch);
+                                }
+                                top = skyColTop[colIdx];
+                            }
+                            if (top == skyCurrentLowestY || sy >= top) {
+                                skyLight = 15;
+                            } else {
+                                DataLayer sdl = (skyPopulatedMask & secBit) != 0
+                                    ? skyLayers[secIdx]
+                                    : resolveSkyLayer(curSMap, sx, sy, sz, secIdx, secBit);
+                                if (sdl == null) {
+                                    return fallbackPackedBrightness(getter, x, y, z, existingPos, scratch);
+                                }
+                                skyLight = sdl.get(x & 15, y & 15, z & 15);
+                            }
+                        }
+
+                        if (STATS_ENABLED) localLightLayerHits++;
+                        return LightCoordsUtil.pack(blockLight, skyLight);
+                    }
+                }
+            }
+            return fallbackPackedBrightness(getter, x, y, z, existingPos, scratch);
+        }
+
+        long populateAoSample(
+            BlockAndTintGetter getter,
+            RegionBlockCache rbc,
+            int idx,
+            BlockPos.MutableBlockPos scratch,
+            int sInt
+        ) {
+            if (STATS_ENABLED) localFusedAoMisses++;
+            int dy = idx / 400;
+            int rem = idx - dy * 400;
+            int dz = rem / 20;
+            int dx = rem - dz * 20;
+            int x = baseX + dx;
+            int y = baseY + dy;
+            int z = baseZ + dz;
+            BlockState bs = rbc.getAt(idx, x, y, z);
+            if (bs == AirStates.AIR || bs == AirStates.CAVE_AIR) {
+                int packed = fetchPackedBrightness(getter, x, y, z, null, scratch);
+                float shade = (hasGeneralShadeWrites && shadeStamp[idx] == stamp) ? shadeVal[idx] : 1.0f;
+                long entry = packAoEntry(sInt, packed, shade, true, false);
+                aoPacked[idx] = entry;
+                return entry;
+            }
+            int light;
+            if (bs.emissiveRendering()) {
+                light = LightCoordsUtil.FULL_BRIGHT;
+            } else {
+                int packed = fetchPackedBrightness(getter, x, y, z, null, scratch);
+                int emission = bs.getLightEmission();
+                if (emission > 0) {
+                    int blockLight = LightCoordsUtil.block(packed);
+                    if (blockLight < emission) {
+                        packed = LightCoordsUtil.withBlock(packed, emission);
+                    }
+                }
+                light = packed;
+            }
+            float shade = (hasGeneralShadeWrites && shadeStamp[idx] == stamp)
+                ? shadeVal[idx]
+                : bs.getShadeBrightness(getter, scratch.set(x, y, z));
+            long entry = packAoEntry(sInt, light, shade, bs.isLightPermeable(), bs.isSolidRender());
+            aoPacked[idx] = entry;
+            return entry;
+        }
+
+        boolean populatePerm(RegionBlockCache rbc, int idx, int sInt) {
+            int dy = idx / 400;
+            int rem = idx - dy * 400;
+            int dz = rem / 20;
+            int dx = rem - dz * 20;
+            BlockState bs = rbc.getAt(idx, baseX + dx, baseY + dy, baseZ + dz);
+            if (bs == AirStates.AIR || bs == AirStates.CAVE_AIR) {
+                aoPacked[idx] = (sInt | AO_FLAG_PERMEABLE) & 0xFFFFFFFFL;
+                return true;
+            }
+            int flags = sInt;
+            boolean perm = bs.isLightPermeable();
+            if (perm) flags |= AO_FLAG_PERMEABLE;
+            if (bs.isSolidRender()) flags |= AO_FLAG_SOLID;
+            aoPacked[idx] = flags & 0xFFFFFFFFL;
+            return perm;
+        }
+
+        boolean populateSolid(RegionBlockCache rbc, int idx, int sInt) {
+            int dy = idx / 400;
+            int rem = idx - dy * 400;
+            int dz = rem / 20;
+            int dx = rem - dz * 20;
+            BlockState bs = rbc.getAt(idx, baseX + dx, baseY + dy, baseZ + dz);
+            if (bs == AirStates.AIR || bs == AirStates.CAVE_AIR) {
+                aoPacked[idx] = (sInt | AO_FLAG_PERMEABLE) & 0xFFFFFFFFL;
+                return false;
+            }
+            int flags = sInt;
+            if (bs.isLightPermeable()) flags |= AO_FLAG_PERMEABLE;
+            boolean solid = bs.isSolidRender();
+            if (solid) flags |= AO_FLAG_SOLID;
+            aoPacked[idx] = flags & 0xFFFFFFFFL;
+            return solid;
         }
 
         int getLightCoordsAt(
@@ -6447,13 +7169,13 @@ public final class RenderpearlTerrainAccel {
             short s = stamp;
             int packed;
             if (colorStamp[idx] == s) {
-                if (STATS_ENABLED) STAT_LIGHT_HITS.incrementAndGet();
+                if (STATS_ENABLED) localLightHits++;
                 packed = colorVal[idx];
             } else {
-                packed = LightCoordsUtil.BrightnessGetter.DEFAULT.packedBrightness(getter, scratch.set(x, y, z));
+                packed = fetchPackedBrightness(getter, x, y, z, null, scratch);
                 colorVal[idx] = packed;
                 colorStamp[idx] = s;
-                if (STATS_ENABLED) STAT_LIGHT_MISSES.incrementAndGet();
+                if (STATS_ENABLED) localLightMisses++;
             }
             int emission = state.getLightEmission();
             if (emission > 0) {
@@ -6474,13 +7196,13 @@ public final class RenderpearlTerrainAccel {
         ) {
             short s = stamp;
             if (shadeStamp[idx] == s) {
-                if (STATS_ENABLED) STAT_LIGHT_HITS.incrementAndGet();
+                if (STATS_ENABLED) localLightHits++;
                 return shadeVal[idx];
             }
             float v = state.getShadeBrightness(getter, scratch.set(x, y, z));
             shadeVal[idx] = v;
             shadeStamp[idx] = s;
-            if (STATS_ENABLED) STAT_LIGHT_MISSES.incrementAndGet();
+            if (STATS_ENABLED) localLightMisses++;
             return v;
         }
 
@@ -6516,26 +7238,26 @@ public final class RenderpearlTerrainAccel {
             if ((dx | dy | dz) >= 0 && dx < DIM && dy < DIM && dz < DIM) {
                 int idx = (dy * DIM + dz) * DIM + dx;
                 if (colorStamp[idx] == s) {
-                    if (STATS_ENABLED) STAT_LIGHT_HITS.incrementAndGet();
+                    if (STATS_ENABLED) localLightHits++;
                     return colorVal[idx];
                 }
-                int v = LightCoordsUtil.BrightnessGetter.DEFAULT.packedBrightness(getter, pos);
+                int v = fetchPackedBrightness(getter, x, y, z, pos, null);
                 colorVal[idx] = v;
                 colorStamp[idx] = s;
-                if (STATS_ENABLED) STAT_LIGHT_MISSES.incrementAndGet();
+                if (STATS_ENABLED) localLightMisses++;
                 return v;
             }
             long key = pos.asLong();
             int slot = mixSlot(key);
             if (fbColorStamp[slot] == s && fbColorKey[slot] == key) {
-                if (STATS_ENABLED) STAT_LIGHT_HITS.incrementAndGet();
+                if (STATS_ENABLED) localLightHits++;
                 return fbColorVal[slot];
             }
             int v = LightCoordsUtil.BrightnessGetter.DEFAULT.packedBrightness(getter, pos);
             fbColorKey[slot] = key;
             fbColorVal[slot] = v;
             fbColorStamp[slot] = s;
-            if (STATS_ENABLED) STAT_LIGHT_MISSES.incrementAndGet();
+            if (STATS_ENABLED) localLightMisses++;
             return v;
         }
 
@@ -6551,26 +7273,27 @@ public final class RenderpearlTerrainAccel {
             if ((dx | dy | dz) >= 0 && dx < DIM && dy < DIM && dz < DIM) {
                 int idx = (dy * DIM + dz) * DIM + dx;
                 if (shadeStamp[idx] == s) {
-                    if (STATS_ENABLED) STAT_LIGHT_HITS.incrementAndGet();
+                    if (STATS_ENABLED) localLightHits++;
                     return shadeVal[idx];
                 }
                 float v = state.getShadeBrightness(getter, pos);
                 shadeVal[idx] = v;
                 shadeStamp[idx] = s;
-                if (STATS_ENABLED) STAT_LIGHT_MISSES.incrementAndGet();
+                hasGeneralShadeWrites = true;
+                if (STATS_ENABLED) localLightMisses++;
                 return v;
             }
             long key = pos.asLong();
             int slot = mixSlot(key);
             if (fbShadeStamp[slot] == s && fbShadeKey[slot] == key) {
-                if (STATS_ENABLED) STAT_LIGHT_HITS.incrementAndGet();
+                if (STATS_ENABLED) localLightHits++;
                 return fbShadeVal[slot];
             }
             float v = state.getShadeBrightness(getter, pos);
             fbShadeKey[slot] = key;
             fbShadeVal[slot] = v;
             fbShadeStamp[slot] = s;
-            if (STATS_ENABLED) STAT_LIGHT_MISSES.incrementAndGet();
+            if (STATS_ENABLED) localLightMisses++;
             return v;
         }
 
