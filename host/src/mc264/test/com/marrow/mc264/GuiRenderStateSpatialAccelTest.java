@@ -57,6 +57,16 @@ public final class GuiRenderStateSpatialAccelTest {
         }
     }
 
+    private static class SubGuiRenderState extends GuiRenderState {
+        int upCalls;
+
+        @Override
+        public void up() {
+            upCalls++;
+            super.up();
+        }
+    }
+
     private record DummyElement(ScreenRectangle bounds) implements GuiElementRenderState {
         @Override
         public void buildVertices(VertexConsumer vc) {}
@@ -722,6 +732,79 @@ public final class GuiRenderStateSpatialAccelTest {
         addElem(midVanilla, pre1);
         addElem(midVanilla, pre2);
         assertStateParity("post-reset-resync", midVanilla, midToggle);
+
+        // 8b. Mid-stratum true -> false -> (non-overlapping add) -> true -> (overlapping add)
+        // must unsync on the disabled navigate so the re-enabled add falls back to vanilla.
+        setSpatialEnabled(true);
+        GuiRenderState tftToggle = new GuiRenderState();
+        setSpatialEnabled(false);
+        GuiRenderState tftVanilla = new GuiRenderState();
+        DummyElement first = new DummyElement(new ScreenRectangle(10, 10, 20, 20));
+        DummyElement nonOverlap = new DummyElement(new ScreenRectangle(300, 200, 40, 40));
+        DummyElement overlapSecond = new DummyElement(new ScreenRectangle(310, 210, 20, 20));
+        setSpatialEnabled(true);
+        addElem(tftToggle, first);
+        setSpatialEnabled(false);
+        addElem(tftVanilla, first);
+        // Flip OFF mid-stratum and add a non-overlapping element (hits tryNavigate while !active).
+        addElem(tftToggle, nonOverlap);
+        addElem(tftVanilla, nonOverlap);
+        GuiRenderStateSpatialAccel.SpatialIndex tftIdx =
+            (GuiRenderStateSpatialAccel.SpatialIndex) ((GuiRenderStateAccess) tftToggle).marrow$getSpatialIndex();
+        check(tftIdx != null && !tftIdx.synced, "tryNavigate while !active unsyncs SpatialIndex");
+        // Flip back ON in the same stratum and add an element overlapping nonOverlap.
+        setSpatialEnabled(true);
+        addElem(tftToggle, overlapSecond);
+        setSpatialEnabled(false);
+        addElem(tftVanilla, overlapSecond);
+        assertStateParity("mid-stratum-true-false-true-navigate", tftVanilla, tftToggle);
+
+        // 8c. Same mid-stratum true -> false -> true via encompasses (onEncompassesUp while !active).
+        setSpatialEnabled(true);
+        GuiRenderState encToggle = new GuiRenderState();
+        setSpatialEnabled(false);
+        GuiRenderState encVanilla = new GuiRenderState();
+        DummyElement encOuter = new DummyElement(new ScreenRectangle(0, 0, 100, 100));
+        DummyElement encInner = new DummyElement(new ScreenRectangle(10, 10, 20, 20));
+        DummyElement encOverlap = new DummyElement(new ScreenRectangle(15, 15, 10, 10));
+        setSpatialEnabled(true);
+        addElem(encToggle, encOuter);
+        setSpatialEnabled(false);
+        addElem(encVanilla, encOuter);
+        addElem(encToggle, encInner); // encompasses while !active -> up() + onEncompassesUp unsyncs
+        addElem(encVanilla, encInner);
+        GuiRenderStateSpatialAccel.SpatialIndex encIdx =
+            (GuiRenderStateSpatialAccel.SpatialIndex) ((GuiRenderStateAccess) encToggle).marrow$getSpatialIndex();
+        check(encIdx != null && !encIdx.synced, "onEncompassesUp while !active unsyncs SpatialIndex");
+        setSpatialEnabled(true);
+        addElem(encToggle, encOverlap);
+        setSpatialEnabled(false);
+        addElem(encVanilla, encOverlap);
+        assertStateParity("mid-stratum-true-false-true-encompasses", encVanilla, encToggle);
+
+        // 9. Exact-class guard: subclasses of GuiRenderState stay on vanilla with no SpatialIndex.
+        setSpatialEnabled(true);
+        SubGuiRenderState sub = new SubGuiRenderState();
+        addElem(sub, new DummyElement(new ScreenRectangle(0, 0, 50, 50)));
+        addElem(sub, new DummyElement(new ScreenRectangle(10, 10, 20, 20)));
+        sub.reset();
+        addElem(sub, new DummyElement(new ScreenRectangle(10, 10, 20, 20)));
+        check(((GuiRenderStateAccess) sub).marrow$getSpatialIndex() == null,
+            "GuiRenderState subclass never attaches SpatialIndex");
+        check(sub.upCalls > 0, "GuiRenderState subclass keeps its overridden up() calls");
+
+        // 10. onReset trims oversized buffers even when disabled (!active).
+        setSpatialEnabled(true);
+        GuiRenderState trimState = new GuiRenderState();
+        GuiRenderStateSpatialAccel.SpatialIndex trimIdx =
+            (GuiRenderStateSpatialAccel.SpatialIndex) ((GuiRenderStateAccess) trimState).marrow$getSpatialIndex();
+        check(trimIdx != null, "trimState initialized SpatialIndex");
+        trimIdx.layers[0].bounds = new int[32768];
+        trimIdx.hasOversized = true;
+        setSpatialEnabled(false);
+        trimState.reset();
+        check(!trimIdx.synced && !trimIdx.hasOversized && trimIdx.layers[0].bounds.length == 256,
+            "onReset while !active unsyncs and trims oversized buffers");
 
         String summary = GuiRenderStateSpatialAccel.statsSummary();
         check(summary.startsWith("[marrow-accel] gui_spatial "), "statsSummary format: " + summary);

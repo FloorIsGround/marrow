@@ -74,10 +74,16 @@ public final class GuiRenderStateSpatialAccel {
     static {
         reloadFlags();
         if (STATS) {
-            Runtime.getRuntime().addShutdownHook(new Thread(
+            Thread hook = new Thread(
                 () -> EntityCullBridge.printStatsLine(statsSummary()),
                 "marrow-gui-spatial-stats"
-            ));
+            );
+            hook.setDaemon(true);
+            try {
+                Runtime.getRuntime().addShutdownHook(hook);
+            } catch (IllegalStateException ignored) {
+                // JVM is already shutting down.
+            }
         }
     }
 
@@ -129,6 +135,11 @@ public final class GuiRenderStateSpatialAccel {
      */
     public static void onEncompassesUp(GuiRenderState state, ScreenRectangle bounds) {
         if (!active) {
+            GuiRenderStateAccess acc = (GuiRenderStateAccess) state;
+            SpatialIndex idx = (SpatialIndex) acc.marrow$getSpatialIndex();
+            if (idx != null && idx.synced) {
+                idx.unsync();
+            }
             return;
         }
         GuiRenderStateAccess acc = (GuiRenderStateAccess) state;
@@ -163,6 +174,11 @@ public final class GuiRenderStateSpatialAccel {
      */
     public static boolean tryNavigate(GuiRenderState state, ScreenRectangle bounds) {
         if (!active) {
+            GuiRenderStateAccess acc = (GuiRenderStateAccess) state;
+            SpatialIndex idx = (SpatialIndex) acc.marrow$getSpatialIndex();
+            if (idx != null && idx.synced) {
+                idx.unsync();
+            }
             return false;
         }
         GuiRenderStateAccess acc = (GuiRenderStateAccess) state;
@@ -227,6 +243,9 @@ public final class GuiRenderStateSpatialAccel {
 
     /** Hooked at {@code TAIL} of {@code GuiRenderState.nextStratum()}. */
     public static void onNextStratum(GuiRenderState state) {
+        if (state.getClass() != GuiRenderState.class) {
+            return;
+        }
         GuiRenderStateAccess acc = (GuiRenderStateAccess) state;
         if (!active) {
             SpatialIndex idx = (SpatialIndex) acc.marrow$getSpatialIndex();
@@ -249,11 +268,19 @@ public final class GuiRenderStateSpatialAccel {
     /** Hooked at {@code TAIL} of {@code GuiRenderState.reset()}. */
     public static void onReset(GuiRenderState state) {
         refreshActive();
+        if (state.getClass() != GuiRenderState.class) {
+            return;
+        }
         GuiRenderStateAccess acc = (GuiRenderStateAccess) state;
         SpatialIndex idx = (SpatialIndex) acc.marrow$getSpatialIndex();
         if (!active) {
-            if (idx != null && idx.synced) {
-                idx.unsync();
+            if (idx != null) {
+                if (idx.synced) {
+                    idx.unsync();
+                }
+                if (idx.hasOversized) {
+                    idx.trimAfterReset();
+                }
             }
             return;
         }
@@ -514,8 +541,8 @@ public final class GuiRenderStateSpatialAccel {
             if (nextLayer == this.layerCount && nextLayer <= MAX_LAYER_INDEX) {
                 appendLayer(cur);
             } else {
-                // Unexpected external mutation of Node.up; fail safe to vanilla.
-                this.synced = false;
+                // Unexpected external mutation of Node.up; fail safe to vanilla and drop node refs.
+                unsync();
             }
         }
 

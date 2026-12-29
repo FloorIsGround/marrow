@@ -43,7 +43,7 @@ public final class Mc264SceneHooks {
     /**
      * Zero-reflection accessor interface injected onto {@code GuiRenderState} so
      * {@code GuiRenderStateSpatialAccel} attaches per-instance spatial state and accesses
-     * {@code current} and {@code lastElementBounds} without reflection or {@code VarHandle}.
+     * {@code current} without reflection or {@code VarHandle}.
      */
     public interface GuiRenderStateAccess {
         /** Returns the attached per-instance spatial index, or {@code null}. */
