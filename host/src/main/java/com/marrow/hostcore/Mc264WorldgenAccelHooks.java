@@ -193,6 +193,10 @@ public final class Mc264WorldgenAccelHooks {
         /**
          * Replaces {@code this.data} with a new {@code PalettedContainer$Data} carrying
          * {@code newStorage} when {@code this.data != null && this.data.storage() == expectedStorage}.
+         *
+         * <p>Caller MUST hold {@code PalettedContainer.acquire()} on the owning thread (server
+         * thread for {@code ServerLevel}, render thread for {@code ClientLevel}) across reading
+         * {@code expectedStorage} and calling this method.
          */
         default boolean marrow$replaceStorage(Object expectedStorage, Object newStorage) {
             return false;

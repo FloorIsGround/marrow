@@ -3344,7 +3344,46 @@ public final class Mc264WorldgenAdditionsTest {
                 check(Arrays.equals(strata, decoded), "pure long[] len=" + len + " round-trip exact");
             }
 
-            // 3. PendingRing FIFO wrap-around, growth, and clear.
+            // 3. Lz4BlockCodec exact length bounds and overflow guards.
+            byte[] literal4095 = new byte[4095];
+            new java.util.Random(0x12345678L).nextBytes(literal4095);
+            short[] ht = new short[4096];
+            // Exact size for 4095 literal bytes (no 4-byte match) is 1 + (1 + (4095 - 15) / 255) + 4095 = 4113 bytes.
+            check(Lz4BlockCodec.compressBlock(literal4095, 4095, new byte[4112], 4112, ht) == -1,
+                "compressBlock rejects lastRun=4095 when maxOut==4112 without OOB");
+            byte[] out4113 = new byte[4113];
+            int exactLen = Lz4BlockCodec.compressBlock(literal4095, 4095, out4113, 4113, ht);
+            check(exactLen == 4113, "compressBlock writes exact 4113 bytes for incompressible 4095-byte block");
+            byte[] roundTrip4095 = new byte[4095];
+            Lz4BlockCodec.decompressBlock(Arrays.copyOf(out4113, exactLen), roundTrip4095, 4095);
+            check(Arrays.equals(literal4095, roundTrip4095), "compressBlock 4095-byte round-trip exact");
+
+            boolean rejectedOversize = false;
+            try {
+                Lz4BlockCodec.decompressInto(new byte[1], Lz4BlockCodec.MAX_COMPRESS_LONGS + 1, new long[1]);
+            } catch (IllegalArgumentException expected) {
+                rejectedOversize = true;
+            }
+            check(rejectedOversize, "decompressInto rejects rawLongs > MAX_COMPRESS_LONGS");
+            boolean rejectedIntMax = false;
+            try {
+                Lz4BlockCodec.decompressInto(new byte[1], Integer.MAX_VALUE, new long[1]);
+            } catch (IllegalArgumentException expected) {
+                rejectedIntMax = true;
+            }
+            check(rejectedIntMax, "decompressInto rejects Integer.MAX_VALUE without shift overflow");
+            boolean rejectedMalformedLit = false;
+            try {
+                byte[] evilLit = new byte[64];
+                evilLit[0] = (byte) 0xF0;
+                Arrays.fill(evilLit, 1, 64, (byte) 0xFF);
+                Lz4BlockCodec.decompressBlock(evilLit, new byte[32], 32);
+            } catch (IllegalStateException expected) {
+                rejectedMalformedLit = true;
+            }
+            check(rejectedMalformedLit, "decompressBlock rejects overflowing literal length");
+
+            // 4. PendingRing FIFO wrap-around, growth, clear, and runtime toggle-off helpers.
             DormantChunkCompression.PendingRing ring = new DormantChunkCompression.PendingRing();
             for (int i = 0; i < 600; i++) {
                 ring.enqueue(i * 17L, i + 10L);
@@ -3357,6 +3396,8 @@ public final class Mc264WorldgenAdditionsTest {
             check(ring.isEmpty(), "PendingRing drained empty");
             ring.clear();
             check(ring.isEmpty(), "PendingRing cleared");
+            DormantChunkCompression.clearServerIfPending();
+            DormantChunkCompression.clearClientIfPending();
         }
 
         private static void testCompressedBitStorageParity() {
@@ -3487,6 +3528,46 @@ public final class Mc264WorldgenAdditionsTest {
                     check(ok[t], "race round=" + round + " thread=" + t + " bit-exact");
                 }
             }
+
+            // 4. Re-entrant getAll(IntConsumer) touching another CompressedBitStorage on the same thread.
+            net.minecraft.util.SimpleBitStorage outerRef = new net.minecraft.util.SimpleBitStorage(4, 4096);
+            net.minecraft.util.SimpleBitStorage innerRef = new net.minecraft.util.SimpleBitStorage(4, 4096);
+            for (int i = 0; i < 4096; i++) {
+                outerRef.set(i, (i >>> 8) & 15);
+                innerRef.set(i, (15 - (i >>> 8)) & 15);
+            }
+            CompressedBitStorage outerCbs = CompressedBitStorage.tryCompress(outerRef);
+            CompressedBitStorage innerCbs = CompressedBitStorage.tryCompress(innerRef);
+            check(outerCbs != null && innerCbs != null, "re-entrant test storages compressed");
+            int[] outerSeen = new int[4096];
+            int[] outerPos = new int[1];
+            int[] innerCheckFails = new int[1];
+            outerCbs.getAll(v -> {
+                int idx = outerPos[0]++;
+                outerSeen[idx] = v;
+                if (idx == 100 || idx == 2048) {
+                    int[] innerOut = new int[4096];
+                    innerCbs.unpack(innerOut);
+                    for (int j = 0; j < 4096; j++) {
+                        if (innerOut[j] != ((15 - (j >>> 8)) & 15)) {
+                            innerCheckFails[0]++;
+                            break;
+                        }
+                    }
+                    int[] innerAllPos = new int[1];
+                    innerCbs.getAll(iv -> {
+                        int k = innerAllPos[0]++;
+                        if (iv != ((15 - (k >>> 8)) & 15)) {
+                            innerCheckFails[0]++;
+                        }
+                    });
+                }
+            });
+            check(outerPos[0] == 4096 && innerCheckFails[0] == 0, "re-entrant getAll inner values exact");
+            for (int i = 0; i < 4096; i++) {
+                check(outerSeen[i] == ((i >>> 8) & 15), "re-entrant getAll outer idx=" + i + " uncorrupted");
+            }
+            check(outerCbs.isCompressed() && innerCbs.isCompressed(), "re-entrant getAll keeps both compressed");
         }
 
         private static int countActive(short[] rowActive) {

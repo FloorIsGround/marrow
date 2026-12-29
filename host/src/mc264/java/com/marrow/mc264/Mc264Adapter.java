@@ -9812,6 +9812,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             } else {
                 DormantChunkCompression.onClientTick(mc.level != null ? asLevel(mc.level) : null, 0, 0, false);
             }
+        } else {
+            DormantChunkCompression.clearClientIfPending();
         }
         ad.syncViewport(mc);
         if (ad.packSyncClient != null) {
@@ -16713,6 +16715,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             Mc264ExplosionAnimalOps.tickActivePanics();
             if (WorldgenAccelState.isCompressDormantEnabled()) {
                 DormantChunkCompression.onServerTick(srv);
+            } else {
+                DormantChunkCompression.clearServerIfPending();
             }
         }
         if (ad.runtime.isDedicatedServer()) {

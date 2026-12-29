@@ -50,11 +50,13 @@ final class DormantChunkCompression {
 
     // Server-thread-only state.
     private static final WeakHashMap<ServerLevel, PendingRing> SERVER_RINGS = new WeakHashMap<>();
+    private static volatile boolean serverHasPending;
     private static long serverTick;
 
     // Client-render-thread-only state (typed as Level so this class has zero client-only references).
     private static WeakReference<Level> activeClientLevel = new WeakReference<>(null);
     private static final PendingRing CLIENT_RING = new PendingRing();
+    private static volatile boolean clientHasPending;
     private static long clientTick;
 
     private DormantChunkCompression() {}
@@ -129,12 +131,32 @@ final class DormantChunkCompression {
         }
     }
 
+    static void clearServerIfPending() {
+        if (serverHasPending) {
+            clearServerRings();
+        }
+    }
+
+    private static synchronized void clearServerRings() {
+        SERVER_RINGS.clear();
+        serverHasPending = false;
+    }
+
+    static void clearClientIfPending() {
+        if (clientHasPending) {
+            CLIENT_RING.clear();
+            activeClientLevel = new WeakReference<>(null);
+            clientHasPending = false;
+        }
+    }
+
     static synchronized void onServerChunkLoaded(ServerLevel level, ChunkPos pos) {
         if (level == null || pos == null || !WorldgenAccelState.isCompressDormantEnabled()) {
             return;
         }
         PendingRing ring = SERVER_RINGS.computeIfAbsent(level, ignored -> new PendingRing());
         ring.enqueue(pos.pack(), serverTick + SERVER_GRACE_TICKS);
+        serverHasPending = true;
     }
 
     static synchronized void onServerTick(MinecraftServer srv) {
@@ -142,14 +164,17 @@ final class DormantChunkCompression {
             if (!SERVER_RINGS.isEmpty()) {
                 SERVER_RINGS.clear();
             }
+            serverHasPending = false;
             return;
         }
         serverTick++;
         if (SERVER_RINGS.isEmpty()) {
+            serverHasPending = false;
             return;
         }
         long deadline = System.nanoTime() + SERVER_BUDGET_NS;
         int processed = 0;
+        boolean anyRemaining = false;
         Iterator<Map.Entry<ServerLevel, PendingRing>> it = SERVER_RINGS.entrySet().iterator();
         while (it.hasNext() && processed < MAX_CHUNKS_PER_TICK) {
             Map.Entry<ServerLevel, PendingRing> entry = it.next();
@@ -161,6 +186,9 @@ final class DormantChunkCompression {
             }
             ServerChunkCache src = level.getChunkSource();
             if (src == null) {
+                if (!ring.isEmpty()) {
+                    anyRemaining = true;
+                }
                 continue;
             }
             int inspected = 0;
@@ -181,17 +209,20 @@ final class DormantChunkCompression {
                     continue;
                 }
                 int n = compressChunkSections(chunk);
-                if (n > 0) {
-                    if (WorldgenAccelState.STATS) {
-                        WorldgenAccelState.dormantSrvComp.add(n);
-                    }
-                    processed++;
-                    if (System.nanoTime() >= deadline) {
-                        return;
-                    }
+                if (n > 0 && WorldgenAccelState.STATS) {
+                    WorldgenAccelState.dormantSrvComp.add(n);
+                }
+                processed++;
+                if (System.nanoTime() >= deadline) {
+                    serverHasPending = true;
+                    return;
                 }
             }
+            if (!ring.isEmpty()) {
+                anyRemaining = true;
+            }
         }
+        serverHasPending = anyRemaining || it.hasNext();
     }
 
     static void onClientChunkLoaded(Level level, ChunkPos pos) {
@@ -203,6 +234,7 @@ final class DormantChunkCompression {
             CLIENT_RING.clear();
         }
         CLIENT_RING.enqueue(pos.pack(), clientTick + CLIENT_GRACE_TICKS);
+        clientHasPending = true;
     }
 
     static void onClientTick(Level level, int camCx, int camCz, boolean hasCam) {
@@ -211,15 +243,18 @@ final class DormantChunkCompression {
                 CLIENT_RING.clear();
                 activeClientLevel = new WeakReference<>(null);
             }
+            clientHasPending = false;
             return;
         }
         clientTick++;
         if (activeClientLevel.get() != level) {
             activeClientLevel = new WeakReference<>(level);
             CLIENT_RING.clear();
+            clientHasPending = false;
             return;
         }
         if (CLIENT_RING.isEmpty()) {
+            clientHasPending = false;
             return;
         }
         ChunkSource src = level.getChunkSource();
@@ -250,16 +285,15 @@ final class DormantChunkCompression {
                 }
             }
             int n = compressChunkSections(chunk);
-            if (n > 0) {
-                if (WorldgenAccelState.STATS) {
-                    WorldgenAccelState.dormantCliComp.add(n);
-                }
-                processed++;
-                if (System.nanoTime() >= deadline) {
-                    break;
-                }
+            if (n > 0 && WorldgenAccelState.STATS) {
+                WorldgenAccelState.dormantCliComp.add(n);
+            }
+            processed++;
+            if (System.nanoTime() >= deadline) {
+                break;
             }
         }
+        clientHasPending = !CLIENT_RING.isEmpty();
     }
 
     /** Compresses all eligible non-uniform block-state sections in {@code chunk}. */
@@ -288,46 +322,60 @@ final class DormantChunkCompression {
      * Compresses {@code container}'s backing {@link SimpleBitStorage} in place via
      * {@link PackBridge#marrow$replaceStorage(Object, Object)}.
      *
+     * <p>Owning-thread-only precondition: must only be called on the server thread (for
+     * {@code ServerLevel} chunks) or the render thread (for {@code ClientLevel} chunks). Acquires
+     * {@code container.acquire()} across the read, compression, and {@code data} swap so any
+     * concurrent off-thread mutation is caught identically to vanilla {@code read}/{@code write}
+     * when {@code ThreadingDetector} elision is disabled.
+     *
      * @return {@code true} if the container's storage was replaced with a {@link CompressedBitStorage}.
      */
     static boolean compressContainer(PalettedContainer<?> container) {
         if (!(container instanceof PackBridge pb)) {
             return false;
         }
-        Object[] snap = TL_SNAP.get();
-        pb.marrow$readPackData(snap);
-        Object stoObj = snap[1];
-        snap[0] = null;
-        snap[1] = null;
+        container.acquire();
+        try {
+            Object[] snap = TL_SNAP.get();
+            pb.marrow$readPackData(snap);
+            Object stoObj = snap[1];
+            snap[0] = null;
+            snap[1] = null;
 
-        SimpleBitStorage src = null;
-        if (stoObj instanceof SimpleBitStorage sbs) {
-            src = sbs;
-        } else if (stoObj instanceof CompressedBitStorage existing) {
-            // Re-compress only if a previously compressed storage was promoted and is dormant again.
-            src = existing.inflatedOrNull();
-            if (src == null) {
+            SimpleBitStorage src = null;
+            if (stoObj instanceof SimpleBitStorage sbs) {
+                src = sbs;
+            } else if (stoObj instanceof CompressedBitStorage existing) {
+                // Re-compress only if a previously compressed storage was promoted and is dormant again.
+                src = existing.inflatedOrNull();
+                if (src == null) {
+                    return false;
+                }
+            } else {
                 return false;
             }
-        } else {
-            return false;
-        }
 
-        CompressedBitStorage compressed = CompressedBitStorage.tryCompress(src);
-        if (compressed == null) {
-            if (WorldgenAccelState.STATS) {
-                WorldgenAccelState.dormantSectionsSkipped.increment();
+            CompressedBitStorage compressed = CompressedBitStorage.tryCompress(src);
+            if (compressed == null) {
+                if (WorldgenAccelState.STATS) {
+                    WorldgenAccelState.dormantSectionsSkipped.increment();
+                }
+                return false;
+            }
+            // Capture compressed byte count before publishing so an immediate concurrent inflation
+            // on another reader thread cannot record 0 bytes.
+            int compBytes = compressed.compressedBytes();
+            if (pb.marrow$replaceStorage(stoObj, compressed)) {
+                if (WorldgenAccelState.STATS) {
+                    WorldgenAccelState.dormantSectionsCompressed.increment();
+                    WorldgenAccelState.dormantBytesRaw.add((long) compressed.rawLength() << 3);
+                    WorldgenAccelState.dormantBytesCompressed.add(compBytes);
+                }
+                return true;
             }
             return false;
+        } finally {
+            container.release();
         }
-        if (pb.marrow$replaceStorage(stoObj, compressed)) {
-            if (WorldgenAccelState.STATS) {
-                WorldgenAccelState.dormantSectionsCompressed.increment();
-                WorldgenAccelState.dormantBytesRaw.add((long) compressed.rawLength() << 3);
-                WorldgenAccelState.dormantBytesCompressed.add(compressed.compressedBytes());
-            }
-            return true;
-        }
-        return false;
     }
 }

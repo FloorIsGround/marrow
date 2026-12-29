@@ -47,6 +47,7 @@ final class Lz4BlockCodec {
         byte[] outBuf = new byte[4352];
         final short[] hashTable = new short[HASH_SIZE];
         long[] longBuf = new long[512];
+        boolean longBufInUse;
 
         byte[] ensureIn(int bytes) {
             if (inBuf.length < bytes) {
@@ -72,9 +73,40 @@ final class Lz4BlockCodec {
 
     private Lz4BlockCodec() {}
 
-    /** Returns a thread-local scratch {@code long[]} of at least {@code minLongs} elements. */
+    /**
+     * Returns a thread-local scratch {@code long[]} of at least {@code minLongs} elements for
+     * leaf (non-callback) scopes. Allocates a fresh array if the thread-local buffer is currently
+     * held by a callback scope via {@link #acquireLongScratch(int)}.
+     */
     static long[] borrowLongScratch(int minLongs) {
-        return TL_SCRATCH.get().ensureLongs(minLongs);
+        Scratch sc = TL_SCRATCH.get();
+        if (sc.longBufInUse) {
+            return new long[minLongs];
+        }
+        return sc.ensureLongs(minLongs);
+    }
+
+    /**
+     * Acquires the thread-local scratch {@code long[]} across caller callbacks (e.g.
+     * {@code BitStorage.getAll(IntConsumer)}). Allocates a fresh array only on re-entry on the
+     * same thread. Must be paired with {@link #releaseLongScratch(long[])} in a {@code finally}
+     * block.
+     */
+    static long[] acquireLongScratch(int minLongs) {
+        Scratch sc = TL_SCRATCH.get();
+        if (!sc.longBufInUse) {
+            sc.longBufInUse = true;
+            return sc.ensureLongs(minLongs);
+        }
+        return new long[minLongs];
+    }
+
+    /** Releases a scratch buffer obtained from {@link #acquireLongScratch(int)}. */
+    static void releaseLongScratch(long[] buf) {
+        Scratch sc = TL_SCRATCH.get();
+        if (sc.longBuf == buf) {
+            sc.longBufInUse = false;
+        }
     }
 
     /**
@@ -117,7 +149,8 @@ final class Lz4BlockCodec {
      * heap arrays.
      */
     static void decompressInto(byte[] compressed, int rawLongs, long[] dst) {
-        if (compressed == null || rawLongs < 0 || dst == null || dst.length < rawLongs) {
+        if (compressed == null || rawLongs < 0 || rawLongs > MAX_COMPRESS_LONGS
+                || dst == null || dst.length < rawLongs) {
             throw new IllegalArgumentException("Invalid LZ4 decompress target");
         }
         if (rawLongs == 0) {
@@ -173,7 +206,8 @@ final class Lz4BlockCodec {
 
                 while (true) {
                     int litLen = ip - anchor;
-                    if (op + 1 + litLen + (litLen >>> 8) + 4 > maxOut) {
+                    int litNeed = 1 + extraLenBytes(litLen) + litLen + 2;
+                    if (litNeed > maxOut - op) {
                         return -1;
                     }
                     int tokenPos = op++;
@@ -205,7 +239,7 @@ final class Lz4BlockCodec {
                         ref++;
                     }
                     int matchCode = ip - matchStart;
-                    if (op + (matchCode >>> 8) + 2 > maxOut) {
+                    if (extraLenBytes(matchCode) > maxOut - op) {
                         return -1;
                     }
                     if (matchCode >= 15) {
@@ -234,7 +268,8 @@ final class Lz4BlockCodec {
         }
 
         int lastRun = srcLen - anchor;
-        if (op + 1 + lastRun + (lastRun >>> 8) + 1 > maxOut) {
+        int lastNeed = 1 + extraLenBytes(lastRun) + lastRun;
+        if (lastNeed > maxOut - op) {
             return -1;
         }
         if (lastRun >= 15) {
@@ -264,10 +299,13 @@ final class Lz4BlockCodec {
                         throw new IllegalStateException("Truncated LZ4 literal length");
                     }
                     add = src[ip++] & 0xFF;
+                    if (add > (dstLen - op) - litLen) {
+                        throw new IllegalStateException("LZ4 literal out of bounds");
+                    }
                     litLen += add;
                 } while (add == 255);
             }
-            if (ip + litLen > srcLen || op + litLen > dstLen) {
+            if (litLen > srcLen - ip || litLen > dstLen - op) {
                 throw new IllegalStateException("LZ4 literal out of bounds");
             }
             if (litLen > 0) {
@@ -278,7 +316,7 @@ final class Lz4BlockCodec {
             if (ip == srcLen) {
                 break;
             }
-            if (ip + 2 > srcLen) {
+            if (srcLen - ip < 2) {
                 throw new IllegalStateException("Truncated LZ4 match offset");
             }
             int offset = (src[ip++] & 0xFF) | ((src[ip++] & 0xFF) << 8);
@@ -293,10 +331,13 @@ final class Lz4BlockCodec {
                         throw new IllegalStateException("Truncated LZ4 match length");
                     }
                     add = src[ip++] & 0xFF;
+                    if (add > (dstLen - op) - matchLen) {
+                        throw new IllegalStateException("LZ4 match out of bounds");
+                    }
                     matchLen += add;
                 } while (add == 255);
             }
-            if (op + matchLen > dstLen) {
+            if (matchLen > dstLen - op) {
                 throw new IllegalStateException("LZ4 match out of bounds");
             }
             if (offset >= matchLen) {
@@ -320,6 +361,10 @@ final class Lz4BlockCodec {
 
     private static int hash4(int seq) {
         return (seq * 0x9E3779B1) >>> HASH_SHIFT;
+    }
+
+    private static int extraLenBytes(int len) {
+        return len >= 15 ? 1 + (len - 15) / 255 : 0;
     }
 
     private static int writeLen(byte[] out, int op, int len) {

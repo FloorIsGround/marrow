@@ -196,20 +196,24 @@ public final class CompressedBitStorage implements BitStorage {
             inf.getAll(consumer);
             return;
         }
-        long[] scratch = Lz4BlockCodec.borrowLongScratch(rawLength);
-        readRawReadOnly(scratch);
-        int valuesPerLong = 64 / bits;
-        long mask = (1L << bits) - 1L;
-        int idx = 0;
-        for (int w = 0; w < rawLength; w++) {
-            long word = scratch[w];
-            for (int lane = 0; lane < valuesPerLong; lane++) {
-                consumer.accept((int) (word & mask));
-                word >>>= bits;
-                if (++idx >= size) {
-                    return;
+        long[] scratch = Lz4BlockCodec.acquireLongScratch(rawLength);
+        try {
+            readRawReadOnly(scratch);
+            int valuesPerLong = 64 / bits;
+            long mask = (1L << bits) - 1L;
+            int idx = 0;
+            for (int w = 0; w < rawLength; w++) {
+                long word = scratch[w];
+                for (int lane = 0; lane < valuesPerLong; lane++) {
+                    consumer.accept((int) (word & mask));
+                    word >>>= bits;
+                    if (++idx >= size) {
+                        return;
+                    }
                 }
             }
+        } finally {
+            Lz4BlockCodec.releaseLongScratch(scratch);
         }
     }
 

@@ -285,15 +285,22 @@ public final class Mc264StorageAccelHooksTest {
 
         Path wgStateCls = base.resolve("com/marrow/mc264/WorldgenAccelState.class");
         Path wgRtCls = base.resolve("com/marrow/mc264/WorldgenAccelRuntime.class");
+        Path cbsCls = base.resolve("com/marrow/mc264/CompressedBitStorage.class");
+        Path dormantCls = base.resolve("com/marrow/mc264/DormantChunkCompression.class");
         check(Files.isRegularFile(wgStateCls), "WorldgenAccelState.class present");
         check(Files.isRegularFile(wgRtCls), "WorldgenAccelRuntime.class present");
+        check(Files.isRegularFile(cbsCls), "CompressedBitStorage.class present");
+        check(Files.isRegularFile(dormantCls), "DormantChunkCompression.class present");
         List<Path> wgProdClasses = new ArrayList<>();
         wgProdClasses.add(wgStateCls);
         wgProdClasses.add(wgRtCls);
+        wgProdClasses.add(cbsCls);
+        wgProdClasses.add(dormantCls);
         try (Stream<Path> walk = Files.list(base.resolve("com/marrow/mc264"))) {
             walk.filter(p -> {
                 String fn = p.getFileName().toString();
-                return (fn.startsWith("WorldgenAccelRuntime$") || fn.startsWith("WorldgenAccelState$"))
+                return (fn.startsWith("WorldgenAccelRuntime$") || fn.startsWith("WorldgenAccelState$")
+                        || fn.startsWith("CompressedBitStorage$") || fn.startsWith("DormantChunkCompression$"))
                     && fn.endsWith(".class");
             }).forEach(wgProdClasses::add);
         }

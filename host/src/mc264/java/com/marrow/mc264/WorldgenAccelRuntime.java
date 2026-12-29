@@ -975,20 +975,18 @@ public final class WorldgenAccelRuntime {
         }
 
         int bits;
-        long[] raw;
+        SimpleBitStorage simpleSrc = null;
+        CompressedBitStorage compressedSrc = null;
         int rawWords;
         if (storage.getClass() == SimpleBitStorage.class) {
-            SimpleBitStorage sbs = (SimpleBitStorage) storage;
-            bits = sbs.getBits();
-            raw = sbs.getRaw();
-            rawWords = raw != null ? raw.length : -1;
+            simpleSrc = (SimpleBitStorage) storage;
+            bits = simpleSrc.getBits();
+            long[] sRaw = simpleSrc.getRaw();
+            rawWords = sRaw != null ? sRaw.length : -1;
         } else if (storage instanceof CompressedBitStorage cbs) {
+            compressedSrc = cbs;
             bits = cbs.getBits();
             rawWords = cbs.rawLength();
-            if (bits < 1 || bits > 8 || rawWords <= 0) {
-                return recordPackFallback();
-            }
-            raw = cbs.readRawReadOnly(Lz4BlockCodec.borrowLongScratch(rawWords));
         } else {
             return recordPackFallback();
         }
@@ -1002,7 +1000,13 @@ public final class WorldgenAccelRuntime {
         }
         int valuesPerLong = 64 / bits;
         int expectedWords = (entryCount + valuesPerLong - 1) / valuesPerLong;
-        if (raw == null || rawWords != expectedWords) {
+        if (rawWords != expectedWords) {
+            return recordPackFallback();
+        }
+        long[] raw = compressedSrc != null
+            ? compressedSrc.readRawReadOnly(Lz4BlockCodec.borrowLongScratch(rawWords))
+            : simpleSrc.getRaw();
+        if (raw == null) {
             return recordPackFallback();
         }
 
