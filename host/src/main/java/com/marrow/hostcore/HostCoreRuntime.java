@@ -4120,6 +4120,7 @@ public final class HostCoreRuntime {
         "marrow.accel.sim_blocks",
         "marrow.accel.ticks",
         "marrow.accel.physics",
+        "marrow.accel.ai",
         PROP_ALLOW_SOURCE_MODS,
         "marrow.allowWorldDowngrade",
         "marrow.backend",
@@ -4331,6 +4332,7 @@ public final class HostCoreRuntime {
                 || "marrow.accel.sim_blocks".equals(name)
                 || "marrow.accel.ticks".equals(name)
                 || "marrow.accel.physics".equals(name)
+                || "marrow.accel.ai".equals(name)
                 || CpuIsaCheck.PROP_ALLOW_LEGACY.equals(name)) {
             return false;
         }

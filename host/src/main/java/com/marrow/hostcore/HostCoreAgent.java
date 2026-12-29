@@ -1248,6 +1248,8 @@ public final class HostCoreAgent {
         public static final String PATCH_SET_TICK_ACCEL = "Mc264TickAccelHooks";
         /** Patch-set name for optional {@link Mc264EntityPhysicsAccelHooks}. */
         public static final String PATCH_SET_ENTITY_PHYSICS_ACCEL = "Mc264EntityPhysicsAccelHooks";
+        /** Patch-set name for optional {@link Mc264EntityAiAccelHooks}. */
+        public static final String PATCH_SET_ENTITY_AI_ACCEL = "Mc264EntityAiAccelHooks";
 
         static final String DIAG_TRANSFORM_ERROR = "MC264_TRANSFORM_ERROR";
         static final String DIAG_MISSING_TARGET = "MC264_MISSING_TARGET";
@@ -1440,6 +1442,12 @@ public final class HostCoreAgent {
                     false,
                     Mc264EntityPhysicsAccelHooks.targetClasses(dedicatedServer),
                     (cls, bytes, r) -> Mc264EntityPhysicsAccelHooks.patchClass(cls, bytes, dedicatedServer, r)
+                ),
+                new PatchSet(
+                    PATCH_SET_ENTITY_AI_ACCEL,
+                    false,
+                    Mc264EntityAiAccelHooks.targetClasses(dedicatedServer),
+                    (cls, bytes, r) -> Mc264EntityAiAccelHooks.patchClass(cls, bytes, dedicatedServer, r)
                 )
             );
         }
