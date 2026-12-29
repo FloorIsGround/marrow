@@ -423,6 +423,7 @@ public final class RenderpearlTerrainAccel {
     private static int pendingDirtyCount;
     private static volatile boolean pendingDirtyOverflow = true;
     private static final long[] dirtyDrainScratch = new long[MAX_PENDING_DIRTY_NODES];
+    private static final long[] dirtyEpochScratch = new long[1];
     private static final int[] dirtyVisIdxScratch = new int[MAX_PENDING_DIRTY_NODES];
     private static final Long2IntOpenHashMap dirtyVisIndex = new Long2IntOpenHashMap(256);
     private static long dirtyVisIndexEpoch = -1L;
@@ -3198,20 +3199,8 @@ public final class RenderpearlTerrainAccel {
             extractDeferredDirty(tracker, level, levelRenderState.sectionUpdateRenderStates);
             return true;
         }
-        int drained;
-        synchronized (DIRTY_QUEUE_LOCK) {
-            de = dirtyMutationEpoch;
-            if (!pendingDirtyOverflow) {
-                drained = pendingDirtyCount;
-                if (drained > 0) {
-                    System.arraycopy(pendingDirtyNodes, 0, dirtyDrainScratch, 0, drained);
-                }
-            } else {
-                drained = -1;
-            }
-            pendingDirtyCount = 0;
-            pendingDirtyOverflow = false;
-        }
+        int drained = drainPendingDirtyNodes(dirtyDrainScratch, dirtyEpochScratch);
+        de = dirtyEpochScratch[0];
         ObjectArrayList<SectionRenderDispatcher.RenderSection> vis = levelRenderer.visibleSections();
         List<SectionUpdateRenderState> out = levelRenderState.sectionUpdateRenderStates;
         boolean handled = false;

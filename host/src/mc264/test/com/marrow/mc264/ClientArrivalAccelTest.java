@@ -1565,6 +1565,18 @@ public final class ClientArrivalAccelTest {
             int dFull = RenderpearlTerrainAccel.drainPendingDirtyNodes(drainedBuf, epOut);
             check(dFull == RenderpearlTerrainAccel.MAX_PENDING_DIRTY_NODES,
                 "i3937: MAX_PENDING_DIRTY_NODES distinct + duplicate calls collapse cleanly, got " + dFull);
+            // Repeated multi-frame drains (> 1024 cumulative distinct nodes) and re-dirtying the
+            // same node on consecutive frames must advance the hash stamp without dropping or
+            // wedging the open-addressed table.
+            for (int frame = 0; frame < 4; frame++) {
+                RenderpearlTerrainAccel.onSectionMarkedDirty(99_999L);
+                for (int i = 0; i < 300; i++) {
+                    RenderpearlTerrainAccel.onSectionMarkedDirty(30_000L + frame * 300L + i);
+                }
+                int df = RenderpearlTerrainAccel.drainPendingDirtyNodes(drainedBuf, epOut);
+                check(df == 301 && drainedBuf[0] == 99_999L,
+                    "i3937: frame " + frame + " re-dirtied + 300 new nodes drain cleanly, got " + df);
+            }
             // Overflow past MAX_PENDING_DIRTY_NODES returns -1 (forces full scan), then resets.
             for (int i = 0; i <= RenderpearlTerrainAccel.MAX_PENDING_DIRTY_NODES; i++) {
                 RenderpearlTerrainAccel.onSectionMarkedDirty(5000L + i);
