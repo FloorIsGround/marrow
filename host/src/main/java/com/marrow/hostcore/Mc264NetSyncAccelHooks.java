@@ -147,8 +147,9 @@ public final class Mc264NetSyncAccelHooks {
                 interfaces.add(target.bridge);
                 cb.withInterfaceSymbols(interfaces);
                 ClassDesc owner = model.thisClass().asSymbol();
-                target.fields.forEach((field, desc) -> {
-                    ClassDesc type = ClassDesc.ofDescriptor(desc);
+                target.fields.entrySet().stream().sorted(Map.Entry.comparingByKey()).forEach(entry -> {
+                    String field = entry.getKey();
+                    ClassDesc type = ClassDesc.ofDescriptor(entry.getValue());
                     ClassDesc result = type.isPrimitive() ? type : ConstantDescs.CD_Object;
                     cb.withMethodBody("marrow$" + field, MethodTypeDesc.of(result), BRIDGE_FLAGS,
                         code -> code.aload(0).getfield(owner, field, type)

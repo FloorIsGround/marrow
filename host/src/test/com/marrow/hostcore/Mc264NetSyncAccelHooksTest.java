@@ -152,8 +152,11 @@ public final class Mc264NetSyncAccelHooksTest {
         String jar = System.getenv("MARROW_MC264_JAR");
         if (jar != null && !jar.isBlank()) urls.add(Path.of(jar).toUri().toURL());
         String cp = System.getenv("MARROW_MC264_CP");
-        if (cp != null) {
-            for (String part : cp.split(Pattern.quote(File.pathSeparator))) urls.add(Path.of(part).toUri().toURL());
+        if (cp != null && !cp.isBlank()) {
+            for (String part : cp.split(Pattern.quote(File.pathSeparator))) {
+                String trimmed = part.trim();
+                if (!trimmed.isEmpty()) urls.add(Path.of(trimmed).toUri().toURL());
+            }
         }
         if (urls.isEmpty()) return 0;
         try (var loader = new URLClassLoader(urls.toArray(URL[]::new))) {
