@@ -111,7 +111,10 @@ public final class TerrainShaderAccel {
             int faceID = vertexID >> 2;
             int cornerID = vertexID & 3;
 
-            int startOffset = vertexBufferOffsets.x + faceID * PER_FACE_INCREMENT;
+            int bakedOff = vertexBufferOffsets.y;
+            bool compact16 = (bakedOff < 0);
+            bakedOff &= 0x7FFFFFFF;
+            int startOffset = vertexBufferOffsets.x + (compact16 ? faceID : (faceID * PER_FACE_INCREMENT));
 
             uvec4 packedData1 = texelFetch(vertexBuffer, startOffset);
             uint posRaw = packedData1.x;
@@ -120,24 +123,31 @@ public final class TerrainShaderAccel {
 
             int bakedQuadIndex;
             #ifndef OIT_ALPHA_ONLY
-            uint lightCoordUint;
-            if (shortQuadIdx != 0xFFFFu) {
+            vec2 UV2;
+            if (compact16) {
                 bakedQuadIndex = int(shortQuadIdx);
-                if ((cornerID >> 1) == 1) {
-                    lightCoordUint = texelFetch(vertexBuffer, startOffset + 1).r;
-                } else {
-                    lightCoordUint = packedData1.w;
-                }
+                uint lightByte = (packedData1.w >> (8u * uint(cornerID))) & 0xFFu;
+                UV2 = vec2(float((lightByte & 0xFu) << 4u), float(lightByte & 0xF0u)) * (1.0 / 255.0);
             } else {
-                uvec4 packedData2 = texelFetch(vertexBuffer, startOffset + 1);
-                bakedQuadIndex = int(packedData2.y);
-                lightCoordUint = ((cornerID >> 1) == 1) ? packedData2.r : packedData1.w;
+                uint lightCoordUint;
+                if (shortQuadIdx != 0xFFFFu) {
+                    bakedQuadIndex = int(shortQuadIdx);
+                    if ((cornerID >> 1) == 1) {
+                        lightCoordUint = texelFetch(vertexBuffer, startOffset + 1).r;
+                    } else {
+                        lightCoordUint = packedData1.w;
+                    }
+                } else {
+                    uvec4 packedData2 = texelFetch(vertexBuffer, startOffset + 1);
+                    bakedQuadIndex = int(packedData2.y);
+                    lightCoordUint = ((cornerID >> 1) == 1) ? packedData2.r : packedData1.w;
+                }
+                uint shiftVal = 16u * (uint(cornerID) & 1u);
+                lightCoordUint = (lightCoordUint >> shiftVal) & 0xFFFFu;
+                UV2 = vec2(float(lightCoordUint & 0xFFu), float((lightCoordUint >> 8u) & 0xFFu)) * (1.0 / 255.0);
             }
-            uint shiftVal = 16u * (uint(cornerID) & 1u);
-            lightCoordUint = (lightCoordUint >> shiftVal) & 0xFFFFu;
-            vec2 UV2 = vec2(float(lightCoordUint & 0xFFu), float((lightCoordUint >> 8u) & 0xFFu)) * (1.0 / 255.0);
             #else
-            if (shortQuadIdx != 0xFFFFu) {
+            if (compact16 || shortQuadIdx != 0xFFFFu) {
                 bakedQuadIndex = int(shortQuadIdx);
             } else {
                 bakedQuadIndex = int(texelFetch(vertexBuffer, startOffset + 1).y);
@@ -145,7 +155,7 @@ public final class TerrainShaderAccel {
             vec2 UV2 = vec2(0.0);
             #endif
 
-            int bakedQuadBufferIndex = vertexBufferOffsets.y + (bakedQuadIndex << 2) + cornerID;
+            int bakedQuadBufferIndex = bakedOff + (bakedQuadIndex << 2) + cornerID;
             uvec4 baked = texelFetch(vertexBuffer, bakedQuadBufferIndex);
             uint ux = baked.x & 0x1FFFFFu;
             uint uy = ((baked.x >> 21u) | (baked.y << 11u)) & 0x1FFFFFu;

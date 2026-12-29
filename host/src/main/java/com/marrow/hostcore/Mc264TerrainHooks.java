@@ -139,6 +139,12 @@ public final class Mc264TerrainHooks {
         Object marrow$weightedList();
     }
 
+    /** Limits the upload to the compacted face records and trailing baked quads. */
+    public interface MeshDataCompactAccess {
+        void marrow$setCompactVertexBytes(int bytes);
+        int marrow$compactVertexBytes();
+    }
+
     /**
      * Backing-array accessor interface injected onto {@code CompactVectorArray} so
      * {@code TranslucentSortAccel} reads and writes quad centroids without reflection or
@@ -954,6 +960,8 @@ public final class Mc264TerrainHooks {
 
     private static byte[] patchRenderSection(ClassFile cf, ClassModel model) {
         ClassDesc cdSelf = ClassDesc.ofInternalName(CLS_RENDER_SECTION);
+        ClassDesc cdAabb = ClassDesc.ofInternalName("net/minecraft/world/phys/AABB");
+        MethodTypeDesc lazy = MethodTypeDesc.of(ConstantDescs.CD_boolean);
         ClassDesc cdDisp = ClassDesc.ofInternalName(CLS_DISPATCHER);
         String setMeshDesc = "(Lnet/minecraft/client/renderer/chunk/SectionMesh;)"
             + "Lnet/minecraft/client/renderer/chunk/SectionMesh;";
@@ -966,9 +974,12 @@ public final class Mc264TerrainHooks {
                 + "Lnet/minecraft/client/renderer/chunk/CompiledSectionMesh;"
                 + "Lnet/minecraft/client/renderer/chunk/ChunkSectionLayer;Z)V"
         );
+        if (hasMethodInvoke(model, "setSectionNode", "(J)V", ACCEL, "useLazySectionBb")) {
+            return null;
+        }
         boolean already = hasInterface(model, "com/marrow/hostcore/Mc264TerrainHooks$MetaHolder");
         boolean[] sawIfaces = { false };
-        boolean[] matched = new boolean[4];
+        boolean[] matched = new boolean[6];
         byte[] out = cf.transformClass(model, new ClassTransform() {
             @Override
             public void accept(ClassBuilder cb, ClassElement ce) {
@@ -980,6 +991,46 @@ public final class Mc264TerrainHooks {
                 if (ce instanceof MethodModel mm && mm.code().isPresent()) {
                     String name = mm.methodName().stringValue();
                     String desc = mm.methodType().stringValue();
+                    if ("setSectionNode".equals(name) && "(J)V".equals(desc)) {
+                        cb.transformMethod(mm, MethodTransform.transformingCode((code, el) -> {
+                            if (el instanceof NewObjectInstruction ni && ni.className().asSymbol().equals(cdAabb)) {
+                                // Vanilla has reset the section, set its node and updated renderOrigin.
+                                // The receiver for the final putfield bb is already on the stack.
+                                matched[4] = true;
+                                Label eager = code.newLabel();
+                                code.invokestatic(CD_ACCEL, "useLazySectionBb", lazy);
+                                code.ifeq(eager);
+                                code.aconst_null();
+                                code.putfield(cdSelf, "bb", cdAabb);
+                                code.return_();
+                                code.labelBinding(eager);
+                            }
+                            code.with(el);
+                        }));
+                        return;
+                    }
+                    if ("getBoundingBox".equals(name) && "()Lnet/minecraft/world/phys/AABB;".equals(desc)) {
+                        cb.transformMethod(mm, MethodTransform.transformingCode((code, el) -> {
+                            if (el instanceof ReturnInstruction ri && ri.opcode() == Opcode.ARETURN) {
+                                matched[5] = true;
+                                Label haveBox = code.newLabel();
+                                code.dup();
+                                code.ifnonnull(haveBox);
+                                code.pop();
+                                code.aload(0);
+                                code.getfield(cdSelf, "sectionNode", ConstantDescs.CD_long);
+                                code.invokestatic(CD_ACCEL, "materializeSectionBb",
+                                    MethodTypeDesc.of(cdAabb, ConstantDescs.CD_long));
+                                code.dup();
+                                code.aload(0);
+                                code.swap();
+                                code.putfield(cdSelf, "bb", cdAabb);
+                                code.labelBinding(haveBox);
+                            }
+                            code.with(el);
+                        }));
+                        return;
+                    }
                     if ("setSectionMesh".equals(name) && setMeshDesc.equals(desc)) {
                         matched[0] = true;
                         MethodTypeDesc repDesc = MethodTypeDesc.ofDescriptor(
@@ -1002,6 +1053,13 @@ public final class Mc264TerrainHooks {
                                 code.aload(0);
                                 code.aconst_null();
                                 code.putfield(cdSelf, FIELD_META, ConstantDescs.CD_Object);
+                                Label keepBb = code.newLabel();
+                                code.invokestatic(CD_ACCEL, "useLazySectionBb", lazy);
+                                code.ifeq(keepBb);
+                                code.aload(0);
+                                code.aconst_null();
+                                code.putfield(cdSelf, "bb", cdAabb);
+                                code.labelBinding(keepBb);
                                 code.invokestatic(
                                     CD_ACCEL, "bumpMeshAndOccEpoch", MethodTypeDesc.of(ConstantDescs.CD_void)
                                 );
@@ -1068,6 +1126,8 @@ public final class Mc264TerrainHooks {
         require(matched[1], CLS_RENDER_SECTION, "reset");
         require(matched[2], CLS_RENDER_SECTION, "vertexBufferUploadCallback");
         require(matched[3], CLS_RENDER_SECTION, "indexBufferUploadCallback");
+        require(matched[4], CLS_RENDER_SECTION, "setSectionNode new AABB");
+        require(matched[5], CLS_RENDER_SECTION, "getBoundingBox");
         return out;
     }
 
@@ -1347,21 +1407,52 @@ public final class Mc264TerrainHooks {
         );
         String decodeCentroidsDesc = "(Ljava/nio/ByteBuffer;ILcom/mojang/blaze3d/vertex/VertexFormat;"
             + "Lcom/mojang/blaze3d/vertex/CompactVectorArray;I)V";
-        if (hasMethodInvoke(model, "decodeQuadCentroidsFromPerFaceData", decodePerFaceDesc,
-                ACCEL, "tryDecodeCompactQuadCentroids")
-            && hasMethodInvoke(model, "decodeQuadCentroids", decodeCentroidsDesc,
-                TRANSLUCENT_SORT, "tryDecodeQuadCentroids")) {
+        ClassDesc cdSelf = ClassDesc.ofInternalName(CLS_MESH_DATA);
+        ClassDesc cdBuffer = ClassDesc.of("java.nio.ByteBuffer");
+        String access = "com/marrow/hostcore/Mc264TerrainHooks$MeshDataCompactAccess";
+        if (hasInterface(model, access)) {
             return null;
         }
         MethodTypeDesc centroidsHookDesc = MethodTypeDesc.ofDescriptor(
             "(Ljava/nio/ByteBuffer;ILcom/mojang/blaze3d/vertex/VertexFormat;"
                 + "Lcom/mojang/blaze3d/vertex/CompactVectorArray;I)Z"
         );
-        boolean[] matched = new boolean[2];
+        boolean[] matched = new boolean[4];
         byte[] out = cf.transformClass(model, (cb, ce) -> {
+            if (ce instanceof Interfaces inf) {
+                matched[2] = true;
+                emitInterfacesWith(cb, inf, ClassDesc.ofInternalName(access));
+                cb.withField("marrow$compactBytes", ConstantDescs.CD_int, ClassFile.ACC_PRIVATE);
+                cb.withMethodBody("marrow$compactVertexBytes", MethodTypeDesc.of(ConstantDescs.CD_int),
+                    ClassFile.ACC_PUBLIC, code -> code.aload(0)
+                        .getfield(cdSelf, "marrow$compactBytes", ConstantDescs.CD_int).ireturn());
+                cb.withMethodBody("marrow$setCompactVertexBytes",
+                    MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_int), ClassFile.ACC_PUBLIC,
+                    code -> code.aload(0).iload(1).putfield(cdSelf, "marrow$compactBytes", ConstantDescs.CD_int).return_());
+                return;
+            }
             if (ce instanceof MethodModel mm && mm.code().isPresent()) {
                 String name = mm.methodName().stringValue();
                 String desc = mm.methodType().stringValue();
+                if ("vertexBuffer".equals(name) && "()Ljava/nio/ByteBuffer;".equals(desc)) {
+                    cb.transformMethod(mm, MethodTransform.transformingCode((code, el) -> {
+                        if (el instanceof ReturnInstruction ri && ri.opcode() == Opcode.ARETURN) {
+                            matched[3] = true;
+                            Label skip = code.newLabel();
+                            code.dup();
+                            code.ifnull(skip);
+                            code.aload(0);
+                            code.getfield(cdSelf, "marrow$compactBytes", ConstantDescs.CD_int);
+                            code.ifle(skip);
+                            code.aload(0);
+                            code.getfield(cdSelf, "marrow$compactBytes", ConstantDescs.CD_int);
+                            code.invokevirtual(cdBuffer, "limit", MethodTypeDesc.of(cdBuffer, ConstantDescs.CD_int));
+                            code.labelBinding(skip);
+                        }
+                        code.with(el);
+                    }));
+                    return;
+                }
                 if ("decodeQuadCentroidsFromPerFaceData".equals(name) && decodePerFaceDesc.equals(desc)) {
                     matched[0] = true;
                     cb.transformMethod(mm, MethodTransform.transformingCode(new CodeTransform() {
@@ -1415,6 +1506,8 @@ public final class Mc264TerrainHooks {
         });
         require(matched[0], CLS_MESH_DATA, "decodeQuadCentroidsFromPerFaceData");
         require(matched[1], CLS_MESH_DATA, "decodeQuadCentroids");
+        require(matched[2], CLS_MESH_DATA, "interfaces");
+        require(matched[3], CLS_MESH_DATA, "vertexBuffer");
         return out;
     }
 
