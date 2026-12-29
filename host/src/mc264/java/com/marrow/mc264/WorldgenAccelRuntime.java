@@ -2003,7 +2003,10 @@ public final class WorldgenAccelRuntime {
         public void checkAndUnlock() {}
     }
 
-    private static final ThreadingDetector NOOP_PALETTED_DETECTOR = new NoopThreadingDetector();
+    private static final class PalettedDetectorHolder {
+        static final ThreadingDetector NOOP = new NoopThreadingDetector();
+    }
+
     private static final ZeroBitStorage ZERO_BIT_4096 = new ZeroBitStorage(4096);
     private static final ZeroBitStorage ZERO_BIT_64 = new ZeroBitStorage(64);
 
@@ -2019,7 +2022,7 @@ public final class WorldgenAccelRuntime {
         if (WorldgenAccelState.STATS) {
             WorldgenAccelState.palettedDetectorsElided.increment();
         }
-        return NOOP_PALETTED_DETECTOR;
+        return PalettedDetectorHolder.NOOP;
     }
 
     /**
