@@ -45,7 +45,7 @@ public final class Mc264TerrainHooksTest {
     private static void testTargetSetInvariants() {
         check(Mc264TerrainHooks.targetClasses(true).isEmpty(), "dedicated server targets empty");
         Set<String> client = Mc264TerrainHooks.targetClasses(false);
-        check(client.size() == 27, "expected 27 client targets, got " + client.size());
+        check(client.size() == 28, "expected 28 client targets, got " + client.size());
         for (String cls : client) {
             check(Mc264TerrainHooks.isTargetClass(cls, false), "isTargetClass client: " + cls);
             check(!Mc264TerrainHooks.isTargetClass(cls, true), "isTargetClass server false: " + cls);
@@ -63,6 +63,7 @@ public final class Mc264TerrainHooksTest {
     private static void testSourceHygiene() throws Exception {
         Path[] files = {
             Path.of("host", "src", "main", "java", "com", "marrow", "hostcore", "Mc264TerrainHooks.java"),
+            Path.of("host", "src", "mc264", "java", "com", "marrow", "mc264", "BlockModelAccel.java"),
             Path.of("host", "src", "mc264", "java", "com", "marrow", "mc264", "ClientArrivalAccel.java"),
             Path.of("host", "src", "mc264", "java", "com", "marrow", "mc264", "RenderpearlTerrainAccel.java"),
             Path.of("host", "src", "mc264", "java", "com", "marrow", "mc264", "TerrainMaterialClassifier.java"),
@@ -101,7 +102,8 @@ public final class Mc264TerrainHooksTest {
         Map<String, Set<String>> out = new HashMap<>();
         ClassLoader cl = Mc264TerrainHooksTest.class.getClassLoader();
         for (String internal : new String[] {
-            Mc264TerrainHooks.ACCEL, Mc264TerrainHooks.ARRIVAL_ACCEL,
+            Mc264TerrainHooks.ACCEL, Mc264TerrainHooks.BLOCK_MODEL_ACCEL,
+            Mc264TerrainHooks.ARRIVAL_ACCEL,
             Mc264TerrainHooks.TRANSLUCENT_SORT,
             Mc264TerrainHooks.SHADER_ACCEL,
             Mc264TerrainHooks.SHADER_HOOKS, Mc264TerrainHooks.POSED_SCENES
@@ -321,6 +323,36 @@ public final class Mc264TerrainHooksTest {
                     check(sawAo, "BlockModelLighter calls tryPrepareQuadAoFast");
                     check(Mc264TerrainHooks.patchClass(internal, patched, false, resolver) == null,
                         "BlockModelLighter retransform idempotent");
+                }
+                if (Mc264TerrainHooks.CLS_MODEL_BLOCK_RENDERER.equals(internal)) {
+                    check(hasInterface(pm, "com/marrow/hostcore/Mc264TerrainHooks$ModelRendererAccess"),
+                        internal + " implements ModelRendererAccess");
+                    boolean sawTess = false;
+                    boolean sawFace = false;
+                    boolean sawMatBegin = false;
+                    boolean sawMatEnd = false;
+                    for (MethodModel mm : pm.methods()) {
+                        if (mm.code().isEmpty()) continue;
+                        for (CodeElement el : mm.code().orElseThrow()) {
+                            if (el instanceof InvokeInstruction inv) {
+                                String own = inv.owner().asInternalName();
+                                String nm = inv.name().stringValue();
+                                if (Mc264TerrainHooks.BLOCK_MODEL_ACCEL.equals(own)) {
+                                    if ("tryTesselateBlockFast".equals(nm)) sawTess = true;
+                                    if ("tryShouldRenderFaceFast".equals(nm)) sawFace = true;
+                                } else if (Mc264Hooks.TERRAIN_MATERIAL.equals(own)) {
+                                    if ("beginBlock".equals(nm)) sawMatBegin = true;
+                                    if ("endBlock".equals(nm)) sawMatEnd = true;
+                                }
+                            }
+                        }
+                    }
+                    check(sawTess && sawFace,
+                        "ModelBlockRenderer calls tryTesselateBlockFast and tryShouldRenderFaceFast");
+                    check(sawMatBegin && sawMatEnd,
+                        "4-way chained ModelBlockRenderer preserves TerrainMaterialClassifier beginBlock/endBlock");
+                    check(Mc264TerrainHooks.patchClass(internal, patched, false, resolver) == null,
+                        "ModelBlockRenderer retransform idempotent");
                 }
                 if (Mc264TerrainHooks.CLS_SECTION_COPY.equals(internal)) {
                     check(hasInterface(pm, "com/marrow/hostcore/Mc264TerrainHooks$SectionCopyAccess"),

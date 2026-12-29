@@ -264,6 +264,9 @@ public final class RenderpearlTerrainAccel {
     /** Ablation flag: {@code fast_visgraph} (also disabled by {@code fast_compile} / {@code all}). */
     public static final boolean DISABLE_FAST_VISGRAPH =
         DISABLE_FAST_COMPILE || DISABLED.contains("fast_visgraph") || DISABLED.contains("all");
+    /** Ablation flag: {@code fast_model_cull} (also disabled by {@code fast_compile} / {@code all}). */
+    public static final boolean DISABLE_FAST_MODEL_CULL =
+        DISABLE_FAST_COMPILE || DISABLED.contains("fast_model_cull") || DISABLED.contains("all");
     /** Ablation flag: {@code dirty_scan}. */
     public static final boolean DISABLE_DIRTY_SCAN = DISABLED.contains("dirty_scan");
     /** Ablation flag: {@code heap_size}. */
@@ -619,6 +622,7 @@ public final class RenderpearlTerrainAccel {
     /** Invalidates cached draw lists and dirty-scan state on level/geometry reset. */
     public static void onLevelReset() {
         compileCacheEpoch++;
+        BlockModelAccel.invalidateCaches();
         bumpVisibleSectionsEpoch();
         bumpMeshUploadEpoch();
         bumpDirtyMutationEpoch();
@@ -730,7 +734,8 @@ public final class RenderpearlTerrainAccel {
             STAT_COMPACT_QUADS_WRITTEN.get(), STAT_COMPACT_QUADS_CLAMPED.get(), lightHitPct,
             statLastVertexHeapBytes >>> 20, statLastIndexHeapBytes >>> 20, statLastStagingBytes >>> 20,
             Math.max(visibleAnimatedSprites.length, statPeakAnimSprites), DISABLED
-        ) + mappedStagingStatsSummary() + ClientArrivalAccel.statsSummary() + TranslucentSortAccel.statsSummary();
+        ) + mappedStagingStatsSummary() + ClientArrivalAccel.statsSummary()
+            + TranslucentSortAccel.statsSummary() + BlockModelAccel.statsSummary();
     }
 
     private static String mappedStagingStatsSummary() {
@@ -3301,6 +3306,9 @@ public final class RenderpearlTerrainAccel {
                 rbc.detach();
                 ctx.regionCacheInUse = false;
             }
+            if (STATS_ENABLED) {
+                BlockModelAccel.flushThreadStats(ctx.modelScratch);
+            }
             if (outputs != null) {
                 outputs.release();
                 if (pooledOutputs) {
@@ -3517,6 +3525,11 @@ public final class RenderpearlTerrainAccel {
                                 Mc264MimicModels.onTesselateBlock(
                                     modelBlockRenderer, qOut, x, y, z, region, cursor, state, me.model, state.getSeed(cursor)
                                 );
+                            } else if (!DISABLE_FAST_MODEL_CULL && me.singleVariantMeta != null) {
+                                BlockModelAccel.tesselateSectionSingleVariant(
+                                    modelBlockRenderer, qOut, x, y, z, region, rbc, flc,
+                                    idx, cIdx, interior, wx, wy, wz, cursor, state, me.model, me.singleVariantMeta, ctx
+                                );
                             } else {
                                 long seed = me.isSingleVariant ? 0L : state.getSeed(cursor);
                                 modelBlockRenderer.tesselateBlock(
@@ -3614,6 +3627,11 @@ public final class RenderpearlTerrainAccel {
                             if (me.isMarrowBlock) {
                                 Mc264MimicModels.onTesselateBlock(
                                     modelBlockRenderer, qOut, x, y, z, region, cursor, state, me.model, state.getSeed(cursor)
+                                );
+                            } else if (!DISABLE_FAST_MODEL_CULL && me.singleVariantMeta != null) {
+                                BlockModelAccel.tesselateSectionSingleVariant(
+                                    modelBlockRenderer, qOut, x, y, z, region, rbc, flc,
+                                    idx, -1, false, wx, wy, wz, cursor, state, me.model, me.singleVariantMeta, ctx
                                 );
                             } else {
                                 long seed = me.isSingleVariant ? 0L : state.getSeed(cursor);
@@ -5042,9 +5060,13 @@ public final class RenderpearlTerrainAccel {
         return true;
     }
 
-    private static final int QUAD_FLAG_PARTIAL = 1;
-    private static final int QUAD_FLAG_CUBIC_ALWAYS = 2;
-    private static final int QUAD_FLAG_CUBIC_NEEDS_COLLISION = 4;
+    static final int QUAD_FLAG_PARTIAL = 1;
+    static final int QUAD_FLAG_CUBIC_ALWAYS = 2;
+    static final int QUAD_FLAG_CUBIC_NEEDS_COLLISION = 4;
+
+    static CompileContext currentCompileContext() {
+        return TL_COMPILE.get();
+    }
 
     static int classifyQuadShape(BakedQuad quad) {
         float minX = 32.0f, minY = 32.0f, minZ = 32.0f;
@@ -6486,6 +6508,7 @@ public final class RenderpearlTerrainAccel {
         final long[] visOpaqueBits = new long[64];
         boolean visOpaqueDirty;
         int[] visQueue;
+        final BlockModelAccel.ThreadScratch modelScratch = new BlockModelAccel.ThreadScratch();
 
         {
             quadShapeCache.defaultReturnValue(-1);
@@ -6502,6 +6525,7 @@ public final class RenderpearlTerrainAccel {
             fluidQuadCache.clear();
             fluidQuadCache.boundModelSetRef = null;
             canonicalFluidQuad = null;
+            modelScratch.clear();
         }
 
         ModelBlockRenderer acquireModelRenderer(boolean ao, BlockColors colors) {
@@ -6539,6 +6563,7 @@ public final class RenderpearlTerrainAccel {
             if (prevSet != modelSet || cachedCutoutLeaves != cutoutLeaves) {
                 if (prevSet != modelSet) {
                     quadShapeCache.clear();
+                    modelScratch.clear();
                 }
                 cachedModelSetRef = new WeakReference<>(modelSet);
                 cachedCutoutLeaves = cutoutLeaves;
@@ -6552,8 +6577,11 @@ public final class RenderpearlTerrainAccel {
             boolean forceOpaque = ModelBlockRenderer.forceOpaque(cutoutLeaves, state);
             boolean isMarrow = state.getBlock() instanceof MarrowBlockBases.MarrowBlockRef;
             boolean isSingleVariant = model != null && model.getClass() == SingleVariant.class;
-            boolean noUnculled = !isMarrow && hasNoUnculledQuads(model);
-            entry = new ModelEntry(model, forceOpaque, noUnculled, isMarrow, isSingleVariant);
+            BlockModelAccel.SingleVariantMeta svMeta = (!DISABLE_FAST_MODEL_CULL && isSingleVariant && !isMarrow)
+                ? BlockModelAccel.extractSingleVariantMeta(model, scratchRandom, scratchParts)
+                : null;
+            boolean noUnculled = !isMarrow && (svMeta != null ? svMeta.unculledQuads == null : hasNoUnculledQuads(model));
+            entry = new ModelEntry(model, forceOpaque, noUnculled, isMarrow, isSingleVariant, svMeta);
             if (modelCache.size() < 4096) {
                 modelCache.put(state, entry);
             }
@@ -7435,16 +7463,19 @@ public final class RenderpearlTerrainAccel {
         final boolean noUnculledQuads;
         final boolean isMarrowBlock;
         final boolean isSingleVariant;
+        final BlockModelAccel.SingleVariantMeta singleVariantMeta;
 
         ModelEntry(
             BlockStateModel model, boolean forceOpaque, boolean noUnculledQuads,
-            boolean isMarrowBlock, boolean isSingleVariant
+            boolean isMarrowBlock, boolean isSingleVariant,
+            BlockModelAccel.SingleVariantMeta singleVariantMeta
         ) {
             this.model = model;
             this.forceOpaque = forceOpaque;
             this.noUnculledQuads = noUnculledQuads;
             this.isMarrowBlock = isMarrowBlock;
             this.isSingleVariant = isSingleVariant;
+            this.singleVariantMeta = singleVariantMeta;
         }
     }
 

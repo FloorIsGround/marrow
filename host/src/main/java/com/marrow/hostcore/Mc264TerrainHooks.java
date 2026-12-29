@@ -149,8 +149,34 @@ public final class Mc264TerrainHooks {
         float[] marrow$contents();
     }
 
+    /**
+     * Zero-reflection accessor interface injected onto {@code ModelBlockRenderer} so
+     * {@code BlockModelAccel} reads renderer state and scratch fields directly.
+     */
+    public interface ModelRendererAccess {
+        /** Returns {@code ModelBlockRenderer.lighter}. */
+        Object marrow$lighter();
+
+        /** Returns {@code ModelBlockRenderer.ambientOcclusion}. */
+        boolean marrow$ambientOcclusion();
+
+        /** Returns {@code ModelBlockRenderer.cull}. */
+        boolean marrow$cull();
+
+        /** Returns {@code ModelBlockRenderer.blockColors}. */
+        Object marrow$blockColors();
+
+        /** Returns {@code ModelBlockRenderer.quadInstance}. */
+        Object marrow$quadInstance();
+
+        /** Returns {@code ModelBlockRenderer.scratchPos}. */
+        Object marrow$scratchPos();
+    }
+
     /** Internal name of the runtime terrain accelerator. */
     public static final String ACCEL = "com/marrow/mc264/RenderpearlTerrainAccel";
+    /** Internal name of the runtime SingleVariant traversal and fast face-cull accelerator. */
+    public static final String BLOCK_MODEL_ACCEL = "com/marrow/mc264/BlockModelAccel";
     /** Internal name of the runtime client arrival-latency accelerator. */
     public static final String ARRIVAL_ACCEL = "com/marrow/mc264/ClientArrivalAccel";
     /** Internal name of the runtime translucent quad sorting accelerator. */
@@ -195,6 +221,8 @@ public final class Mc264TerrainHooks {
     public static final String CLS_BLOCK_MODEL_LIGHTER = "net/minecraft/client/renderer/block/BlockModelLighter";
     /** Target class: {@code BlockModelLighter$Cache}. */
     public static final String CLS_LIGHT_CACHE = "net/minecraft/client/renderer/block/BlockModelLighter$Cache";
+    /** Target class: {@code ModelBlockRenderer}. */
+    public static final String CLS_MODEL_BLOCK_RENDERER = "net/minecraft/client/renderer/block/ModelBlockRenderer";
     /** Target class: {@code WeightedVariants}. */
     public static final String CLS_WEIGHTED_VARIANTS = "net/minecraft/client/renderer/block/dispatch/WeightedVariants";
     /** Target class: {@code SectionUpdateTracker}. */
@@ -226,6 +254,7 @@ public final class Mc264TerrainHooks {
     private static final String FIELD_REGION_CACHE = "marrow$regionCache";
 
     private static final ClassDesc CD_ACCEL = ClassDesc.ofInternalName(ACCEL);
+    private static final ClassDesc CD_BLOCK_MODEL_ACCEL = ClassDesc.ofInternalName(BLOCK_MODEL_ACCEL);
     private static final ClassDesc CD_ARRIVAL_ACCEL = ClassDesc.ofInternalName(ARRIVAL_ACCEL);
     private static final ClassDesc CD_TRANSLUCENT_SORT = ClassDesc.ofInternalName(TRANSLUCENT_SORT);
     private static final ClassDesc CD_SHADER_ACCEL = ClassDesc.ofInternalName(SHADER_ACCEL);
@@ -247,6 +276,8 @@ public final class Mc264TerrainHooks {
         ClassDesc.ofInternalName("com/marrow/hostcore/Mc264TerrainHooks$WeightedVariantsAccess");
     private static final ClassDesc CD_COMPACT_VECTOR_ACCESS =
         ClassDesc.ofInternalName("com/marrow/hostcore/Mc264TerrainHooks$CompactVectorAccess");
+    private static final ClassDesc CD_MODEL_RENDERER_ACCESS =
+        ClassDesc.ofInternalName("com/marrow/hostcore/Mc264TerrainHooks$ModelRendererAccess");
 
     private static final Set<String> CLIENT_TARGETS = Set.of(
         CLS_LEVEL_RENDERER,
@@ -265,6 +296,7 @@ public final class Mc264TerrainHooks {
         CLS_SECTION_COPY,
         CLS_BLOCK_MODEL_LIGHTER,
         CLS_LIGHT_CACHE,
+        CLS_MODEL_BLOCK_RENDERER,
         CLS_WEIGHTED_VARIANTS,
         CLS_UPDATE_TRACKER,
         CLS_DIRTY_STATE,
@@ -326,6 +358,7 @@ public final class Mc264TerrainHooks {
             case CLS_SECTION_COPY -> patchSectionCopy(cf, model);
             case CLS_BLOCK_MODEL_LIGHTER -> patchBlockModelLighter(cf, model);
             case CLS_LIGHT_CACHE -> patchLightCache(cf, model);
+            case CLS_MODEL_BLOCK_RENDERER -> patchModelBlockRenderer(cf, model);
             case CLS_WEIGHTED_VARIANTS -> patchWeightedVariants(cf, model);
             case CLS_UPDATE_TRACKER -> patchUpdateTracker(cf, model);
             case CLS_DIRTY_STATE -> patchDirtyState(cf, model);
@@ -2041,6 +2074,168 @@ public final class Mc264TerrainHooks {
             cb.with(ce);
         });
         require(matched[0], CLS_BLOCK_MODEL_LIGHTER, "prepareQuadAmbientOcclusion");
+        return out;
+    }
+
+    private static byte[] patchModelBlockRenderer(ClassFile cf, ClassModel model) {
+        if (hasInterface(model, "com/marrow/hostcore/Mc264TerrainHooks$ModelRendererAccess")) {
+            return null;
+        }
+        require(hasInstanceField(model, "lighter", "Lnet/minecraft/client/renderer/block/BlockModelLighter;"),
+            CLS_MODEL_BLOCK_RENDERER, "field lighter");
+        require(hasInstanceField(model, "ambientOcclusion", "Z"),
+            CLS_MODEL_BLOCK_RENDERER, "field ambientOcclusion");
+        require(hasInstanceField(model, "cull", "Z"),
+            CLS_MODEL_BLOCK_RENDERER, "field cull");
+        require(hasInstanceField(model, "blockColors", "Lnet/minecraft/client/color/block/BlockColors;"),
+            CLS_MODEL_BLOCK_RENDERER, "field blockColors");
+        require(hasInstanceField(model, "quadInstance", "Lcom/mojang/blaze3d/vertex/QuadInstance;"),
+            CLS_MODEL_BLOCK_RENDERER, "field quadInstance");
+        require(hasInstanceField(model, "scratchPos", "Lnet/minecraft/core/BlockPos$MutableBlockPos;"),
+            CLS_MODEL_BLOCK_RENDERER, "field scratchPos");
+
+        ClassDesc cdSelf = ClassDesc.ofInternalName(CLS_MODEL_BLOCK_RENDERER);
+        ClassDesc cdLighter = ClassDesc.ofInternalName("net/minecraft/client/renderer/block/BlockModelLighter");
+        ClassDesc cdColors = ClassDesc.ofInternalName("net/minecraft/client/color/block/BlockColors");
+        ClassDesc cdQi = ClassDesc.ofInternalName("com/mojang/blaze3d/vertex/QuadInstance");
+        ClassDesc cdMutPos = ClassDesc.ofInternalName("net/minecraft/core/BlockPos$MutableBlockPos");
+
+        String tessDesc = "(Lnet/minecraft/client/renderer/block/BlockQuadOutput;FFF"
+            + "Lnet/minecraft/client/renderer/block/BlockAndTintGetter;"
+            + "Lnet/minecraft/core/BlockPos;"
+            + "Lnet/minecraft/world/level/block/state/BlockState;"
+            + "Lnet/minecraft/client/renderer/block/dispatch/BlockStateModel;J)V";
+        MethodTypeDesc tryTessDesc = MethodTypeDesc.ofDescriptor(
+            "(Lnet/minecraft/client/renderer/block/ModelBlockRenderer;"
+                + "Lnet/minecraft/client/renderer/block/BlockQuadOutput;FFF"
+                + "Lnet/minecraft/client/renderer/block/BlockAndTintGetter;"
+                + "Lnet/minecraft/core/BlockPos;"
+                + "Lnet/minecraft/world/level/block/state/BlockState;"
+                + "Lnet/minecraft/client/renderer/block/dispatch/BlockStateModel;J)Z"
+        );
+        String faceDesc = "(Lnet/minecraft/client/renderer/block/BlockAndTintGetter;"
+            + "Lnet/minecraft/world/level/block/state/BlockState;"
+            + "Lnet/minecraft/core/Direction;"
+            + "Lnet/minecraft/core/BlockPos;)Z";
+        MethodTypeDesc tryFaceDesc = MethodTypeDesc.ofDescriptor(
+            "(ZLnet/minecraft/client/renderer/block/BlockAndTintGetter;"
+                + "Lnet/minecraft/world/level/block/state/BlockState;"
+                + "Lnet/minecraft/core/Direction;"
+                + "Lnet/minecraft/core/BlockPos;)I"
+        );
+
+        boolean[] sawIfaces = { false };
+        boolean[] matched = new boolean[2];
+        byte[] out = cf.transformClass(model, new ClassTransform() {
+            @Override
+            public void accept(ClassBuilder cb, ClassElement ce) {
+                if (ce instanceof Interfaces inf) {
+                    sawIfaces[0] = true;
+                    emitInterfacesWith(cb, inf, CD_MODEL_RENDERER_ACCESS);
+                    return;
+                }
+                if (ce instanceof MethodModel mm && mm.code().isPresent()) {
+                    String name = mm.methodName().stringValue();
+                    String desc = mm.methodType().stringValue();
+                    if ("tesselateBlock".equals(name) && tessDesc.equals(desc)) {
+                        matched[0] = true;
+                        cb.transformMethod(mm, MethodTransform.transformingCode(new CodeTransform() {
+                            @Override
+                            public void atStart(CodeBuilder code) {
+                                Label fallback = code.newLabel();
+                                code.aload(0);
+                                code.aload(1);
+                                code.fload(2);
+                                code.fload(3);
+                                code.fload(4);
+                                code.aload(5);
+                                code.aload(6);
+                                code.aload(7);
+                                code.aload(8);
+                                code.lload(9);
+                                code.invokestatic(CD_BLOCK_MODEL_ACCEL, "tryTesselateBlockFast", tryTessDesc);
+                                code.ifeq(fallback);
+                                code.return_();
+                                code.labelBinding(fallback);
+                            }
+
+                            @Override
+                            public void accept(CodeBuilder code, CodeElement el) {
+                                code.with(el);
+                            }
+                        }));
+                        return;
+                    }
+                    if ("shouldRenderFace".equals(name) && faceDesc.equals(desc)) {
+                        matched[1] = true;
+                        cb.transformMethod(mm, MethodTransform.transformingCode(new CodeTransform() {
+                            @Override
+                            public void atStart(CodeBuilder code) {
+                                Label fallback = code.newLabel();
+                                code.aload(0);
+                                code.getfield(cdSelf, "cull", ConstantDescs.CD_boolean);
+                                code.aload(1);
+                                code.aload(2);
+                                code.aload(3);
+                                code.aload(4);
+                                code.invokestatic(CD_BLOCK_MODEL_ACCEL, "tryShouldRenderFaceFast", tryFaceDesc);
+                                code.dup();
+                                code.iflt(fallback);
+                                code.ireturn();
+                                code.labelBinding(fallback);
+                                code.pop();
+                            }
+
+                            @Override
+                            public void accept(CodeBuilder code, CodeElement el) {
+                                code.with(el);
+                            }
+                        }));
+                        return;
+                    }
+                }
+                cb.with(ce);
+            }
+
+            @Override
+            public void atEnd(ClassBuilder cb) {
+                if (!sawIfaces[0]) {
+                    cb.withInterfaceSymbols(CD_MODEL_RENDERER_ACCESS);
+                }
+                cb.withMethodBody("marrow$lighter", MethodTypeDesc.of(ConstantDescs.CD_Object), ClassFile.ACC_PUBLIC, code -> {
+                    code.aload(0);
+                    code.getfield(cdSelf, "lighter", cdLighter);
+                    code.areturn();
+                });
+                cb.withMethodBody("marrow$ambientOcclusion", MethodTypeDesc.of(ConstantDescs.CD_boolean), ClassFile.ACC_PUBLIC, code -> {
+                    code.aload(0);
+                    code.getfield(cdSelf, "ambientOcclusion", ConstantDescs.CD_boolean);
+                    code.ireturn();
+                });
+                cb.withMethodBody("marrow$cull", MethodTypeDesc.of(ConstantDescs.CD_boolean), ClassFile.ACC_PUBLIC, code -> {
+                    code.aload(0);
+                    code.getfield(cdSelf, "cull", ConstantDescs.CD_boolean);
+                    code.ireturn();
+                });
+                cb.withMethodBody("marrow$blockColors", MethodTypeDesc.of(ConstantDescs.CD_Object), ClassFile.ACC_PUBLIC, code -> {
+                    code.aload(0);
+                    code.getfield(cdSelf, "blockColors", cdColors);
+                    code.areturn();
+                });
+                cb.withMethodBody("marrow$quadInstance", MethodTypeDesc.of(ConstantDescs.CD_Object), ClassFile.ACC_PUBLIC, code -> {
+                    code.aload(0);
+                    code.getfield(cdSelf, "quadInstance", cdQi);
+                    code.areturn();
+                });
+                cb.withMethodBody("marrow$scratchPos", MethodTypeDesc.of(ConstantDescs.CD_Object), ClassFile.ACC_PUBLIC, code -> {
+                    code.aload(0);
+                    code.getfield(cdSelf, "scratchPos", cdMutPos);
+                    code.areturn();
+                });
+            }
+        });
+        require(matched[0], CLS_MODEL_BLOCK_RENDERER, "tesselateBlock");
+        require(matched[1], CLS_MODEL_BLOCK_RENDERER, "shouldRenderFace");
         return out;
     }
 
