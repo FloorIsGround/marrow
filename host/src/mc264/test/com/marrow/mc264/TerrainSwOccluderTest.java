@@ -1038,6 +1038,54 @@ public final class TerrainSwOccluderTest {
             check(fallLo > fallHi, "i2273: fast fall 500->4 stays unmasked until graph swaps");
             sm.onWorldChanged(null);
             check(sm.isRangeChanged(0, 19, 12), "i2273: onWorldChanged resets range tracking");
+
+            // 3d. Column EMPTY-section seam-hole guard, horizontal Octree-swap guard, and active-window ops.
+            long mask03 = 0xFL;
+            long mask46 = 0x7L << 4;
+            long mask7_19 = ((1L << 13) - 1L) << 7;
+            // Normal Overworld: uncompiled caves 0..3, solid surface 4..6, empty sky 7..19 -> 4..19 masked.
+            check(Mc264SeamMask.computeColumnSeamMask(mask46, mask7_19, mask03) == (mask46 | mask7_19),
+                "seam empty guard: grounded sky above compiled surface");
+            // Arriving Overworld: sky 7..19 compiled EMPTY while surface 5..6 still pending -> 7..19 held back.
+            check(Mc264SeamMask.computeColumnSeamMask(0L, mask7_19, 0x3L << 5) == 0L,
+                "seam empty guard: uncompiled surface holds back sky EMPTY bits");
+            // Partial surface: solid 5, pending ridge 6, empty sky 7..19 -> only 5 masked.
+            check(Mc264SeamMask.computeColumnSeamMask(1L << 5, mask7_19, 1L << 6) == (1L << 5),
+                "seam empty guard: pending top ridge holds back sky EMPTY bits");
+            // Pure-air End void column (pending == 0) -> all EMPTY bits masked.
+            check(Mc264SeamMask.computeColumnSeamMask(0L, mask7_19, 0L) == mask7_19,
+                "seam empty guard: pure void column fully masked");
+            // Overhang: solid 4, empty 5, pending 6, empty 7..10 -> both 5 (below pending) and 7..10 (above) held back.
+            check(Mc264SeamMask.computeColumnSeamMask(1L << 4, (1L << 5) | (0xFL << 7), 1L << 6) == (1L << 4),
+                "seam empty guard: pending overhang holds back empty below and above");
+            // Bit-63 carry wrap + bit-0 pending boundary safety.
+            check(Mc264SeamMask.computeColumnSeamMask(1L << 62, 1L << 63, 1L) == ((1L << 62) | (1L << 63)),
+                "seam empty guard: bit-63 carry and bit-0 pending boundary");
+
+            // Horizontal async Octree-swap reach guard: crossing (0,0) -> (1,0) at vd=12 holds leading edge (13,0).
+            check(!Mc264SeamMask.isColumnReachable(1, 0, 12, true, 0, 0, 13, 0),
+                "seam horiz guard: leading edge (13,0) held until Octree swaps");
+            check(Mc264SeamMask.isColumnReachable(1, 0, 12, true, 0, 0, 12, 0),
+                "seam horiz guard: shared column (12,0) stays masked");
+            check(Mc264SeamMask.isColumnReachable(1, 0, 12, false, 0, 0, 13, 0),
+                "seam horiz guard: leading edge (13,0) masked after Octree swap");
+            check(sm.isHorizGuardChanged(true, 0, 0), "seam horiz guard: activation marks dirty");
+            sm.recordHorizGuardForTest(true, 0, 0);
+            check(!sm.isHorizGuardChanged(true, 0, 0), "seam horiz guard: steady guard clean");
+            check(sm.isHorizGuardChanged(false, 1, 0), "seam horiz guard: Octree swap marks dirty");
+            sm.onWorldChanged(null);
+            check(!sm.isHorizGuardChanged(false, 0, 0), "seam horiz guard: onWorldChanged resets guard");
+
+            // Active-window clear and compare match full-grid semantics across radius changes.
+            long[] gridA = new long[128 * 128];
+            long[] gridB = new long[128 * 128];
+            gridA[(64 - 4) * 128 + (64 + 4)] = 0x55L;
+            check(!Mc264SeamMask.windowsEqual(gridA, gridB, 4), "seam window eq: detects edge diff");
+            gridB[(64 - 4) * 128 + (64 + 4)] = 0x55L;
+            check(Mc264SeamMask.windowsEqual(gridA, gridB, 4), "seam window eq: matching windows equal");
+            Mc264SeamMask.clearWindow(gridA, 4);
+            check(Mc264SeamMask.windowsEqual(gridA, new long[128 * 128], 63),
+                "seam window clear: zeroes active window completely");
         }
 
         try {

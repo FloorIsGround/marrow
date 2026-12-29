@@ -63,8 +63,13 @@ public final class Mc264SeamMask implements AutoCloseable {
     private int lastHighBit = -2;
     private int lastViewDist = -1;
     private Octree lastGraphOctree;
+    private int graphCamSecX;
     private int graphCamSecY;
-    private boolean hasGraphCamSecY;
+    private int graphCamSecZ;
+    private boolean hasGraphCamSec;
+    private boolean lastHorizGuardActive;
+    private int lastGraphCamSecX;
+    private int lastGraphCamSecZ;
     private boolean hasFadingSections;
     private long gpuUploadedEpoch = -1L;
     private long cpuPublishedEpoch = -1L;
@@ -72,6 +77,8 @@ public final class Mc264SeamMask implements AutoCloseable {
     // Lazily allocated CPU/GPU buffers.
     private long[] masks;
     private long[] scanScratch;
+    private int dirtyRadMasks = -1;
+    private int dirtyRadScratch = -1;
     private byte[] mrs2Buf;
     private final byte[] epochBuf = new byte[LodBridgeCodec.MGM1_RENDERED_SECTIONS_EPOCH_BYTES];
     private ByteBuffer texDirect;
@@ -163,18 +170,27 @@ public final class Mc264SeamMask implements AutoCloseable {
         int lowBit = computeDrawnLowBit(ccy, viewDist, minSy, secCnt);
         int highBit = computeDrawnHighBit(ccy, viewDist, minSy, secCnt);
         // SectionOcclusionGraph rebuilds asynchronously on Util.backgroundExecutor(). While the
-        // published Octree has not swapped after a fast climb/fall, intersect with the previous
-        // graph's vertical reach so newly entered sections are not masked before vanilla draws them.
+        // published Octree has not swapped after crossing a vertical or horizontal section
+        // boundary, intersect with the previous graph's reach so newly entered sections are not
+        // masked before vanilla draws them.
+        boolean horizGuardActive = false;
         SectionOcclusionGraph sog = mc.levelRenderer.sectionOcclusionGraph();
         if (sog != null) {
             Octree oct = sog.getOctree();
-            if (viewArea != lastViewArea || !hasGraphCamSecY || oct != lastGraphOctree) {
+            if (viewArea != lastViewArea || !hasGraphCamSec || oct != lastGraphOctree) {
                 lastGraphOctree = oct;
+                graphCamSecX = ccx;
                 graphCamSecY = ccy;
-                hasGraphCamSecY = true;
-            } else if (graphCamSecY != ccy) {
-                lowBit = Math.max(lowBit, computeDrawnLowBit(graphCamSecY, viewDist, minSy, secCnt));
-                highBit = Math.min(highBit, computeDrawnHighBit(graphCamSecY, viewDist, minSy, secCnt));
+                graphCamSecZ = ccz;
+                hasGraphCamSec = true;
+            } else {
+                if (graphCamSecY != ccy) {
+                    lowBit = Math.max(lowBit, computeDrawnLowBit(graphCamSecY, viewDist, minSy, secCnt));
+                    highBit = Math.min(highBit, computeDrawnHighBit(graphCamSecY, viewDist, minSy, secCnt));
+                }
+                if (graphCamSecX != ccx || graphCamSecZ != ccz) {
+                    horizGuardActive = true;
+                }
             }
         }
         long fadeInMs = 0L;
@@ -191,49 +207,70 @@ public final class Mc264SeamMask implements AutoCloseable {
             || meshEpoch != lastMeshEpoch
             || fadeInMs != lastFadeInMs
             || isRangeChanged(lowBit, highBit, viewDist)
+            || isHorizGuardChanged(horizGuardActive, graphCamSecX, graphCamSecZ)
             || hasFadingSections;
 
         if (needScan) {
             if (masks == null) {
                 masks = new long[CELLS];
                 scanScratch = new long[CELLS];
+                dirtyRadMasks = -1;
+                dirtyRadScratch = -1;
             } else {
-                Arrays.fill(scanScratch, 0L);
+                clearWindow(scanScratch, dirtyRadScratch);
+                dirtyRadScratch = -1;
             }
             long nowMs = fadeInMs > 0L ? Util.getMillis() : 0L;
             boolean anyFading = false;
             if (lowBit <= highBit) {
+                dirtyRadScratch = rad;
                 for (int dz = -rad; dz <= rad; dz++) {
                     int cz = ccz + dz;
                     int rowBase = (dz + HALF) * GRID;
                     for (int dx = -rad; dx <= rad; dx++) {
                         int cx = ccx + dx;
-                        if (!isColumnInViewDistance(ccx, ccz, viewDist, cx, cz)) {
+                        if (!isColumnReachable(
+                            ccx, ccz, viewDist, horizGuardActive, graphCamSecX, graphCamSecZ, cx, cz
+                        )) {
                             continue;
                         }
-                        long colMask = 0L;
+                        long solidReadyMask = 0L;
+                        long emptyMask = 0L;
+                        long pendingMask = 0L;
                         for (int b = lowBit; b <= highBit; b++) {
+                            long bit = 1L << b;
                             RenderSection sec = storage.getValue(cx, minSy + b, cz);
                             if (sec == null) {
+                                pendingMask |= bit;
                                 continue;
                             }
                             SectionMesh mesh = sec.sectionMesh.get();
                             if (mesh == null || mesh == CompiledSectionMesh.UNCOMPILED) {
+                                pendingMask |= bit;
+                                continue;
+                            }
+                            if (!mesh.hasRenderableLayers()) {
+                                emptyMask |= bit;
                                 continue;
                             }
                             if (fadeInMs > 0L && sec.getVisibility(nowMs, fadeInMs) < 1.0f) {
                                 anyFading = true;
+                                pendingMask |= bit;
                                 continue;
                             }
-                            colMask |= (1L << b);
+                            solidReadyMask |= bit;
                         }
-                        scanScratch[rowBase + dx + HALF] = colMask;
+                        scanScratch[rowBase + dx + HALF] =
+                            computeColumnSeamMask(solidReadyMask, emptyMask, pendingMask);
                     }
                 }
             }
             lastLowBit = lowBit;
             lastHighBit = highBit;
             lastViewDist = viewDist;
+            lastHorizGuardActive = horizGuardActive;
+            lastGraphCamSecX = graphCamSecX;
+            lastGraphCamSecZ = graphCamSecZ;
             commitWindow(viewArea, activeDim, ccx, ccz, minSy, secCnt, rad, meshEpoch, fadeInMs, anyFading, metaChanged);
         }
 
@@ -340,7 +377,12 @@ public final class Mc264SeamMask implements AutoCloseable {
         gpuUploadedEpoch = -1L;
         cpuPublishedEpoch = -1L;
         if (masks != null) {
-            Arrays.fill(masks, 0L);
+            clearWindow(masks, dirtyRadMasks);
+            dirtyRadMasks = -1;
+        }
+        if (scanScratch != null) {
+            clearWindow(scanScratch, dirtyRadScratch);
+            dirtyRadScratch = -1;
         }
         if (runtime != null) {
             runtime.clearRenderedSectionsRegion();
@@ -373,7 +415,12 @@ public final class Mc264SeamMask implements AutoCloseable {
         cpuPublishedEpoch = -1L;
         texZeroed = false;
         if (masks != null) {
-            Arrays.fill(masks, 0L);
+            clearWindow(masks, dirtyRadMasks);
+            dirtyRadMasks = -1;
+        }
+        if (scanScratch != null) {
+            clearWindow(scanScratch, dirtyRadScratch);
+            dirtyRadScratch = -1;
         }
         if (runtime != null) {
             runtime.clearRenderedSectionsRegion();
@@ -430,8 +477,37 @@ public final class Mc264SeamMask implements AutoCloseable {
         lastHighBit = -2;
         lastViewDist = -1;
         lastGraphOctree = null;
+        graphCamSecX = 0;
         graphCamSecY = 0;
-        hasGraphCamSecY = false;
+        graphCamSecZ = 0;
+        hasGraphCamSec = false;
+        lastHorizGuardActive = false;
+        lastGraphCamSecX = 0;
+        lastGraphCamSecZ = 0;
+    }
+
+    /**
+     * Computes the 64-bit column seam mask from disjoint per-section state bitmasks:
+     * {@code solidReadyMask} (compiled, renderable, fully faded-in), {@code emptyMask} (compiled
+     * with no renderable layers), and {@code pendingMask} (uncompiled or still fading in).
+     *
+     * <p>When {@code pendingMask == 0}, all compiled sections in the column (including pure-air
+     * void columns) are masked. Otherwise, {@code emptyMask} sections are masked only when
+     * grounded on a ready renderable section below (via carry propagation through contiguous empty
+     * runs) and not directly beneath a pending section, preventing premature LOD sky holes over
+     * uncompiled or fading terrain while leaving underground uncompiled caves harmless.
+     */
+    static long computeColumnSeamMask(long solidReadyMask, long emptyMask, long pendingMask) {
+        if (emptyMask == 0L) {
+            return solidReadyMask;
+        }
+        if (pendingMask == 0L) {
+            return solidReadyMask | emptyMask;
+        }
+        long seeds = (solidReadyMask << 1) & emptyMask;
+        long groundedEmpty = ((emptyMask + seeds) ^ emptyMask) & emptyMask;
+        groundedEmpty &= ~(pendingMask >>> 1);
+        return solidReadyMask | groundedEmpty;
     }
 
     /**
@@ -440,6 +516,52 @@ public final class Mc264SeamMask implements AutoCloseable {
      */
     static boolean isColumnInViewDistance(int centerCx, int centerCz, int viewDistance, int cx, int cz) {
         return viewDistance > 0 && ChunkTrackingView.isInViewDistance(centerCx, centerCz, viewDistance, cx, cz);
+    }
+
+    /**
+     * Returns {@code true} when chunk column {@code (cx, cz)} is within vanilla's horizontal
+     * view-distance cylinder for both {@code (centerCx, centerCz)} and, while an async
+     * {@link Octree} rebuild is pending ({@code intersectPrev == true}), the previous published
+     * graph center {@code (prevCx, prevCz)}.
+     */
+    static boolean isColumnReachable(
+        int centerCx, int centerCz, int viewDistance,
+        boolean intersectPrev, int prevCx, int prevCz,
+        int cx, int cz
+    ) {
+        if (!isColumnInViewDistance(centerCx, centerCz, viewDistance, cx, cz)) {
+            return false;
+        }
+        return !intersectPrev || isColumnInViewDistance(prevCx, prevCz, viewDistance, cx, cz);
+    }
+
+    static void clearWindow(long[] grid, int clearRad) {
+        if (grid == null || clearRad < 0) {
+            return;
+        }
+        int r = Math.min(HALF - 1, clearRad);
+        int from = HALF - r;
+        int to = HALF + r + 1;
+        for (int row = from; row < to; row++) {
+            int base = row * GRID;
+            Arrays.fill(grid, base + from, base + to, 0L);
+        }
+    }
+
+    static boolean windowsEqual(long[] a, long[] b, int cmpRad) {
+        if (cmpRad < 0) {
+            return true;
+        }
+        int r = Math.min(HALF - 1, cmpRad);
+        int from = HALF - r;
+        int to = HALF + r + 1;
+        for (int row = from; row < to; row++) {
+            int base = row * GRID;
+            if (!Arrays.equals(a, base + from, base + to, b, base + from, base + to)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -481,10 +603,21 @@ public final class Mc264SeamMask implements AutoCloseable {
         return lowBit != lastLowBit || highBit != lastHighBit || viewDist != lastViewDist;
     }
 
+    boolean isHorizGuardChanged(boolean horizGuardActive, int gcx, int gcz) {
+        return horizGuardActive != lastHorizGuardActive
+            || (horizGuardActive && (gcx != lastGraphCamSecX || gcz != lastGraphCamSecZ));
+    }
+
     void recordRangeForTest(int lowBit, int highBit, int viewDist) {
         lastLowBit = lowBit;
         lastHighBit = highBit;
         lastViewDist = viewDist;
+    }
+
+    void recordHorizGuardForTest(boolean horizGuardActive, int gcx, int gcz) {
+        lastHorizGuardActive = horizGuardActive;
+        lastGraphCamSecX = gcx;
+        lastGraphCamSecZ = gcz;
     }
 
     boolean isMetaChanged(ViewArea viewArea, int activeDim, int ccx, int ccz, int minSy, int secCnt, int rad) {
@@ -502,7 +635,9 @@ public final class Mc264SeamMask implements AutoCloseable {
         ViewArea viewArea, int activeDim, int ccx, int ccz, int minSy, int secCnt, int rad,
         long meshEpoch, long fadeInMs, boolean anyFading, boolean metaChanged
     ) {
-        boolean dataChanged = metaChanged || (masks != null && scanScratch != null && !Arrays.equals(masks, scanScratch));
+        int cmpRad = Math.max(dirtyRadMasks, dirtyRadScratch);
+        boolean dataChanged = metaChanged
+            || (masks != null && scanScratch != null && !windowsEqual(masks, scanScratch, cmpRad));
         lastViewArea = viewArea;
         lastMeshEpoch = meshEpoch;
         lastFadeInMs = fadeInMs;
@@ -511,6 +646,9 @@ public final class Mc264SeamMask implements AutoCloseable {
             long[] tmp = masks;
             masks = scanScratch;
             scanScratch = tmp;
+            int tmpRad = dirtyRadMasks;
+            dirtyRadMasks = dirtyRadScratch;
+            dirtyRadScratch = tmpRad;
             dim = activeDim;
             centerCx = ccx;
             centerCz = ccz;
