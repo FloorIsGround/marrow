@@ -203,6 +203,9 @@ public final class HostCoreIntegrationTest {
         props.setProperty(HostCoreRuntime.PROP_BLOODSTREAM_GPU_PROFILE, "true");
         props.setProperty("marrow.accel.compact_face16_dist", "33");
         props.setProperty("marrow.accel.light", "true");
+        props.setProperty("marrow.accel.light.residency", "mmap_col");
+        props.setProperty("marrow.accel.light.ring2_radius", "32");
+        props.setProperty("marrow.accel.light.mmap_unload", "true");
         props.setProperty("marrow.accel.lightPollBudgetUs", "750");
         props.setProperty("marrow.accel.lightPollSmoothBurst", "true");
         props.setProperty("marrow.accel.lightPollMaxBurst", "256");
@@ -250,6 +253,10 @@ public final class HostCoreIntegrationTest {
         check(!errText.contains("marrow.bloodstream.gpu_profile"), "marrow.bloodstream.gpu_profile does not warn IGNORED_PROPERTY");
         check(!backend.configs.containsKey("accel.compact_face16_dist"), "face rounding distance stays host-only");
         check(!errText.contains("marrow.accel.compact_face16_dist"), "face rounding distance is recognized");
+        for (String key : new String[] {"residency", "ring2_radius", "mmap_unload"}) {
+            check(!backend.configs.containsKey("accel.light." + key), key + " stays host-only");
+            check(!errText.contains("marrow.accel.light." + key), key + " is recognized");
+        }
         check(!backend.configs.containsKey("accel.light"), "marrow.accel.light stays host-only");
         check(!errText.contains("marrow.accel.light"), "marrow.accel.light does not warn IGNORED_PROPERTY");
         check(!backend.configs.containsKey("accel.lightPollBudgetUs"), "marrow.accel.lightPollBudgetUs stays host-only");

@@ -4323,6 +4323,9 @@ public final class HostCoreRuntime {
         "marrow.abi.strict",
         "marrow.accel.compact_face16_dist",
         "marrow.accel.light",
+        "marrow.accel.light.residency",
+        "marrow.accel.light.ring2_radius",
+        "marrow.accel.light.mmap_unload",
         "marrow.accel.lightPollBudgetUs",
         "marrow.accel.lightPollSmoothBurst",
         "marrow.accel.lightPollMaxBurst",
@@ -4560,6 +4563,9 @@ public final class HostCoreRuntime {
                 || PROP_BLOODSTREAM_GPU_PROFILE.equals(name)
                 || "marrow.accel.compact_face16_dist".equals(name)
                 || "marrow.accel.light".equals(name)
+                || "marrow.accel.light.residency".equals(name)
+                || "marrow.accel.light.ring2_radius".equals(name)
+                || "marrow.accel.light.mmap_unload".equals(name)
                 || "marrow.accel.lightPollBudgetUs".equals(name)
                 || "marrow.accel.lightPollSmoothBurst".equals(name)
                 || "marrow.accel.lightPollMaxBurst".equals(name)

@@ -13,7 +13,7 @@ import java.util.concurrent.atomic.LongAdder;
  *
  * <p>Disabled by default on bare Marrow. Enable via {@code -Dmarrow.accel.light=true} or
  * {@code -Dmarrow.accel.force=true}, and ablate individual features via
- * {@code -Dmarrow.accel.disable=light_sky_height,light_threaded,light_eager_flush,light_cow,light_block_bfs,light_sky_bfs}. Contains zero client-only
+ * {@code -Dmarrow.accel.disable=light_sky_height,light_threaded,light_eager_flush,light_cow,light_residency,light_block_bfs,light_sky_bfs}. Contains zero client-only
  * references so it loads cleanly on dedicated servers.
  */
 public final class LightAccelState {
@@ -34,6 +34,24 @@ public final class LightAccelState {
     public static final boolean DISABLE_THREADED;
     public static final boolean DISABLE_EAGER_FLUSH;
     public static final boolean DISABLE_COW;
+    public static final boolean DISABLE_RESIDENCY;
+
+    enum Residency { OFF, UNIFORM, RAM, MMAP, MMAP_COL }
+
+    static final Residency RESIDENCY = switch (
+        System.getProperty("marrow.accel.light.residency", "off").trim().toLowerCase(Locale.ROOT)
+    ) {
+        case "uniform" -> Residency.UNIFORM;
+        case "ram" -> Residency.RAM;
+        case "mmap" -> Residency.MMAP;
+        case "mmap_col" -> Residency.MMAP_COL;
+        default -> Residency.OFF;
+    };
+    static final boolean USE_MAPPED_LIGHT;
+    static final int HOT_RADIUS = 12;
+    static final int RING2_RADIUS = ring2Radius();
+    static final boolean MMAP_UNLOAD = Boolean.getBoolean("marrow.accel.light.mmap_unload");
+
     public static final boolean DISABLE_BLOCK_BFS;
     public static final boolean DISABLE_SKY_BFS;
 
@@ -49,6 +67,11 @@ public final class LightAccelState {
     public static final LongAdder threadedEagerFlushes = new LongAdder();
     public static final LongAdder threadedSlicesSubmitted = new LongAdder();
     public static final LongAdder threadedRunUpdates = new LongAdder();
+    static final LongAdder uniformLayers = new LongAdder();
+    static final LongAdder compressedLayers = new LongAdder();
+    static final LongAdder mappedBytes = new LongAdder();
+    static final LongAdder coldColumns = new LongAdder();
+    static final LongAdder directPromotions = new LongAdder();
     public static final LongAdder cowSnapshots = new LongAdder();
     public static final LongAdder cowDirtyBucketsCloned = new LongAdder();
     public static final LongAdder cowTopSectionsZeroCopy = new LongAdder();
@@ -65,7 +88,10 @@ public final class LightAccelState {
         DISABLE_SKY_HEIGHT = all || disabled.contains("light_sky_height");
         DISABLE_THREADED = all || disabled.contains("light_threaded");
         DISABLE_EAGER_FLUSH = all || disabled.contains("light_eager_flush");
+        DISABLE_RESIDENCY = all || disabled.contains("light_residency");
         DISABLE_COW = all || disabled.contains("light_cow");
+        USE_MAPPED_LIGHT = !EXPLICIT_OFF && !DISABLE_RESIDENCY
+            && (RESIDENCY == Residency.MMAP || RESIDENCY == Residency.MMAP_COL);
         DISABLE_BLOCK_BFS = all || disabled.contains("light_block_bfs");
         DISABLE_SKY_BFS = all || disabled.contains("light_sky_bfs");
 
@@ -81,6 +107,19 @@ public final class LightAccelState {
     }
 
     private LightAccelState() {}
+
+    private static int ring2Radius() {
+        try {
+            return Math.max(HOT_RADIUS, Integer.parseInt(System.getProperty("marrow.accel.light.ring2_radius", "24").trim()));
+        } catch (NumberFormatException ignored) {
+            return 24;
+        }
+    }
+
+    /** Only an explicit residency mode can opt into changing the representation of light data. */
+    public static boolean isResidencyEnabled() {
+        return RESIDENCY != Residency.OFF && !DISABLE_RESIDENCY && isActive();
+    }
 
     static Set<String> parseDisableSet(String raw) {
         if (raw == null || raw.isBlank()) {
@@ -153,6 +192,9 @@ public final class LightAccelState {
             + ",dirtyBuckets=" + cowDirtyBucketsCloned.sum()
             + ",topZeroCopy=" + cowTopSectionsZeroCopy.sum()
             + ",topClones=" + cowTopSectionsClones.sum() + ")"
+            + " residency(mode=" + RESIDENCY + ",uniform=" + uniformLayers.sum()
+            + ",compressed=" + compressedLayers.sum() + ",mappedBytes=" + mappedBytes.sum()
+            + ",columns=" + coldColumns.sum() + ",directPromotions=" + directPromotions.sum() + ")"
             + " bfs(blockRuns=" + blockBfsRuns.sum()
             + ",skyRuns=" + skyBfsRuns.sum()
             + ",skyColDedup=" + skyColumnDedupSkips.sum() + ")";
@@ -176,6 +218,11 @@ public final class LightAccelState {
         threadedEagerFlushes.reset();
         threadedSlicesSubmitted.reset();
         threadedRunUpdates.reset();
+        uniformLayers.reset();
+        compressedLayers.reset();
+        mappedBytes.reset();
+        coldColumns.reset();
+        directPromotions.reset();
         cowSnapshots.reset();
         cowDirtyBucketsCloned.reset();
         cowTopSectionsZeroCopy.reset();
