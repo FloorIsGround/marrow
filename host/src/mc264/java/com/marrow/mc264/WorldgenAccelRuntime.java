@@ -7,18 +7,23 @@ import com.marrow.hostcore.Mc264WorldgenAccelHooks.RTreeLeafBridge;
 import com.marrow.hostcore.Mc264WorldgenAccelHooks.RTreeNodeBridge;
 import com.marrow.hostcore.Mc264WorldgenAccelHooks.RTreeSubTreeBridge;
 import it.unimi.dsi.fastutil.objects.ObjectArraySet;
+import java.lang.ref.WeakReference;
 import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.RandomAccess;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.function.IntUnaryOperator;
 import java.util.function.Predicate;
 import net.minecraft.core.Holder;
+import net.minecraft.core.IdMap;
 import net.minecraft.core.QuartPos;
+import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.util.BitStorage;
 import net.minecraft.util.LinearCongruentialGenerator;
 import net.minecraft.util.Mth;
@@ -34,10 +39,12 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.HashMapPalette;
+import net.minecraft.world.level.chunk.ImposterProtoChunk;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.LinearPalette;
 import net.minecraft.world.level.chunk.Palette;
+import net.minecraft.world.level.chunk.PaletteResize;
 import net.minecraft.world.level.chunk.PalettedContainer;
 import net.minecraft.world.level.chunk.PalettedContainerRO;
 import net.minecraft.world.level.chunk.ProtoChunk;
@@ -50,10 +57,7 @@ import net.minecraft.world.level.levelgen.RandomState;
  * Runtime callbacks for {@link com.marrow.hostcore.Mc264WorldgenAccelHooks} on Minecraft
  * {@code 26.4.1}.
  *
- * <p>All three fast paths preserve exact vanilla semantics and fall back cleanly to vanilla on
- * unsupported layouts. No strong references to worlds, chunks, resolvers, palettes, or
- * {@code Climate.RTree} instances are retained across calls. Contains zero client-only references
- * so it loads cleanly on dedicated servers.
+ * <p>Uniform palettes are cached per strategy. No client-only references are needed.
  */
 public final class WorldgenAccelRuntime {
 
@@ -958,6 +962,7 @@ public final class WorldgenAccelRuntime {
         }
         Class<?> palCls = palette.getClass();
         if (palCls != SingleValuePalette.class
+            && palCls != UniformPalette.class
             && palCls != LinearPalette.class
             && palCls != HashMapPalette.class) {
             return recordPackFallback();
@@ -2021,6 +2026,86 @@ public final class WorldgenAccelRuntime {
 
     private static final class PalettedDetectorHolder {
         static final ThreadingDetector NOOP = new NoopThreadingDetector();
+    }
+
+    private static final LevelChunkSection[] EMPTY_SECTIONS = new LevelChunkSection[0];
+
+    public static LevelChunkSection[] allocateSections(int count, ChunkAccess chunk) {
+        if (chunk instanceof ImposterProtoChunk && WorldgenAccelState.isImposterSectionElisionEnabled()) {
+            return EMPTY_SECTIONS;
+        }
+        return new LevelChunkSection[count];
+    }
+
+    // Vanilla scans the imposter's own default sections here, unlike getBiome.
+    public static void collectImposterBiome(ChunkAccess chunk, Set<Holder<Biome>> biomes) {
+        if (chunk instanceof ImposterProtoChunk imposter && chunk.getSectionsCount() > 0) {
+            biomes.add(imposter.getWrapped().getLevel().palettedContainerFactory().defaultBiome());
+        }
+    }
+
+    private static final int MAX_UNIFORM_VALUES = 4096;
+    private static final WeakHashMap<Strategy<?>, UniformCache> UNIFORM_DATA = new WeakHashMap<>();
+
+    // Most sections start as air and the default biome. Serve those hits without locking.
+    private static volatile WeakReference<UniformCache> blockCache = new WeakReference<>(null);
+    private static volatile WeakReference<UniformCache> biomeCache = new WeakReference<>(null);
+
+    private static final class UniformCache extends WeakReference<Strategy<?>> {
+        final Object firstValue;
+        final Object firstData;
+        final IdentityHashMap<Object, Object> entries = new IdentityHashMap<>();
+
+        UniformCache(Strategy<?> strategy, Object value, Object data) {
+            super(strategy);
+            firstValue = value;
+            firstData = data;
+            entries.put(value, data);
+        }
+    }
+
+    /** SingleValuePalette.copy() returns itself. Keep copies read-only too. */
+    public static final class UniformPalette<T> extends SingleValuePalette<T> {
+        private UniformPalette(T value) {
+            super(List.of(value));
+        }
+
+        @Override public int idFor(T value, PaletteResize<T> resize) {
+            return value == valueFor(0) ? 0 : resize.onResize(1, value);
+        }
+
+        @Override public void read(FriendlyByteBuf buf, IdMap<T> ids) {
+            throw new UnsupportedOperationException("Shared palette");
+        }
+    }
+
+    public static Object readUniform(PackBridge bridge, Strategy<?> strategy, FriendlyByteBuf buf) {
+        return uniformData(bridge, strategy, strategy.globalMap().byIdOrThrow(buf.readVarInt()));
+    }
+
+    public static Object uniformData(PackBridge bridge, Strategy<?> strategy, Object value) {
+        // SingleValuePalette.idFor compares registry values by identity.
+        boolean block = value instanceof BlockState;
+        UniformCache cache = (block ? blockCache : biomeCache).get();
+        if (cache != null && cache.refersTo(strategy) && cache.firstValue == value) return cache.firstData;
+        synchronized (UNIFORM_DATA) {
+            cache = UNIFORM_DATA.get(strategy);
+            if (cache != null) {
+                Object existing = cache.entries.get(value);
+                if (existing != null) return existing;
+            }
+            Object data = bridge.marrow$createUniformData(
+                zeroBitStorage(strategy.entryCount()), new UniformPalette<>(value));
+            if (cache == null) {
+                cache = new UniformCache(strategy, value, data);
+                UNIFORM_DATA.put(strategy, cache);
+                if (block) blockCache = new WeakReference<>(cache);
+                else biomeCache = new WeakReference<>(cache);
+            } else if (cache.entries.size() < MAX_UNIFORM_VALUES) {
+                cache.entries.put(value, data);
+            }
+            return data;
+        }
     }
 
     private static final ZeroBitStorage ZERO_BIT_4096 = new ZeroBitStorage(4096);
