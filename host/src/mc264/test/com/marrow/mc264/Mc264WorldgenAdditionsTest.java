@@ -128,8 +128,8 @@ public final class Mc264WorldgenAdditionsTest {
         return true;
     }
 
-    public static void main(String[] args) throws ReflectiveOperationException {
-        int standalone = WorldgenAccelStandalone.runAll() + testDisableTokens();
+    public static void main(String[] args) throws Exception {
+        int standalone = WorldgenAccelStandalone.runAll() + testDisableTokens() + testColdGatesAndParity();
         if (!hasRuntimeDeps()) {
             System.out.println(
                 "[Mc264WorldgenAdditionsTest] PASS (" + standalone
@@ -155,9 +155,8 @@ public final class Mc264WorldgenAdditionsTest {
                     try (var in = getResourceAsStream(key + ".class")) {
                         if (in == null) throw new ClassNotFoundException(name);
                         byte[] bytes = in.readAllBytes();
-                        if (key.equals(Mc264WorldgenAccelHooks.CLS_PALETTED_CONTAINER)
-                                || key.equals(Mc264WorldgenAccelHooks.CLS_CHUNK_ACCESS)) {
-                            bytes = Mc264WorldgenAccelHooks.patchClass(key, bytes, false,
+                        if (Mc264WorldgenAccelHooks.isTargetClass(key, true)) {
+                            bytes = Mc264WorldgenAccelHooks.patchClass(key, bytes, true,
                                 com.marrow.hostcore.ClassFileHooker.resolverFor(this));
                         }
                         type = defineClass(name, bytes, 0, bytes.length);
@@ -366,6 +365,284 @@ public final class Mc264WorldgenAdditionsTest {
             check(expected.equals(java.util.Set.of(plains))
                 && imposter.collectBiomesInPalette(new java.util.HashSet<>()).equals(expected),
                 "default biome scan after live disable");
+        }
+    }
+
+    private static int testColdGatesAndParity() throws Exception {
+        var saved = System.getProperties();
+        var thread = Thread.currentThread();
+        var parent = thread.getContextClassLoader();
+        try {
+            System.setProperties((java.util.Properties) saved.clone());
+            System.setProperty("marrow.accel.force", "true");
+            System.clearProperty("marrow.accel.disable");
+            System.clearProperty("marrow.accel.worldgen.cold_spill");
+            checkColdGate(false);
+            System.setProperty("marrow.accel.worldgen.cold_spill", "true");
+            System.setProperty("marrow.accel.disable", "worldgen_cold_spill");
+            checkColdGate(false);
+            System.clearProperty("marrow.accel.disable");
+            checkColdGate(true);
+            if (!hasRuntimeDeps()) return 3;
+            int passed = 3;
+            for (boolean intern : List.of(true, false)) {
+                System.setProperty("marrow.accel.disable", intern ? "" : "worldgen_intern_uniform");
+                var loader = new PatchedLoader();
+                thread.setContextClassLoader(loader);
+                passed += (int) loader.loadClass(ColdParity.class.getName())
+                    .getMethod("run", boolean.class).invoke(null, intern);
+            }
+            return passed;
+        } finally {
+            thread.setContextClassLoader(parent);
+            System.setProperties(saved);
+            PerfAccelConfig.resetFromSystemProperties();
+        }
+    }
+
+    private static void checkColdGate(boolean expected) throws Exception {
+        Class<?> state = new PatchedLoader().loadClass(WorldgenAccelState.class.getName());
+        if (!state.getField("FORCE").getBoolean(null)
+                || (boolean) state.getMethod("isColdSpillEnabled").invoke(null) != expected) {
+            throw new AssertionError("Unexpected cold spill activation under force");
+        }
+    }
+
+    public static final class ColdParity {
+        private static int checks;
+
+        private static void check(boolean ok, String message) {
+            checks++;
+            if (!ok) throw new AssertionError(message);
+        }
+
+        private static <T> T allocate(Class<T> type) throws ReflectiveOperationException {
+            Class<?> unsafe = Class.forName("sun.misc.Unsafe");
+            var field = unsafe.getDeclaredField("theUnsafe");
+            field.setAccessible(true);
+            return type.cast(unsafe.getMethod("allocateInstance", Class.class).invoke(field.get(null), type));
+        }
+
+        private static void set(Object target, Class<?> owner, String name, Object value)
+                throws ReflectiveOperationException {
+            var field = owner.getDeclaredField(name);
+            field.setAccessible(true);
+            field.set(target, value);
+        }
+
+        private static Object[] data(Object container) {
+            Object[] fields = new Object[4];
+            ((Mc264WorldgenAccelHooks.ColdContainerBridge) container).marrow$readFullData(fields);
+            return fields;
+        }
+
+        private static void compareContainer(Object before, Object after) {
+            Object[] a = data(before);
+            Object[] b = data(after);
+            check(a[0] == b[0] && a[1].equals(b[1]), "strategy and configuration");
+            var x = (net.minecraft.world.level.chunk.Palette<?>) a[2];
+            var y = (net.minecraft.world.level.chunk.Palette<?>) b[2];
+            check(x.getClass() == y.getClass() && x.getSize() == y.getSize(), "palette type and size");
+            if (x != y) {
+                for (int i = 0; i < x.getSize(); i++) check(x.valueFor(i) == y.valueFor(i), "palette order");
+            }
+            long[] raw = a[3] instanceof CompressedBitStorage compressed
+                ? compressed.readRawReadOnly(new long[compressed.rawLength()])
+                : ((net.minecraft.util.BitStorage) a[3]).getRaw();
+            check(Arrays.equals(raw, ((net.minecraft.util.BitStorage) b[3]).getRaw()), "exact packed words");
+        }
+
+        private static void compare(LevelChunkSection[] before, LevelChunkSection[] after) {
+            check(before.length == after.length, "section count");
+            for (int i = 0; i < before.length; i++) {
+                short[] a = new short[4];
+                short[] b = new short[4];
+                ((Mc264WorldgenAccelHooks.SectionBridge) before[i]).marrow$readCounts(a);
+                ((Mc264WorldgenAccelHooks.SectionBridge) after[i]).marrow$readCounts(b);
+                check(Arrays.equals(a, b), "all four section counters");
+                compareContainer(before[i].getStates(), after[i].getStates());
+                compareContainer(before[i].getBiomes(), after[i].getBiomes());
+            }
+        }
+
+        public static int run(boolean intern) throws Exception {
+            SharedConstants.tryDetectVersion();
+            Bootstrap.bootStrap();
+            for (String profile : List.of("off", "vanilla_parity")) {
+                PerfAccelConfig.applyConfig("vessel.profile", profile);
+                check(!WorldgenAccelState.isColdSpillEnabled(), "bypass " + profile);
+            }
+            PerfAccelConfig.resetFromSystemProperties();
+            PerfAccelConfig.applyConfig("vessel.enabled", "false");
+            check(!WorldgenAccelState.isColdSpillEnabled(), "master off");
+            PerfAccelConfig.resetFromSystemProperties();
+            WorldgenAccelState.worldgenAccel = false;
+            check(!WorldgenAccelState.isColdSpillEnabled(), "inactive worldgen");
+            WorldgenAccelState.worldgenAccel = true;
+
+            var registry = new MappedRegistry<>(Registries.BIOME, Lifecycle.stable());
+            for (String name : List.of("plains", "forest")) {
+                var biome = new Biome.BiomeBuilder().hasPrecipitation(false).temperature(0.5f).downfall(0.5f)
+                    .specialEffects(new BiomeSpecialEffects.Builder().waterColor(0x3F76E4).build())
+                    .mobSpawnSettings(MobSpawnSettings.EMPTY).generationSettings(BiomeGenerationSettings.EMPTY).build();
+                registry.register(ResourceKey.create(Registries.BIOME, Identifier.withDefaultNamespace(name)),
+                    biome, RegistrationInfo.BUILT_IN);
+            }
+            registry.freeze();
+            var biomes = net.minecraft.world.level.chunk.Strategy.createForBiomes(registry.asHolderIdMap());
+            var blocks = net.minecraft.world.level.chunk.Strategy.createForBlockStates(
+                net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY);
+            var air = Blocks.AIR.defaultBlockState();
+            var stone = Blocks.STONE.defaultBlockState();
+            var water = Blocks.WATER.defaultBlockState();
+            var original = new LevelChunkSection[24];
+            for (int i = 0; i < original.length; i++) {
+                var states = new PalettedContainer<>(air, blocks);
+                var biome = new PalettedContainer<>(biomes.globalMap().byIdOrThrow(0), biomes);
+                if (i < 21) {
+                    biome.set(2, 3, 4, biomes.globalMap().byIdOrThrow(1));
+                    states.set(0, 0, 0, i == 1 ? water : stone);
+                    int entries = i < 2 ? 0 : i == 2 ? 32 : 300;
+                    for (int j = 1; j <= entries; j++) {
+                        states.set(j & 15, j >> 8, (j >> 4) & 15, blocks.globalMap().byIdOrThrow(j));
+                    }
+                }
+                original[i] = new LevelChunkSection(states, biome);
+            }
+            // Use non-derived counts to catch a constructor that recomputes them.
+            var sample = original[2];
+            original[2] = (LevelChunkSection) ((Mc264WorldgenAccelHooks.SectionBridge) sample)
+                .marrow$createSection(sample.getStates(), sample.getBiomes(), (short) 31, (short) 7, (short) 5, (short) 3);
+            check(DormantChunkCompression.compressContainer(original[0].getStates()), "Ring 1 storage");
+            var compressed = (CompressedBitStorage) data(original[0].getStates())[3];
+
+            var chunk = allocate(LevelChunk.class);
+            set(chunk, LevelChunk.class, "level", allocate(net.minecraft.server.level.ServerLevel.class));
+            set(chunk, ChunkAccess.class, "chunkPos", new net.minecraft.world.level.ChunkPos(0, 0));
+            set(chunk, ChunkAccess.class, "levelHeightAccessor", net.minecraft.world.level.LevelHeightAccessor.create(-64, 384));
+            check(WorldgenAccelState.isInternUniformEnabled() == intern, "uniform gate");
+            var plains = biomes.globalMap().byIdOrThrow(0);
+            var forest = biomes.globalMap().byIdOrThrow(1);
+            var factory = new PalettedContainerFactory(blocks, air, null, plains,
+                Strategy.createForNoiseBiomes(registry.asHolderIdMap()), null, biomes, null);
+            set(chunk.getLevel(), net.minecraft.world.level.Level.class, "palettedContainerFactory", factory);
+            var bridge = (Mc264WorldgenAccelHooks.ColdChunkBridge) chunk;
+            try {
+                ColdChunkStore.faultIn(chunk);
+                throw new AssertionError("accepted a missing cold handle");
+            } catch (IllegalStateException expected) {
+                check(expected.getMessage().contains("Missing chunk sections"), "bounded missing handle");
+            }
+            bridge.marrow$setSectionsRaw(original);
+            var imposter = new ImposterProtoChunk(chunk);
+            check(ColdChunkStore.spillChunk(chunk, true), "spill");
+            check(imposter.collectBiomesInPalette(new java.util.HashSet<>()).equals(java.util.Set.of(plains)),
+                "imposter scans its own default biome");
+            check(ColdChunkStore.isSpilled(chunk), "imposter scan does not fault the wrapped chunk");
+            check(chunk.collectBiomesInPalette(new java.util.HashSet<>()).equals(java.util.Set.of(plains, forest)),
+                "spilled level chunk scans restored biomes");
+            check(!ColdChunkStore.isSpilled(chunk), "level scan faults the chunk");
+            check(ColdChunkStore.spillChunk(chunk, true), "spill after biome scan");
+            Object handle = bridge.marrow$getColdSpill();
+            check(bridge.marrow$getSectionsRaw() == null && handle != null, "sections evicted");
+            check(compressed.isCompressed(), "read-only Ring 1 encode");
+            check(chunk.getHighestFilledSectionIndex() == 20, "highest filled");
+            check(chunk.isYSpaceEmpty(272, 320) && !chunk.isYSpaceEmpty(-64, 0), "vertical span");
+            check(chunk.getBlockState(new BlockPos(0, 300, 0)) == air, "sky");
+            check(chunk.getFluidState(0, -64, 0).isEmpty(), "dry stone");
+            check(bridge.marrow$getSectionsRaw() == null, "queries did not fault");
+            var snapshot = ColdChunkStore.sectionsSnapshotForSave(chunk);
+            compare(original, snapshot);
+            for (var container : List.of(snapshot[23].getStates(), snapshot[23].getBiomes())) {
+                check((data(container)[2] instanceof WorldgenAccelRuntime.UniformPalette<?>) == intern,
+                    "uniform decode follows the interning gate");
+            }
+            snapshot[0].setBlockState(0, 0, 0, air);
+            check(bridge.marrow$getColdSpill() == handle && bridge.marrow$getSectionsRaw() == null, "save stays cold");
+
+            var start = new java.util.concurrent.CyclicBarrier(8);
+            try (var workers = java.util.concurrent.Executors.newFixedThreadPool(8)) {
+                var readers = new ArrayList<java.util.concurrent.Future<LevelChunkSection[]>>();
+                for (int i = 0; i < 8; i++) {
+                    readers.add(workers.submit(() -> {
+                        start.await(10, java.util.concurrent.TimeUnit.SECONDS);
+                        return chunk.getSections();
+                    }));
+                }
+                var live = readers.getFirst().get(10, java.util.concurrent.TimeUnit.SECONDS);
+                for (var reader : readers) {
+                    check(reader.get(10, java.util.concurrent.TimeUnit.SECONDS) == live, "single publication");
+                }
+                compare(original, live);
+                check(chunk.getBlockState(new BlockPos(0, -64, 0)) == stone, "save edits isolated");
+                check(!chunk.getFluidState(0, -48, 0).isEmpty(), "water restored");
+                live[0].setBlockState(0, 0, 0, water);
+                check(ColdChunkStore.spillChunk(chunk, true), "spill edited chunk");
+                compare(live, ColdChunkStore.sectionsSnapshotForSave(chunk));
+                check(ColdChunkStore.isSpilled(chunk), "second save stays cold");
+                check(chunk.getFluidState(0, -64, 0) == water.getFluidState(), "wet read faults edited chunk");
+                compare(live, chunk.getSections());
+            }
+            // Hold the old monitor while a reader arrives, then fault, edit and re-spill.
+            check(ColdChunkStore.spillChunk(chunk, true), "stale-handle setup");
+            Object old = bridge.marrow$getColdSpill();
+            var reader = new java.util.concurrent.FutureTask<>(chunk::getSections);
+            synchronized (old) {
+                Thread thread = Thread.ofPlatform().daemon().start(reader);
+                long deadline = System.nanoTime() + 5_000_000_000L;
+                while (thread.getState() != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+                    Thread.onSpinWait();
+                }
+                check(thread.getState() == Thread.State.BLOCKED, "reader waits on old handle");
+                chunk.getSection(0).setBlockState(0, 0, 0, stone);
+                check(ColdChunkStore.spillChunk(chunk, true), "replacement spill");
+            }
+            var replacement = reader.get(10, java.util.concurrent.TimeUnit.SECONDS);
+            check(replacement == chunk.getSections() && replacement[0].getBlockState(0, 0, 0) == stone,
+                "reader retried replacement handle");
+            check(ColdChunkStore.spillChunk(chunk, true), "disable with a live record");
+            PerfAccelConfig.applyConfig("vessel.enabled", "false");
+            DormantChunkCompression.clearServerIfPending();
+            check(chunk.getSection(0).getBlockState(0, 0, 0) == stone, "disabled records still readable");
+            check(!ColdChunkStore.spillChunk(chunk, true), "disabled store refuses new spills");
+            PerfAccelConfig.resetFromSystemProperties();
+
+            check(ColdChunkStore.spillChunk(chunk, true), "spill before unload");
+            chunk.setLoaded(false);
+            compare(replacement, ColdChunkStore.sectionsSnapshotForSave(chunk));
+            check(ColdChunkStore.isSpilled(chunk), "still readable for save after setLoaded(false)");
+            ColdChunkStore.onUnload(chunk);
+            ColdChunkStore.onUnload(chunk);
+            check(MmapColdArena.INSTANCE.liveBytes.sum() == 0, "unload releases mapping once");
+            MmapColdArena.INSTANCE.seal(true);
+            check(MmapColdArena.INSTANCE.liveSlabs.sum() == 0, "unload drops last slab pin");
+            try {
+                chunk.getSections();
+                throw new AssertionError("accepted stale read");
+            } catch (IllegalStateException expected) {
+                check(expected.getMessage().contains("after cold chunk unload"), "reject stale read");
+            }
+
+            var scan = new DormantChunkCompression.Prefetch();
+            scan.move(7, -4, 13);
+            var seen = new java.util.HashSet<Long>();
+            while (scan.pending(18)) {
+                long key = scan.next();
+                int x = net.minecraft.world.level.ChunkPos.getX(key) - 7;
+                int z = net.minecraft.world.level.ChunkPos.getZ(key) + 4;
+                int distance = Math.max(Math.abs(x), Math.abs(z));
+                check(distance >= 13 && distance <= 18 && seen.add(key), "unique prefetch location");
+            }
+            check(seen.size() == 37 * 37 - 25 * 25, "complete client ring");
+            scan.move(7, -4, 13);
+            check(!scan.pending(18), "stationary camera");
+            scan.move(8, -4, 13);
+            check(scan.pending(18), "camera movement restarts prefetch");
+            DormantChunkCompression.clearServerIfPending();
+            MmapColdArena.INSTANCE.seal();
+            check(MmapColdArena.INSTANCE.liveBytes.sum() == 0 && MmapColdArena.INSTANCE.liveSlabs.sum() == 0,
+                "all records released");
+            return checks;
         }
     }
 
@@ -3587,12 +3864,11 @@ public final class Mc264WorldgenAdditionsTest {
             // 3. Lz4BlockCodec exact length bounds and overflow guards.
             byte[] literal4095 = new byte[4095];
             new java.util.Random(0x12345678L).nextBytes(literal4095);
-            short[] ht = new short[4096];
             // Exact size for 4095 literal bytes (no 4-byte match) is 1 + (1 + (4095 - 15) / 255) + 4095 = 4113 bytes.
-            check(Lz4BlockCodec.compressBlock(literal4095, 4095, new byte[4112], 4112, ht) == -1,
+            check(Lz4BlockCodec.compressBytes(literal4095, 4095, new byte[4112], 4112) == -1,
                 "compressBlock rejects lastRun=4095 when maxOut==4112 without OOB");
             byte[] out4113 = new byte[4113];
-            int exactLen = Lz4BlockCodec.compressBlock(literal4095, 4095, out4113, 4113, ht);
+            int exactLen = Lz4BlockCodec.compressBytes(literal4095, 4095, out4113, 4113);
             check(exactLen == 4113, "compressBlock writes exact 4113 bytes for incompressible 4095-byte block");
             byte[] roundTrip4095 = new byte[4095];
             Lz4BlockCodec.decompressBlock(Arrays.copyOf(out4113, exactLen), roundTrip4095, 4095);
@@ -3810,6 +4086,130 @@ public final class Mc264WorldgenAdditionsTest {
             check(outerCbs.isCompressed() && innerCbs.isCompressed(), "re-entrant getAll keeps both compressed");
         }
 
+        private static void testColdSpillArenaAndWideLz4Standalone() {
+            // 1. Wide LZ4 compressBytes/decompressBlock (> 64 KiB buffer, matching whole-chunk payloads).
+            byte[] big = new byte[98_304];
+            for (int i = 0; i < big.length; i++) {
+                big[i] = (byte) ((i / 17) ^ ((i >>> 11) * 31));
+            }
+            byte[] comp = new byte[big.length];
+            int compLen = Lz4BlockCodec.compressBytes(big, big.length, comp, big.length - 64);
+            check(compLen > 0 && compLen < big.length / 2, "wide LZ4 compressed 96 KiB cleanly (" + compLen + " B)");
+            byte[] back = new byte[big.length];
+            Lz4BlockCodec.decompressBlock(comp, compLen, back, big.length);
+            check(Arrays.equals(big, back), "wide LZ4 96 KiB round-trip bit-exact");
+
+            // 2. MmapColdArena write -> readInto -> release round-trip (zero heap retention).
+            long beforeLive = MmapColdArena.INSTANCE.liveBytes.sum();
+            MmapColdArena.SlabSlice s1 = MmapColdArena.INSTANCE.write(comp, compLen);
+            check(s1 != null && s1.length == compLen, "MmapColdArena write succeeded");
+            byte[] readBack = new byte[compLen];
+            s1.readInto(readBack);
+            for (int i = 0; i < compLen; i++) {
+                if (readBack[i] != comp[i]) {
+                    check(false, "MmapColdArena readInto byte mismatch at " + i);
+                    break;
+                }
+            }
+            check(true, "MmapColdArena readInto bit-exact");
+            byte[] inflated = new byte[big.length];
+            Lz4BlockCodec.decompressBlock(readBack, compLen, inflated, big.length);
+            check(Arrays.equals(big, inflated), "MmapColdArena -> LZ4 decompress bit-exact");
+            s1.release();
+            s1.release(); // idempotent double release
+            check(MmapColdArena.INSTANCE.liveBytes.sum() == beforeLive, "MmapColdArena liveBytes restored after release");
+            for (byte[] invalid : List.of(new byte[] {(byte) 0xf0}, new byte[] {0, 0, 0},
+                    new byte[] {0x10, 1, 2, 0}, new byte[] {0x1f, 1, 1, 0, (byte) 255},
+                    new byte[] {0x10, 1, 1, 0}, Arrays.copyOf(comp, compLen - 1))) {
+                try {
+                    Lz4BlockCodec.decompressBlock(invalid, invalid.length, back, back.length);
+                    throw new AssertionError("Malformed block accepted");
+                } catch (IllegalStateException expected) {
+                    check(true, "malformed wide block rejected");
+                }
+            }
+            check(Lz4BlockCodec.compressBytes(big, big.length + 1, comp, comp.length) == -1,
+                "bad source length");
+            try {
+                Lz4BlockCodec.decompressBlock(comp, comp.length + 1, back, back.length);
+                throw new AssertionError("Oversized compressed length accepted");
+            } catch (IllegalArgumentException expected) {
+                check(true, "invalid compressed buffer bounds");
+            }
+
+            var bounded = new MmapColdArena(2);
+            byte[] record = new byte[8];
+            var server = bounded.write(record, record.length, true);
+            var client = bounded.write(record, record.length, false);
+            check(server != null && client != null && bounded.liveSlabs.sum() == 2, "two independent writers");
+            bounded.seal(false);
+            check(bounded.write(record, record.length, false) == null, "pinned slab counts toward cap");
+            bounded.write(record, record.length, true).release();
+            client.release();
+            var fresh = bounded.write(record, record.length, false);
+            check(fresh != null, "released slab restores capacity");
+            long digest = Xxh64.hash(record, 0, record.length, 0);
+            for (boolean checksum : List.of(true, false)) {
+                try {
+                    ColdSectionCodec.decode(fresh, checksum ? digest ^ 1 : digest, record.length, (byte) 0, null);
+                    throw new AssertionError("accepted corrupt spill");
+                } catch (IllegalStateException expected) {
+                    check(expected.getMessage().contains(checksum ? "checksum" : "magic"), "reject corrupt record");
+                }
+            }
+            server.release();
+            fresh.release();
+            bounded.seal();
+            check(bounded.liveSlabs.sum() == 0 && bounded.liveBytes.sum() == 0, "independent writers closed");
+            var scratch = new ColdSectionCodec.CodecScratch();
+            for (int bad : new int[]{-1, Integer.MAX_VALUE}) {
+                try {
+                    scratch.ensureRaw(bad);
+                    throw new AssertionError("unbounded raw buffer");
+                } catch (IllegalArgumentException expected) {
+                    check(true, "raw buffer bound");
+                }
+                try {
+                    scratch.ensureComp(bad);
+                    throw new AssertionError("unbounded compressed buffer");
+                } catch (IllegalArgumentException expected) {
+                    check(true, "compressed buffer bound");
+                }
+            }
+
+            var arena = MmapColdArena.INSTANCE;
+            arena.seal();
+            long before = arena.liveSlabs.sum();
+            byte[] large = new byte[MmapColdArena.MAX_RECORD_BYTES];
+            large[large.length - 1] = 42;
+            var first = arena.write(large, large.length);
+            for (int i = 1; i < MmapColdArena.SLAB_SIZE / large.length; i++) {
+                arena.write(large, large.length).release();
+            }
+            var second = arena.write(comp, compLen);
+            check(arena.liveSlabs.sum() == before + 2, "rollover pins old slab");
+            large[large.length - 1] = 0;
+            first.readInto(large);
+            check(large[large.length - 1] == 42, "sealed slab readable");
+            first.release();
+            first.release();
+            check(arena.liveSlabs.sum() == before + 1, "last release closes sealed slab once");
+            try {
+                first.readInto(large);
+                throw new AssertionError("Read after release");
+            } catch (IllegalStateException expected) {
+                check(true, "released record unreadable");
+            }
+            arena.seal();
+            second.readInto(readBack);
+            check(Arrays.equals(readBack, Arrays.copyOf(comp, compLen)), "sealed second slab");
+            second.release();
+            check(arena.liveSlabs.sum() == before && arena.liveBytes.sum() == beforeLive, "arena drained");
+            if (WorldgenAccelState.COLD_SPILL_UNLOAD) {
+                check(arena.unloadCalls.sum() >= 2, "advisory unload on live sealed slabs");
+            }
+        }
+
         private static int countActive(short[] rowActive) {
             int c = 0;
             for (short s : rowActive) c += Integer.bitCount(s & 0xFFFF);
@@ -3884,6 +4284,7 @@ public final class Mc264WorldgenAdditionsTest {
                 WorldgenAccelState.worldgenAccel = true;
                 testZeroBitStorageHelpers();
                 testDormantCompressionCodecStandalone();
+                testColdSpillArenaAndWideLz4Standalone();
                 testIssue3977Packed4BitRowSkipStandalone();
                 if (hasRuntimeDeps()) {
                     testPalettedDetectorHelpers();

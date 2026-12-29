@@ -312,6 +312,7 @@ public final class Mc264StorageAccelHooksTest {
             walk.filter(p -> {
                 String fn = p.getFileName().toString();
                 return (fn.startsWith("WorldgenAccelRuntime$") || fn.startsWith("WorldgenAccelState$")
+                        || fn.startsWith("ColdSectionCodec") || fn.startsWith("ColdChunkStore") || fn.startsWith("MmapColdArena")
                         || fn.startsWith("CompressedBitStorage$") || fn.startsWith("DormantChunkCompression$"))
                     && fn.endsWith(".class");
             }).forEach(wgProdClasses::add);
@@ -330,7 +331,7 @@ public final class Mc264StorageAccelHooksTest {
             && ws.contains("pack(") && ws.contains("climate("), "worldgen statsSummary formats state");
     }
 
-    private static int testRealMc264Jar() throws Exception {
+    private static int testRealMc264Jar(boolean cold) throws Exception {
         Path mcJar = findMc264Jar();
         if (mcJar == null) {
             return 0;
@@ -388,7 +389,7 @@ public final class Mc264StorageAccelHooksTest {
                     "transformer has zero storage accel failures (server=" + dedicatedServer + ")");
 
                 Set<String> wgTargets = Mc264WorldgenAccelHooks.targetClasses(dedicatedServer);
-                check(wgTargets.size() == 9, "exactly 9 worldgen accel targets");
+                check(wgTargets.size() == (cold ? (dedicatedServer ? 13 : 14) : 9), "cold spill targets for this side");
                 check(!Mc264WorldgenAccelHooks.isTargetClass(null, dedicatedServer), "wg null name -> false");
                 check(!Mc264WorldgenAccelHooks.isTargetClass("java/lang/String", dedicatedServer), "wg non-target -> false");
                 check(Mc264WorldgenAccelHooks.patchClass("java/lang/String", new byte[4], dedicatedServer, null) == null,
@@ -422,6 +423,25 @@ public final class Mc264StorageAccelHooksTest {
                     List<VerifyError> errs = verifier.verify(patched);
                     check(errs.isEmpty(), "wg bytecode verification passed for " + internal + ": " + errs);
 
+                    if (Mc264Hooks.CLS_SERVER_LEVEL.equals(internal)) {
+                        check(verifier.parse(patched).methods().stream().filter(mm -> mm.methodName().equalsString("unload"))
+                            .anyMatch(mm -> mm.code().orElseThrow().elementStream().anyMatch(el ->
+                                el instanceof java.lang.classfile.instruction.InvokeInstruction inv
+                                    && inv.owner().asInternalName().equals(Mc264WorldgenAccelHooks.COLD_STORE)
+                                    && inv.name().equalsString("onUnload"))), "server unload releases after save");
+                    }
+                    if (cold && (Mc264WorldgenAccelHooks.CLS_CHUNK_ACCESS.equals(internal)
+                            || Mc264WorldgenAccelHooks.CLS_LEVEL_CHUNK.equals(internal))) {
+                        for (var method : verifier.parse(patched).methods()) {
+                            String name = method.methodName().stringValue();
+                            if (name.equals("<init>") || name.equals("getSections") || name.startsWith("marrow$")
+                                    || method.code().isEmpty()) continue;
+                            check(method.code().get().elementStream().noneMatch(el ->
+                                el instanceof java.lang.classfile.instruction.FieldInstruction field
+                                    && field.opcode() == java.lang.classfile.Opcode.GETFIELD
+                                    && field.name().equalsString("sections")), "raw sections read in " + name);
+                        }
+                    }
                     if (Mc264WorldgenAccelHooks.CLS_PALETTED_CONTAINER.equals(internal)) {
                         ClassModel pm = verifier.parse(patched);
                         check(hasInterface(pm, Mc264WorldgenAccelHooks.PACK_BRIDGE_INTERNAL),
@@ -449,9 +469,31 @@ public final class Mc264StorageAccelHooksTest {
                         }
                         check(hasReplaceStorage, "PalettedContainer defines PackBridge.marrow$replaceStorage");
                         check(detCalls == 4 && rawDetNews == 0,
-                            "PalettedContainer rewrote all 4 ThreadingDetector allocations: " + detCalls + "/" + rawDetNews);
+                            "PalettedContainer rewrote all ThreadingDetector allocations: " + detCalls + "/" + rawDetNews);
                         check(zbCalls == 2 && rawZbNews == 0,
                             "PalettedContainer rewrote both ZeroBitStorage allocations: " + zbCalls + "/" + rawZbNews);
+                    }
+                    if (cold && Mc264WorldgenAccelHooks.CLS_CHUNK_ACCESS.equals(internal)) {
+                        ClassModel pm = verifier.parse(patched);
+                        check(hasVolatileField(pm, "sections") && hasVolatileField(pm, "marrow$coldSpill"),
+                            "sections and spill handle safely published");
+                        check(hasInterface(pm, Mc264WorldgenAccelHooks.COLD_CHUNK_BRIDGE_INTERNAL), "chunk bridge");
+                    }
+                    if (Mc264WorldgenAccelHooks.CLS_LEVEL_CHUNK.equals(internal)) {
+                        ClassModel pm = verifier.parse(patched);
+                        check(hasInterface(pm, Mc264WorldgenAccelHooks.ColdLevelBridge.class.getName().replace('.', '/')),
+                            "only patched chunks can spill");
+                        for (var method : pm.methods()) {
+                            if (!method.methodName().equalsString("replaceWithPacketData")
+                                    && !method.methodName().equalsString("replaceBiomes")) continue;
+                            check(method.code().orElseThrow().elementStream().anyMatch(el ->
+                                el instanceof java.lang.classfile.instruction.InvokeInstruction inv
+                                    && inv.name().equalsString("getSections")), "packet updates fault in sections");
+                        }
+                    }
+                    if (Mc264WorldgenAccelHooks.CLS_LEVEL_CHUNK_SECTION.equals(internal)) {
+                        check(hasInterface(verifier.parse(patched), Mc264WorldgenAccelHooks.SECTION_BRIDGE_INTERNAL),
+                            "section bridge");
                     }
                     if (Mc264WorldgenAccelHooks.CLS_HEIGHTMAP.equals(internal)) {
                         check(!Mc264Hooks.isTargetClass(internal, dedicatedServer), "disjoint heightmap target");
@@ -495,7 +537,8 @@ public final class Mc264StorageAccelHooksTest {
                         check(callsRuntime(chunk, "<init>", "allocateSections"), "section allocation hook");
                         check(callsRuntime(chunk, "collectBiomesInPalette", "collectImposterBiome"), "biome scan hook");
                         check(chunk.fields().stream().anyMatch(f -> f.fieldName().equalsString("sections")
-                            && f.flags().has(AccessFlag.FINAL)), "sections stays final");
+                            && f.flags().has(AccessFlag.FINAL) == !cold
+                            && f.flags().has(AccessFlag.VOLATILE) == cold), "sections is final unless spilling");
                     }
                     if (!dedicatedServer) {
                         verified++;
@@ -517,7 +560,29 @@ public final class Mc264StorageAccelHooksTest {
     public static void main(String[] args) throws Exception {
         testTargetsAndDisjointOwnership();
         testExportedSignaturesAndServerSafety();
-        int verified = testRealMc264Jar();
+        String key = "marrow.accel.worldgen.cold_spill";
+        var saved = System.getProperties();
+        System.setProperties((java.util.Properties) saved.clone());
+        System.clearProperty(key);
+        int verified;
+        try {
+            check(Mc264WorldgenAccelHooks.targetClasses(false).size() == 9, "cold hooks default off");
+            verified = testRealMc264Jar(false);
+            System.setProperty(key, "true");
+            for (String disabled : List.of("all", "worldgen", "other, WORLDGEN_COLD_SPILL")) {
+                System.setProperty("marrow.accel.disable", disabled);
+                check(Mc264WorldgenAccelHooks.targetClasses(false).size() == 9, "disabled " + disabled);
+            }
+            System.clearProperty("marrow.accel.disable");
+            System.setProperty("marrow.accel.worldgen", "false");
+            check(Mc264WorldgenAccelHooks.targetClasses(true).size() == 9, "worldgen explicitly off");
+            System.clearProperty("marrow.accel.worldgen");
+            check(!Mc264WorldgenAccelHooks.isTargetClass(Mc264ColdClientHooks.storageClass(), true),
+                "dedicated server excludes cache removal");
+            verified += testRealMc264Jar(true);
+        } finally {
+            System.setProperties(saved);
+        }
         System.out.println("[Mc264StorageAccelHooksTest] PASS (" + checks
             + " checks, verified264=" + verified + ")");
     }

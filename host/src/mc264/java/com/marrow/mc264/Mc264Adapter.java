@@ -1417,6 +1417,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         runtime.setRedstoneWireResetHook(Mc264RedstoneWire::reset);
         runtime.installIntoBridge();
         syncHostPerfAccel();
+        if (WorldgenAccelState.FORCE_COLD_SPILL) {
+            MmapColdArena.INSTANCE.configure(runtime.gameDir(), runtime.diagnostics());
+        }
         active = this;
     }
 
@@ -1584,6 +1587,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     @Override
     public void uninstall() {
+        DormantChunkCompression.clearServerIfPending();
+        DormantChunkCompression.clearClientIfPending();
+        if (WorldgenAccelState.FORCE_COLD_SPILL) MmapColdArena.INSTANCE.configure(null, null);
         lastSyncedHostAccelMask = -1;
         LightAccelState.syncFromVessel(false);
         WorldgenAccelState.syncFromVessel(false);
@@ -9801,7 +9807,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (mc.level != null) {
             ad.runtime.setClientDimension(dimensionId(asLevel(mc.level)));
         }
-        if (WorldgenAccelState.isCompressDormantEnabled()) {
+        if (DormantChunkCompression.isAnyPolicyEnabled()) {
             Entity cam = mc.getCameraEntity();
             if (cam == null && mc.player != null) {
                 cam = asPlayer(mc.player);
@@ -11714,6 +11720,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
      * flushes and clears any active remote-server or leftover {@code world_dir}.
      */
     public static void onClientDisconnect(Minecraft mc) {
+        DormantChunkCompression.clearClientIfPending();
         Mc264Adapter ad = active;
         if (ad == null) {
             return;
@@ -13995,7 +14002,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (loaded && Mc264BlockExtras.hasAnyLightImitates()) {
             Mc264BlockExtras.onChunkLoaded(chunk);
         }
-        if (loaded && WorldgenAccelState.isCompressDormantEnabled()
+        if (loaded && DormantChunkCompression.isAnyPolicyEnabled()
                 && chunk.getLevel() instanceof ServerLevel sl) {
             DormantChunkCompression.onServerChunkLoaded(sl, chunk.getPos());
         }
@@ -14151,7 +14158,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.warnIfChunkQueueOverflowed();
             return;
         }
-        if (status.isOrAfter(FullChunkStatus.FULL) && WorldgenAccelState.isCompressDormantEnabled()) {
+        if (status.isOrAfter(FullChunkStatus.FULL) && DormantChunkCompression.isAnyPolicyEnabled()) {
             DormantChunkCompression.onServerChunkLoaded(level, pos);
         }
         if (!ad.shouldEnqueueChunkIngest() || ad.chunkIngestQueue.isColumnActiveOrQueued(dim, cx, cz)) {
@@ -14814,7 +14821,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (bs != null) {
             bs.onChunkDirty(pos.x(), pos.z());
         }
-        if (WorldgenAccelState.isCompressDormantEnabled()) {
+        if (DormantChunkCompression.isAnyPolicyEnabled()) {
             DormantChunkCompression.onClientChunkLoaded(asLevel(level), pos);
         }
         if (!ad.isClientChunkOwner()) {
@@ -14843,6 +14850,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     }
 
     public static void onClientChunkUnloaded(ClientLevel level, LevelChunk chunk) {
+        ColdChunkStore.onUnload(chunk);
         Mc264Adapter ad = active;
         if (ad == null || level == null || chunk == null || chunk.isEmpty()) {
             return;
@@ -16713,7 +16721,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             Mc264BlockCollider.beginServerTick();
             Mc264ChunkTickets.onServerTickBefore(ad, srv);
             Mc264ExplosionAnimalOps.tickActivePanics();
-            if (WorldgenAccelState.isCompressDormantEnabled()) {
+            if (DormantChunkCompression.isAnyPolicyEnabled()) {
                 DormantChunkCompression.onServerTick(srv);
             } else {
                 DormantChunkCompression.clearServerIfPending();
@@ -16925,6 +16933,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad == null || (srv != null && ad.server != null && ad.server != srv)) {
             return;
         }
+        DormantChunkCompression.clearServerIfPending();
         if (!ad.deferredChunkGen.isEmpty()) {
             ad.runtime.diagnostics().warn(
                 "CHUNK_GEN_DROPPED",

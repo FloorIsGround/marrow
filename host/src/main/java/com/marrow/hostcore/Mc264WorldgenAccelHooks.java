@@ -50,6 +50,7 @@ public final class Mc264WorldgenAccelHooks {
 
     public static final String STATE = "com/marrow/mc264/WorldgenAccelState";
     public static final String RUNTIME = "com/marrow/mc264/WorldgenAccelRuntime";
+    public static final String COLD_STORE = "com/marrow/mc264/ColdChunkStore";
 
     public static final String CLS_CHUNK_GENERATOR =
         "net/minecraft/world/level/chunk/ChunkGenerator";
@@ -57,6 +58,12 @@ public final class Mc264WorldgenAccelHooks {
         "net/minecraft/world/level/chunk/PalettedContainer";
     public static final String CLS_CHUNK_ACCESS =
         "net/minecraft/world/level/chunk/ChunkAccess";
+    public static final String CLS_LEVEL_CHUNK =
+        "net/minecraft/world/level/chunk/LevelChunk";
+    public static final String CLS_LEVEL_CHUNK_SECTION =
+        "net/minecraft/world/level/chunk/LevelChunkSection";
+    public static final String CLS_SERIALIZABLE_CHUNK_DATA =
+        "net/minecraft/world/level/chunk/storage/SerializableChunkData";
     public static final String CLS_HEIGHTMAP =
         "net/minecraft/world/level/levelgen/Heightmap";
     public static final String CLS_CLIMATE_RTREE =
@@ -64,6 +71,10 @@ public final class Mc264WorldgenAccelHooks {
 
     public static final String PACK_BRIDGE_INTERNAL =
         "com/marrow/hostcore/Mc264WorldgenAccelHooks$PackBridge";
+    public static final String COLD_CHUNK_BRIDGE_INTERNAL =
+        "com/marrow/hostcore/Mc264WorldgenAccelHooks$ColdChunkBridge";
+    public static final String SECTION_BRIDGE_INTERNAL =
+        "com/marrow/hostcore/Mc264WorldgenAccelHooks$SectionBridge";
     public static final String HEIGHTMAP_BRIDGE_INTERNAL =
         "com/marrow/hostcore/Mc264WorldgenAccelHooks$HeightmapBridge";
 
@@ -117,8 +128,19 @@ public final class Mc264WorldgenAccelHooks {
 
     private static final ClassDesc CD_STATE = ClassDesc.ofInternalName(STATE);
     private static final ClassDesc CD_RUNTIME = ClassDesc.ofInternalName(RUNTIME);
+    private static final ClassDesc CD_COLD_STORE = ClassDesc.ofInternalName(COLD_STORE);
     private static final ClassDesc CD_PALETTED_CONTAINER =
         ClassDesc.ofInternalName(CLS_PALETTED_CONTAINER);
+    private static final ClassDesc CD_CHUNK_ACCESS =
+        ClassDesc.ofInternalName(CLS_CHUNK_ACCESS);
+    private static final ClassDesc CD_LEVEL_CHUNK =
+        ClassDesc.ofInternalName(CLS_LEVEL_CHUNK);
+    private static final ClassDesc CD_LEVEL_CHUNK_SECTION =
+        ClassDesc.ofInternalName(CLS_LEVEL_CHUNK_SECTION);
+    private static final ClassDesc CD_LEVEL_CHUNK_SECTION_ARR =
+        CD_LEVEL_CHUNK_SECTION.arrayType();
+    private static final ClassDesc CD_PALETTED_CONTAINER_RO =
+        ClassDesc.ofInternalName("net/minecraft/world/level/chunk/PalettedContainerRO");
     private static final ClassDesc CD_HEIGHTMAP =
         ClassDesc.ofInternalName(CLS_HEIGHTMAP);
     private static final ClassDesc CD_PREDICATE =
@@ -148,6 +170,30 @@ public final class Mc264WorldgenAccelHooks {
     private static final MethodTypeDesc MTD_SET_HEIGHT = MethodTypeDesc.ofDescriptor("(III)V");
     private static final MethodTypeDesc MTD_GET_CONFIG_FOR_SIZE = MethodTypeDesc.ofDescriptor(
         "(I)Lnet/minecraft/world/level/chunk/Configuration;");
+    private static final MethodTypeDesc MTD_GET_CONFIG_FOR_BITS = MethodTypeDesc.ofDescriptor(
+        "(I)Lnet/minecraft/world/level/chunk/Configuration;");
+    private static final MethodTypeDesc MTD_CONTAINER_INIT4 = MethodTypeDesc.ofDescriptor(
+        "(Lnet/minecraft/world/level/chunk/Strategy;"
+            + "Lnet/minecraft/world/level/chunk/Configuration;"
+            + "Lnet/minecraft/util/BitStorage;"
+            + "Lnet/minecraft/world/level/chunk/Palette;)V");
+    private static final MethodTypeDesc MTD_SECTION_INIT_RAW = MethodTypeDesc.ofDescriptor(
+        "(Lnet/minecraft/world/level/chunk/PalettedContainer;"
+            + "Lnet/minecraft/world/level/chunk/PalettedContainerRO;SSSS)V");
+    private static final MethodTypeDesc MTD_GET_SECTIONS = MethodTypeDesc.ofDescriptor(
+        "()[Lnet/minecraft/world/level/chunk/LevelChunkSection;");
+    private static final MethodTypeDesc MTD_FAULT_IN = MethodTypeDesc.ofDescriptor(
+        "(Lnet/minecraft/world/level/chunk/ChunkAccess;)[Lnet/minecraft/world/level/chunk/LevelChunkSection;");
+    private static final MethodTypeDesc MTD_HIGHEST_FILLED = MethodTypeDesc.ofDescriptor(
+        "(Lnet/minecraft/world/level/chunk/ChunkAccess;)I");
+    private static final MethodTypeDesc MTD_IS_Y_EMPTY = MethodTypeDesc.ofDescriptor(
+        "(Lnet/minecraft/world/level/chunk/ChunkAccess;II)Z");
+    private static final MethodTypeDesc MTD_GET_BLOCK_STATE_COLD = MethodTypeDesc.ofDescriptor(
+        "(Lnet/minecraft/world/level/chunk/LevelChunk;Lnet/minecraft/core/BlockPos;)"
+            + "Lnet/minecraft/world/level/block/state/BlockState;");
+    private static final MethodTypeDesc MTD_GET_FLUID_STATE_COLD = MethodTypeDesc.ofDescriptor(
+        "(Lnet/minecraft/world/level/chunk/LevelChunk;III)"
+            + "Lnet/minecraft/world/level/material/FluidState;");
     private static final MethodTypeDesc MTD_BITS_IN_STORAGE = MethodTypeDesc.ofDescriptor("()I");
     private static final MethodTypeDesc MTD_DATA_PALETTE = MethodTypeDesc.ofDescriptor(
         "()Lnet/minecraft/world/level/chunk/Palette;");
@@ -175,6 +221,35 @@ public final class Mc264WorldgenAccelHooks {
         CLS_CLIMATE_PARAMETER_LIST, CLS_CLIMATE_RTREE, CLS_CLIMATE_RTREE_NODE,
         CLS_CLIMATE_RTREE_SUBTREE, CLS_CLIMATE_RTREE_LEAF
     );
+
+    private static final Set<String> COLD_TARGETS = coldTargets(true);
+
+    static Set<String> coldTargets(boolean server) {
+        var targets = new java.util.HashSet<>(ALL_TARGETS);
+        targets.addAll(List.of(Mc264Hooks.CLS_SERVER_LEVEL, CLS_LEVEL_CHUNK, CLS_LEVEL_CHUNK_SECTION,
+            CLS_SERIALIZABLE_CHUNK_DATA));
+        if (!server) targets.add(Mc264ColdClientHooks.storageClass());
+        return Set.copyOf(targets);
+    }
+
+    /** Zero-reflection bridge injected onto {@code ChunkAccess} for Ring 2 cold section spill. */
+    public interface ColdChunkBridge {
+        Object marrow$getSectionsRaw();
+        void marrow$setSectionsRaw(Object sections);
+        Object marrow$getColdSpill();
+        void marrow$setColdSpill(Object handle);
+    }
+
+    /** Only a patched LevelChunk can safely tolerate a null section array. */
+    public interface ColdLevelBridge {}
+
+    /** Zero-reflection bridge injected onto {@code LevelChunkSection} for fast count-preserving codec. */
+    public interface SectionBridge {
+        void marrow$readCounts(short[] out);
+        Object marrow$createSection(
+            Object states, Object biomes, short nonEmpty, short fluid, short ticking, short tickingFluid
+        );
+    }
 
     /** Zero-reflection bridge injected onto {@code Heightmap} for section-outer heightmap priming. */
     public interface HeightmapBridge {
@@ -215,16 +290,43 @@ public final class Mc264WorldgenAccelHooks {
         }
     }
 
+    /** Only installed when the cold spill flag is set. */
+    public interface ColdContainerBridge {
+        /** Writes {@code [strategy, configuration, palette, storage]} into {@code out[0..3]}. */
+        void marrow$readFullData(Object[] out);
+
+        /** Calls {@code ((Strategy<?>) strategy).getConfigurationForBitCount(bits)}. */
+        Object marrow$configForBits(Object strategy, int bits);
+
+        /** Constructs a {@code PalettedContainer(strategy, config, storage, palette)}. */
+        Object marrow$createContainer(Object strategy, Object config, Object storage, Object palette);
+    }
+
     private Mc264WorldgenAccelHooks() {}
+
+    private static boolean coldRequested() {
+        if (!Boolean.getBoolean("marrow.accel.worldgen.cold_spill")
+                || PerfAccelConfig.isExplicitlyFalse(System.getProperty("marrow.accel.worldgen"))) return false;
+        String disabled = System.getProperty("marrow.accel.disable", "");
+        if (disabled.isEmpty()) return true;
+        for (String entry : disabled.split(",")) {
+            String token = entry.trim();
+            if (token.equalsIgnoreCase("all") || token.equalsIgnoreCase("worldgen")
+                    || token.equalsIgnoreCase("worldgen_cold_spill")) return false;
+        }
+        return true;
+    }
 
     /** Returns the internal names of all classes targeted on the given side. */
     public static Set<String> targetClasses(boolean dedicatedServer) {
-        return ALL_TARGETS;
+        // Leave vanilla section fields and hot reads untouched unless explicitly requested.
+        if (!coldRequested()) return ALL_TARGETS;
+        return dedicatedServer ? COLD_TARGETS : Mc264ColdClientHooks.TARGETS;
     }
 
     /** Returns {@code true} when {@code internalName} is patched by this hook set. */
     public static boolean isTargetClass(String internalName, boolean dedicatedServer) {
-        return internalName != null && ALL_TARGETS.contains(internalName);
+        return internalName != null && targetClasses(dedicatedServer).contains(internalName);
     }
 
     /** Returns declarative {@link Hook} entries (empty; transforms are flag-gated directly). */
@@ -245,21 +347,25 @@ public final class Mc264WorldgenAccelHooks {
         boolean dedicatedServer,
         ClassHierarchyResolver resolver
     ) {
-        if (internalName == null || classBytes == null || !ALL_TARGETS.contains(internalName)) {
+        if (internalName == null || classBytes == null || !isTargetClass(internalName, dedicatedServer)) {
             return null;
         }
         ClassHierarchyResolver eff = resolver != null
             ? resolver
             : ClassFileHooker.offlineResolver(null);
         return switch (internalName) {
-            case CLS_CHUNK_ACCESS -> patchChunkAccess(classBytes, eff);
             case CLS_CHUNK_GENERATOR -> patchChunkGenerator(classBytes, eff);
             case CLS_PALETTED_CONTAINER -> patchPalettedContainer(classBytes, eff);
+            case CLS_CHUNK_ACCESS -> patchChunkAccess(classBytes, eff);
+            case CLS_LEVEL_CHUNK -> patchLevelChunk(classBytes, eff);
+            case Mc264Hooks.CLS_SERVER_LEVEL -> patchServerUnload(classBytes, eff);
+            case CLS_LEVEL_CHUNK_SECTION -> patchLevelChunkSection(classBytes, eff);
+            case CLS_SERIALIZABLE_CHUNK_DATA -> patchSerializableChunkData(classBytes, eff);
             case CLS_HEIGHTMAP -> patchHeightmap(classBytes, eff);
             case CLS_CLIMATE_PARAMETER_LIST -> patchParameterList(classBytes, eff);
             case CLS_CLIMATE_RTREE, CLS_CLIMATE_RTREE_NODE, CLS_CLIMATE_RTREE_SUBTREE,
                 CLS_CLIMATE_RTREE_LEAF -> patchTreeBridge(internalName, classBytes, eff);
-            default -> null;
+            default -> dedicatedServer ? null : Mc264ColdClientHooks.patchStorage(classBytes, eff);
         };
     }
 
@@ -309,8 +415,9 @@ public final class Mc264WorldgenAccelHooks {
         String collect = "collectBiomesInPalette";
         String desc = "(Ljava/util/Set;)Ljava/util/Set;";
         if (methodInvokes(model, collect, desc, RUNTIME, "collectImposterBiome")) return null;
-        ClassDesc chunk = ClassDesc.ofInternalName(CLS_CHUNK_ACCESS);
-        ClassDesc section = ClassDesc.ofInternalName("net/minecraft/world/level/chunk/LevelChunkSection");
+        boolean cold = coldRequested();
+        ClassDesc chunk = CD_CHUNK_ACCESS;
+        ClassDesc section = CD_LEVEL_CHUNK_SECTION;
         int[] anchors = new int[3];
         byte[] patched = cf.transformClass(model, (cb, elem) -> {
             if (elem instanceof MethodModel mm && mm.methodName().equalsString("<init>")) {
@@ -351,7 +458,7 @@ public final class Mc264WorldgenAccelHooks {
         });
         require(anchors[0] == 1 && anchors[1] == 1 && anchors[2] == 1, CLS_CHUNK_ACCESS,
             "section allocation, fill and biome scan");
-        return patched;
+        return cold ? patchColdChunkAccess(patched, resolver) : patched;
     }
 
     private static final String UNIFORM_CTOR = "(Ljava/lang/Object;Lnet/minecraft/world/level/chunk/Strategy;I)V";
@@ -450,13 +557,14 @@ public final class Mc264WorldgenAccelHooks {
                 cb.ireturn();
             })
         );
+        List<String> interfaces = List.of(PACK_BRIDGE_INTERNAL);
+        if (coldRequested()) {
+            interfaces = List.of(PACK_BRIDGE_INTERNAL, ColdContainerBridge.class.getName().replace('.', '/'));
+            bridgeMethods = new ArrayList<>(bridgeMethods);
+            bridgeMethods.addAll(coldContainerMethods());
+        }
         byte[] withBridge = ClassFileHooker.apply(
-            classBytes,
-            List.of(),
-            List.of(),
-            List.of(PACK_BRIDGE_INTERNAL),
-            bridgeMethods,
-            ClassFileHooker.offlineResolver(resolver));
+            classBytes, List.of(), List.of(), interfaces, bridgeMethods, ClassFileHooker.offlineResolver(resolver));
         ClassModel bridged = cf.parse(withBridge != null ? withBridge : classBytes);
 
         CodeTransform head = new CodeTransform() {
@@ -595,6 +703,63 @@ public final class Mc264WorldgenAccelHooks {
         return patched;
     }
 
+    private static List<MethodSpec> coldContainerMethods() {
+        return List.of(
+            new MethodSpec(ACC_PUBLIC_SYNTHETIC, "marrow$readFullData", "([Ljava/lang/Object;)V", cb -> {
+                cb.aload(0);
+                cb.getfield(CD_PALETTED_CONTAINER, "data", CD_PALETTED_DATA);
+                cb.astore(2);
+                cb.aload(1);
+                cb.iconst_0();
+                cb.aload(0);
+                cb.getfield(CD_PALETTED_CONTAINER, "strategy", CD_STRATEGY);
+                cb.aastore();
+                cb.aload(1);
+                cb.iconst_1();
+                cb.aload(2);
+                cb.invokevirtual(CD_PALETTED_DATA, "configuration", MTD_DATA_CONFIG);
+                cb.aastore();
+                cb.aload(1);
+                cb.iconst_2();
+                cb.aload(2);
+                cb.invokevirtual(CD_PALETTED_DATA, "palette", MTD_DATA_PALETTE);
+                cb.aastore();
+                cb.aload(1);
+                cb.iconst_3();
+                cb.aload(2);
+                cb.invokevirtual(CD_PALETTED_DATA, "storage", MTD_DATA_STORAGE);
+                cb.aastore();
+                cb.return_();
+            }),
+            new MethodSpec(ACC_PUBLIC_SYNTHETIC, "marrow$configForBits", "(Ljava/lang/Object;I)Ljava/lang/Object;", cb -> {
+                cb.aload(1);
+                cb.checkcast(CD_STRATEGY);
+                cb.iload(2);
+                cb.invokevirtual(CD_STRATEGY, "getConfigurationForBitCount", MTD_GET_CONFIG_FOR_BITS);
+                cb.areturn();
+            }),
+            new MethodSpec(
+                ACC_PUBLIC_SYNTHETIC,
+                "marrow$createContainer",
+                "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                cb -> {
+                    cb.new_(CD_PALETTED_CONTAINER);
+                    cb.dup();
+                    cb.aload(1);
+                    cb.checkcast(CD_STRATEGY);
+                    cb.aload(2);
+                    cb.checkcast(CD_CONFIGURATION);
+                    cb.aload(3);
+                    cb.checkcast(CD_BIT_STORAGE);
+                    cb.aload(4);
+                    cb.checkcast(CD_PALETTE);
+                    cb.invokespecial(CD_PALETTED_CONTAINER, ConstantDescs.INIT_NAME, MTD_CONTAINER_INIT4);
+                    cb.areturn();
+                }
+            )
+        );
+    }
+
     private static int findPalettedDetectorNew(MethodModel mm) {
         CodeModel code = mm.code().orElse(null);
         if (code == null) return -1;
@@ -664,6 +829,345 @@ public final class Mc264WorldgenAccelHooks {
             }
         }
         return pendingNew >= 0 ? null : found;
+    }
+
+    private static byte[] patchColdChunkAccess(byte[] classBytes, ClassHierarchyResolver resolver) {
+        ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolver));
+        ClassModel model = cf.parse(classBytes);
+        if (hasInterface(model, COLD_CHUNK_BRIDGE_INTERNAL)) {
+            return null;
+        }
+        require(
+            hasInstanceField(model, "sections", CD_LEVEL_CHUNK_SECTION_ARR.descriptorString()),
+            CLS_CHUNK_ACCESS,
+            "instance field sections");
+        require(
+            hasMethod(model, "getSections", MTD_GET_SECTIONS.descriptorString(), false),
+            CLS_CHUNK_ACCESS,
+            "getSections");
+        require(
+            hasMethod(model, "getHighestFilledSectionIndex", "()I", false),
+            CLS_CHUNK_ACCESS,
+            "getHighestFilledSectionIndex");
+        require(
+            hasMethod(model, "isYSpaceEmpty", "(II)Z", false),
+            CLS_CHUNK_ACCESS,
+            "isYSpaceEmpty");
+
+        List<ClassFileHooker.FieldSpec> fields = List.of(
+            new ClassFileHooker.FieldSpec(
+                ClassFile.ACC_PRIVATE | ClassFile.ACC_SYNTHETIC | ClassFile.ACC_VOLATILE,
+                "marrow$coldSpill",
+                ConstantDescs.CD_Object.descriptorString()
+            )
+        );
+        List<MethodSpec> bridgeMethods = List.of(
+            new MethodSpec(ACC_PUBLIC_SYNTHETIC, "marrow$getSectionsRaw", "()Ljava/lang/Object;", cb -> {
+                cb.aload(0);
+                cb.getfield(CD_CHUNK_ACCESS, "sections", CD_LEVEL_CHUNK_SECTION_ARR);
+                cb.areturn();
+            }),
+            new MethodSpec(ACC_PUBLIC_SYNTHETIC, "marrow$setSectionsRaw", "(Ljava/lang/Object;)V", cb -> {
+                cb.aload(0);
+                cb.aload(1);
+                cb.checkcast(CD_LEVEL_CHUNK_SECTION_ARR);
+                cb.putfield(CD_CHUNK_ACCESS, "sections", CD_LEVEL_CHUNK_SECTION_ARR);
+                cb.return_();
+            }),
+            new MethodSpec(ACC_PUBLIC_SYNTHETIC, "marrow$getColdSpill", "()Ljava/lang/Object;", cb -> {
+                cb.aload(0);
+                cb.getfield(CD_CHUNK_ACCESS, "marrow$coldSpill", ConstantDescs.CD_Object);
+                cb.areturn();
+            }),
+            new MethodSpec(ACC_PUBLIC_SYNTHETIC, "marrow$setColdSpill", "(Ljava/lang/Object;)V", cb -> {
+                cb.aload(0);
+                cb.aload(1);
+                cb.putfield(CD_CHUNK_ACCESS, "marrow$coldSpill", ConstantDescs.CD_Object);
+                cb.return_();
+            })
+        );
+        byte[] withBridge = ClassFileHooker.apply(
+            classBytes,
+            List.of(),
+            fields,
+            List.of(COLD_CHUNK_BRIDGE_INTERNAL),
+            bridgeMethods,
+            ClassFileHooker.offlineResolver(resolver));
+        ClassModel bridged = cf.parse(withBridge != null ? withBridge : classBytes);
+
+        return cf.transformClass(bridged, (cb, elem) -> {
+            if (elem instanceof FieldModel fm && "sections".equals(fm.fieldName().stringValue())) {
+                int newFlags = (fm.flags().flagsMask() & ~ClassFile.ACC_FINAL) | ClassFile.ACC_VOLATILE;
+                cb.withField(fm.fieldName(), fm.fieldType(), fb -> {
+                    fb.withFlags(newFlags);
+                    for (var fe : fm) {
+                        if (!(fe instanceof java.lang.classfile.AccessFlags)) {
+                            fb.with(fe);
+                        }
+                    }
+                });
+                return;
+            }
+            if (elem instanceof MethodModel mm) {
+                String mname = mm.methodName().stringValue();
+                String mdesc = mm.methodType().stringValue();
+                if ("getSections".equals(mname) && MTD_GET_SECTIONS.descriptorString().equals(mdesc)) {
+                    cb.withMethodBody(mname, mm.methodTypeSymbol(), mm.flags().flagsMask(), code -> {
+                        Label ok = code.newLabel();
+                        code.aload(0);
+                        code.getfield(CD_CHUNK_ACCESS, "sections", CD_LEVEL_CHUNK_SECTION_ARR);
+                        code.dup();
+                        code.ifnonnull(ok);
+                        code.pop();
+                        code.aload(0);
+                        code.invokestatic(CD_COLD_STORE, "faultIn", MTD_FAULT_IN);
+                        code.labelBinding(ok);
+                        code.areturn();
+                    });
+                    return;
+                }
+                if ("getHighestFilledSectionIndex".equals(mname) && "()I".equals(mdesc)) {
+                    cb.transformMethod(mm, coldRead("highestFilledSectionIndex", MTD_HIGHEST_FILLED));
+                    return;
+                }
+                if ("isYSpaceEmpty".equals(mname) && "(II)Z".equals(mdesc)) {
+                    cb.transformMethod(mm, coldRead("isYSpaceEmpty", MTD_IS_Y_EMPTY));
+                    return;
+                }
+                if (rewriteSectionReads(mname)) {
+                    cb.transformMethod(mm, MethodTransform.transformingCode(
+                        rewriteGetSectionsField("collectBiomesInPalette".equals(mname))));
+                    return;
+                }
+            }
+            cb.with(elem);
+        });
+    }
+
+    // ChunkMap calls setLoaded(false), save, then ServerLevel.unload. Release only at the last step.
+    private static byte[] patchServerUnload(byte[] bytes, ClassHierarchyResolver resolver) {
+        String desc = "(Lnet/minecraft/world/level/chunk/LevelChunk;)V";
+        ClassModel model = ClassFile.of().parse(bytes);
+        if (methodInvokes(model, "unload", desc, COLD_STORE, "onUnload")) return null;
+        require(hasMethod(model, "unload", desc, false), Mc264Hooks.CLS_SERVER_LEVEL, "unload");
+        return ClassFileHooker.apply(bytes, List.of(Hook.tail("unload", desc, COLD_STORE, "onUnload", desc,
+            ClassFileHooker.Arg.aload(1))), List.of(), ClassFileHooker.offlineResolver(resolver));
+    }
+
+    private static byte[] patchLevelChunk(byte[] classBytes, ClassHierarchyResolver resolver) {
+        ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolver));
+        ClassModel model = cf.parse(classBytes);
+        String getBlockDesc =
+            "(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/state/BlockState;";
+        String getFluidDesc = "(III)Lnet/minecraft/world/level/material/FluidState;";
+        if (methodInvokes(model, "getBlockState", getBlockDesc, COLD_STORE, "getBlockState")) {
+            return null;
+        }
+        require(hasMethod(model, "getBlockState", getBlockDesc, false), CLS_LEVEL_CHUNK, "getBlockState");
+        require(hasMethod(model, "getFluidState", getFluidDesc, false), CLS_LEVEL_CHUNK, "getFluidState");
+
+        byte[] marked = ClassFileHooker.apply(classBytes, List.of(), List.of(),
+            List.of(ColdLevelBridge.class.getName().replace('.', '/')), List.of(),
+            ClassFileHooker.offlineResolver(resolver));
+        return cf.transformClass(cf.parse(marked != null ? marked : classBytes), (cb, elem) -> {
+            if (elem instanceof MethodModel mm) {
+                String mname = mm.methodName().stringValue();
+                String mdesc = mm.methodType().stringValue();
+                if ("getBlockState".equals(mname) && getBlockDesc.equals(mdesc)) {
+                    cb.transformMethod(mm, coldRead(mname, MTD_GET_BLOCK_STATE_COLD));
+                    return;
+                }
+                if ("getFluidState".equals(mname) && getFluidDesc.equals(mdesc)) {
+                    cb.transformMethod(mm, coldRead(mname, MTD_GET_FLUID_STATE_COLD));
+                    return;
+                }
+                if (rewriteSectionReads(mname)) {
+                    cb.transformMethod(mm, MethodTransform.transformingCode(rewriteGetSectionsField(false)));
+                    return;
+                }
+            }
+            cb.with(elem);
+        });
+    }
+
+    private static boolean rewriteSectionReads(String name) {
+        return !name.startsWith("marrow$") && !name.equals("<init>") && !name.equals("getSections");
+    }
+
+    private static MethodTransform coldRead(String name, MethodTypeDesc type) {
+        return MethodTransform.transformingCode(new CodeTransform() {
+            private final CodeTransform reads = rewriteGetSectionsField(false);
+
+            @Override
+            public void atStart(CodeBuilder code) {
+                Label warm = code.newLabel();
+                code.aload(0);
+                code.invokevirtual(CD_CHUNK_ACCESS, "marrow$getSectionsRaw", MethodTypeDesc.of(ConstantDescs.CD_Object));
+                code.ifnonnull(warm);
+                for (int i = 0; i < type.parameterCount(); i++) {
+                    if (type.parameterType(i).isPrimitive()) code.iload(i);
+                    else code.aload(i);
+                }
+                code.invokestatic(CD_COLD_STORE, name, type);
+                if (type.returnType().isPrimitive()) code.ireturn();
+                else code.areturn();
+                code.labelBinding(warm);
+            }
+
+            @Override
+            public void accept(CodeBuilder code, CodeElement element) {
+                // A spill can start between the warm check and the original field read.
+                reads.accept(code, element);
+            }
+        });
+    }
+
+    private static CodeTransform rewriteGetSectionsField(boolean biomeScan) {
+        return (code, el) -> {
+            if (el instanceof FieldInstruction fi
+                    && fi.opcode() == Opcode.GETFIELD
+                    && "sections".equals(fi.name().stringValue())
+                    && CD_LEVEL_CHUNK_SECTION_ARR.descriptorString().equals(fi.type().stringValue())) {
+                if (biomeScan) {
+                    // An imposter owns an empty array. Only null should dispatch to getSections.
+                    Label present = code.newLabel();
+                    code.invokevirtual(CD_CHUNK_ACCESS, "marrow$getSectionsRaw", MethodTypeDesc.of(ConstantDescs.CD_Object))
+                        .checkcast(CD_LEVEL_CHUNK_SECTION_ARR).dup().ifnonnull(present).pop().aload(0)
+                        .invokevirtual(CD_CHUNK_ACCESS, "getSections", MTD_GET_SECTIONS).labelBinding(present);
+                } else {
+                    code.invokevirtual(CD_CHUNK_ACCESS, "getSections", MTD_GET_SECTIONS);
+                }
+                return;
+            }
+            code.with(el);
+        };
+    }
+
+    private static byte[] patchLevelChunkSection(byte[] classBytes, ClassHierarchyResolver resolver) {
+        ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolver));
+        ClassModel model = cf.parse(classBytes);
+        if (hasInterface(model, SECTION_BRIDGE_INTERNAL)) {
+            return null;
+        }
+        require(model.fields().stream().filter(f -> (f.flags().flagsMask() & ClassFile.ACC_STATIC) == 0).count() == 6,
+            CLS_LEVEL_CHUNK_SECTION, "six section fields");
+        require(hasInstanceField(model, "states", CD_PALETTED_CONTAINER.descriptorString()),
+            CLS_LEVEL_CHUNK_SECTION, "states");
+        require(hasInstanceField(model, "biomes", CD_PALETTED_CONTAINER_RO.descriptorString()),
+            CLS_LEVEL_CHUNK_SECTION, "biomes");
+        require(hasInstanceField(model, "nonEmptyBlockCount", "S"), CLS_LEVEL_CHUNK_SECTION, "nonEmptyBlockCount");
+        require(hasInstanceField(model, "fluidCount", "S"), CLS_LEVEL_CHUNK_SECTION, "fluidCount");
+        require(hasInstanceField(model, "tickingBlockCount", "S"), CLS_LEVEL_CHUNK_SECTION, "tickingBlockCount");
+        require(hasInstanceField(model, "tickingFluidCount", "S"), CLS_LEVEL_CHUNK_SECTION, "tickingFluidCount");
+
+        List<MethodSpec> bridgeMethods = List.of(
+            new MethodSpec(
+                ClassFile.ACC_PRIVATE | ClassFile.ACC_SYNTHETIC,
+                ConstantDescs.INIT_NAME,
+                MTD_SECTION_INIT_RAW.descriptorString(),
+                cb -> {
+                    cb.aload(0);
+                    cb.invokespecial(ConstantDescs.CD_Object, ConstantDescs.INIT_NAME, ConstantDescs.MTD_void);
+                    cb.aload(0);
+                    cb.aload(1);
+                    cb.putfield(CD_LEVEL_CHUNK_SECTION, "states", CD_PALETTED_CONTAINER);
+                    cb.aload(0);
+                    cb.aload(2);
+                    cb.putfield(CD_LEVEL_CHUNK_SECTION, "biomes", CD_PALETTED_CONTAINER_RO);
+                    cb.aload(0);
+                    cb.iload(3);
+                    cb.putfield(CD_LEVEL_CHUNK_SECTION, "nonEmptyBlockCount", ConstantDescs.CD_short);
+                    cb.aload(0);
+                    cb.iload(4);
+                    cb.putfield(CD_LEVEL_CHUNK_SECTION, "fluidCount", ConstantDescs.CD_short);
+                    cb.aload(0);
+                    cb.iload(5);
+                    cb.putfield(CD_LEVEL_CHUNK_SECTION, "tickingBlockCount", ConstantDescs.CD_short);
+                    cb.aload(0);
+                    cb.iload(6);
+                    cb.putfield(CD_LEVEL_CHUNK_SECTION, "tickingFluidCount", ConstantDescs.CD_short);
+                    cb.return_();
+                }
+            ),
+            new MethodSpec(ACC_PUBLIC_SYNTHETIC, "marrow$readCounts", "([S)V", cb -> {
+                cb.aload(1);
+                cb.iconst_0();
+                cb.aload(0);
+                cb.getfield(CD_LEVEL_CHUNK_SECTION, "nonEmptyBlockCount", ConstantDescs.CD_short);
+                cb.sastore();
+                cb.aload(1);
+                cb.iconst_1();
+                cb.aload(0);
+                cb.getfield(CD_LEVEL_CHUNK_SECTION, "fluidCount", ConstantDescs.CD_short);
+                cb.sastore();
+                cb.aload(1);
+                cb.iconst_2();
+                cb.aload(0);
+                cb.getfield(CD_LEVEL_CHUNK_SECTION, "tickingBlockCount", ConstantDescs.CD_short);
+                cb.sastore();
+                cb.aload(1);
+                cb.iconst_3();
+                cb.aload(0);
+                cb.getfield(CD_LEVEL_CHUNK_SECTION, "tickingFluidCount", ConstantDescs.CD_short);
+                cb.sastore();
+                cb.return_();
+            }),
+            new MethodSpec(
+                ACC_PUBLIC_SYNTHETIC,
+                "marrow$createSection",
+                "(Ljava/lang/Object;Ljava/lang/Object;SSSS)Ljava/lang/Object;",
+                cb -> {
+                    cb.new_(CD_LEVEL_CHUNK_SECTION);
+                    cb.dup();
+                    cb.aload(1);
+                    cb.checkcast(CD_PALETTED_CONTAINER);
+                    cb.aload(2);
+                    cb.checkcast(CD_PALETTED_CONTAINER_RO);
+                    cb.iload(3);
+                    cb.iload(4);
+                    cb.iload(5);
+                    cb.iload(6);
+                    cb.invokespecial(CD_LEVEL_CHUNK_SECTION, ConstantDescs.INIT_NAME, MTD_SECTION_INIT_RAW);
+                    cb.areturn();
+                }
+            )
+        );
+        return ClassFileHooker.apply(
+            classBytes,
+            List.of(),
+            List.of(),
+            List.of(SECTION_BRIDGE_INTERNAL),
+            bridgeMethods,
+            ClassFileHooker.offlineResolver(resolver));
+    }
+
+    private static byte[] patchSerializableChunkData(byte[] classBytes, ClassHierarchyResolver resolver) {
+        ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolver));
+        ClassModel model = cf.parse(classBytes);
+        String copyOfDesc =
+            "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/level/chunk/ChunkAccess;)"
+                + "Lnet/minecraft/world/level/chunk/storage/SerializableChunkData;";
+        if (methodInvokes(model, "copyOf", copyOfDesc, COLD_STORE, "sectionsSnapshotForSave")) {
+            return null;
+        }
+        require(hasMethod(model, "copyOf", copyOfDesc, true), CLS_SERIALIZABLE_CHUNK_DATA, "static copyOf");
+        require(methodInvokes(model, "copyOf", copyOfDesc, CLS_CHUNK_ACCESS, "getSections"),
+            CLS_SERIALIZABLE_CHUNK_DATA, "copyOf section snapshot");
+        return cf.transformClass(model, ClassTransform.transformingMethods(
+            mm -> "copyOf".equals(mm.methodName().stringValue())
+                && copyOfDesc.equals(mm.methodType().stringValue()),
+            MethodTransform.transformingCode((code, el) -> {
+                if (el instanceof InvokeInstruction inv
+                        && inv.opcode() == Opcode.INVOKEVIRTUAL
+                        && CLS_CHUNK_ACCESS.equals(inv.owner().asInternalName())
+                        && "getSections".equals(inv.name().stringValue())
+                        && MTD_GET_SECTIONS.descriptorString().equals(inv.type().stringValue())) {
+                    code.invokestatic(CD_COLD_STORE, "sectionsSnapshotForSave", MTD_FAULT_IN);
+                    return;
+                }
+                code.with(el);
+            })
+        ));
     }
 
     private static byte[] patchHeightmap(byte[] classBytes, ClassHierarchyResolver resolver) {
