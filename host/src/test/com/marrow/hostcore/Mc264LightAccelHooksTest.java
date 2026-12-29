@@ -236,6 +236,24 @@ public final class Mc264LightAccelHooksTest {
         if (!force.getBoolean(null)) {
             check(!lightAccel.getBoolean(null), "lightAccel defaults to false on bare Marrow");
         }
+        Method eager = las.getMethod("isEagerFlushEnabled");
+        if (!force.getBoolean(null)) {
+            check(!(boolean) eager.invoke(null), "eager flush defaults off");
+        }
+        if (Files.isRegularFile(stateCls)) {
+            String key = "marrow.accel.disable";
+            String previous = System.getProperty(key);
+            try (var loader = new java.net.URLClassLoader(new java.net.URL[] {base.toUri().toURL()}, null)) {
+                System.setProperty(key, "light_eager_flush");
+                Class<?> isolated = loader.loadClass(las.getName());
+                isolated.getField("lightAccel").setBoolean(null, true);
+                check((boolean) isolated.getMethod("isActive").invoke(null), "ablation keeps LightAccel active");
+                check(!(boolean) isolated.getMethod("isEagerFlushEnabled").invoke(null), "eager flush ablated");
+            } finally {
+                if (previous == null) System.clearProperty(key);
+                else System.setProperty(key, previous);
+            }
+        }
         Method summary = las.getMethod("statsSummary");
         String s = (String) summary.invoke(null);
         check(s != null && s.contains("lightAccel=") && s.contains("cow(") && s.contains("bfs("), "statsSummary formats state");
@@ -290,6 +308,15 @@ public final class Mc264LightAccelHooksTest {
                                     && i.owner().asInternalName().equals(Mc264LightAccelHooks.RUNTIME)
                                     && i.name().equalsString("fillSkyLightSources")), "fillFrom invokes sky fill hook");
                         case Mc264LightAccelHooks.CLS_THREADED_LIGHT_ENGINE -> {
+                            for (String[] hook : List.of(
+                                    new String[] {"lambda$addTask$0", "onThreadedTaskQueued"},
+                                    new String[] {"lambda$tryScheduleUpdate$0", "onThreadedScheduledUpdateDone"})) {
+                                check(pm.methods().stream().filter(m -> m.methodName().equalsString(hook[0]))
+                                    .flatMap(m -> m.code().orElseThrow().elementStream())
+                                    .anyMatch(e -> e instanceof java.lang.classfile.instruction.InvokeInstruction i
+                                        && i.owner().asInternalName().equals(Mc264LightAccelHooks.RUNTIME)
+                                        && i.name().equalsString(hook[1])), hook[0] + " invokes " + hook[1]);
+                            }
                             check(hasInterface(pm, Mc264LightAccelHooks.STATE_HOLDER_INTERNAL), "TLLE implements LightStateHolder");
                             check(hasVolatileField(pm, "marrow$lightState"), "marrow$lightState is volatile");
                         }

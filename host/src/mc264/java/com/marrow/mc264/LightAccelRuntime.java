@@ -974,6 +974,32 @@ public final class LightAccelRuntime {
         return true;
     }
 
+    // TaskType is package-private. Only POST_UPDATE signals a completion barrier.
+    public static void onThreadedTaskQueued(ThreadedLevelLightEngine self, Enum<?> type) {
+        if (!LightAccelState.isEagerFlushEnabled() || type == null || type.ordinal() != 1 || self == null) {
+            return;
+        }
+        scheduleEagerUpdate(self);
+    }
+
+    public static void onThreadedScheduledUpdateDone(ThreadedLevelLightEngine self) {
+        if (!LightAccelState.isEagerFlushEnabled() || !(self instanceof LightStateHolder holder)) {
+            return;
+        }
+        // After vanilla clears its scheduled flag, continue only for remaining queued tasks.
+        Object tasks = holder.marrow$lightTasks();
+        if (tasks instanceof ObjectList<?> list && !list.isEmpty()) {
+            scheduleEagerUpdate(self);
+        }
+    }
+
+    private static void scheduleEagerUpdate(ThreadedLevelLightEngine self) {
+        if (LightAccelState.STATS) {
+            LightAccelState.threadedEagerFlushes.increment();
+        }
+        self.tryScheduleUpdate();
+    }
+
     /**
      * Head hook for {@code tryScheduleUpdate()} and all chunk/section lifecycle methods on
      * {@code ThreadedLevelLightEngine}. Flushes buffered {@code checkBlock} positions directly
