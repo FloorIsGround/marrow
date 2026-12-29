@@ -45,8 +45,11 @@ final class MmapColdArena {
 
         void release() {
             if (references.decrementAndGet() == 0) {
-                arena.close();
-                owner.liveSlabs.decrement();
+                try {
+                    arena.close();
+                } finally {
+                    owner.liveSlabs.decrement();
+                }
             }
         }
     }
@@ -65,10 +68,15 @@ final class MmapColdArena {
         }
 
         void readInto(byte[] dst) {
+            readInto(0, dst, 0, length);
+        }
+
+        void readInto(int relative, byte[] dst, int start, int count) {
+            java.util.Objects.checkFromIndexSize(relative, count, length);
             try {
                 synchronized (release) {
                     if (release.released) throw new IllegalStateException("Released cold record");
-                    MemorySegment.copy(release.slab.segment, ValueLayout.JAVA_BYTE, offset, dst, 0, length);
+                    MemorySegment.copy(release.slab.segment, ValueLayout.JAVA_BYTE, offset + relative, dst, start, count);
                 }
             } finally {
                 Reference.reachabilityFence(this);
@@ -100,15 +108,19 @@ final class MmapColdArena {
         }
     }
 
-    // One writer per side, with a shared cap including partially occupied sealed slabs.
-    private final MappedSlab[] active = new MappedSlab[2];
+    // Chunk and lighting streams seal independently but share the disk and slab limits.
+    private final MappedSlab[] active = new MappedSlab[4];
     private final int maxSlabs;
     private boolean failed;
     private volatile com.marrow.hostcore.HostDiagRing diagnostics;
+    private volatile long generation;
     private Path game = Path.of("");
 
     synchronized void configure(Path gameDir, com.marrow.hostcore.HostDiagRing ring) {
         seal();
+        sealStream(2);
+        sealStream(3);
+        generation++;
         game = gameDir == null ? Path.of("") : gameDir;
         diagnostics = ring;
         failed = false;
@@ -125,13 +137,25 @@ final class MmapColdArena {
         return write(src, len, true);
     }
 
-    synchronized SlabSlice write(byte[] src, int len, boolean server) {
+    SlabSlice write(byte[] src, int len, boolean server) {
+        return append(src, len, server ? 0 : 1);
+    }
+
+    long generation() {
+        return generation;
+    }
+
+    // An asynchronous write queued before uninstall must not open a slab in a new game.
+    synchronized SlabSlice writeLight(byte[] src, int len, boolean server, long expectedGeneration) {
+        return generation == expectedGeneration ? append(src, len, server ? 2 : 3) : null;
+    }
+
+    private synchronized SlabSlice append(byte[] src, int len, int index) {
         if (failed || src == null || len <= 0 || len > src.length || len > MAX_RECORD_BYTES) return null;
-        int index = server ? 0 : 1;
         MappedSlab slab = active[index];
         try {
             if (slab == null || len > SLAB_SIZE - slab.writePos) {
-                seal(server);
+                sealStream(index);
                 if (liveSlabs.sum() >= maxSlabs) return null;
                 slab = openSlab();
                 active[index] = slab;
@@ -151,7 +175,7 @@ final class MmapColdArena {
             return new SlabSlice(slab, offset, len);
         } catch (IOException | RuntimeException failure) {
             failed = true;
-            seal();
+            for (int i = 0; i < active.length; i++) sealStream(i);
             warn("Disabled new spills", failure);
             return null;
         }
@@ -163,13 +187,21 @@ final class MmapColdArena {
     }
 
     synchronized void seal(boolean server) {
-        int index = server ? 0 : 1;
+        sealStream(server ? 0 : 1);
+    }
+
+    synchronized void sealLight(boolean server, long expectedGeneration) {
+        if (generation == expectedGeneration) sealStream(server ? 2 : 3);
+    }
+
+    private void sealStream(int index) {
         MappedSlab slab = active[index];
         if (slab == null) return;
         active[index] = null;
         try {
             slab.channel.close();
-            if (WorldgenAccelState.COLD_SPILL_UNLOAD && slab.references.get() > 1) {
+            if ((index < 2 ? WorldgenAccelState.COLD_SPILL_UNLOAD : LightAccelState.MMAP_UNLOAD)
+                    && slab.references.get() > 1) {
                 slab.segment.unload();
                 unloadCalls.increment();
             }

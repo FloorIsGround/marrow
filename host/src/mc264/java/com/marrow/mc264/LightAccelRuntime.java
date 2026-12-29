@@ -7,6 +7,7 @@ import com.marrow.hostcore.Mc264LightAccelHooks.LightStateHolder;
 import com.marrow.hostcore.Mc264LightAccelHooks.LightStorageBridge;
 import com.marrow.hostcore.Mc264LightAccelHooks.SkyStorageMapBridge;
 import com.marrow.hostcore.Mc264WorldgenAccelHooks.PackBridge;
+import com.marrow.mc264.CompactDataLayers.CompactDataLayer;
 import net.minecraft.util.BitStorage;
 import net.minecraft.util.SimpleBitStorage;
 import net.minecraft.util.ZeroBitStorage;
@@ -30,6 +31,7 @@ import net.minecraft.core.SectionPos;
 import net.minecraft.server.level.ThreadedLevelLightEngine;
 import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ChunkAccess;
@@ -42,6 +44,7 @@ import net.minecraft.world.level.chunk.LightChunkGetter;
 import net.minecraft.world.level.lighting.BlockLightEngine;
 import net.minecraft.world.level.lighting.ChunkSkyLightSources;
 import net.minecraft.world.level.lighting.DataLayerStorageMap;
+import net.minecraft.world.level.lighting.LayerLightSectionStorage;
 import net.minecraft.world.level.lighting.LightEngine;
 import net.minecraft.world.level.lighting.SkyLightEngine;
 import net.minecraft.world.level.lighting.SkyLightSectionStorage;
@@ -787,6 +790,8 @@ public final class LightAccelRuntime {
         /** Lazily allocated and reused strictly on the engine's single-threaded {@code ConsecutiveExecutor}. */
         BlockPos.MutableBlockPos drainPos;
         volatile boolean hasPending;
+        volatile boolean sweepPending;
+        volatile boolean closed;
 
         long[] borrowBitset() {
             bitsetsBorrowed++;
@@ -912,7 +917,7 @@ public final class LightAccelRuntime {
         return null;
     }
 
-    private static ThreadedState getOrCreateState(ThreadedLevelLightEngine self) {
+    static ThreadedState getOrCreateState(ThreadedLevelLightEngine self) {
         if (!(self instanceof LightStateHolder holder)) {
             return null;
         }
@@ -1097,11 +1102,14 @@ public final class LightAccelRuntime {
 
     /** Head hook for {@code ThreadedLevelLightEngine.close()}: releases any buffered positions. */
     public static void onThreadedClose(ThreadedLevelLightEngine self) {
-        ThreadedState st = existingState(self);
+        boolean residency = LightAccelState.RESIDENCY != LightAccelState.Residency.OFF;
+        ThreadedState st = residency ? getOrCreateState(self) : existingState(self);
         if (st == null) {
             return;
         }
         synchronized (st) {
+            st.closed = true;
+            st.sweepPending = false;
             for (int i = 0; i < st.activeCount; i++) {
                 st.active[i].releaseWithoutPool();
                 st.active[i] = null;
@@ -1133,6 +1141,7 @@ public final class LightAccelRuntime {
             st.bucketPoolGrace = 0;
             st.hasPending = false;
         }
+        if (residency) LightResidencyManager.closeEngine(self);
     }
 
     private static void submitChunkSlices(LightStateHolder holder, ThreadedState st, FlushedChunk fc) {
@@ -1240,6 +1249,138 @@ public final class LightAccelRuntime {
         Long2IntOpenHashMap lastSnapTopSections;
         int lastSnapLowestY = Integer.MIN_VALUE;
 
+        // All of these belong to the updating map. Visible snapshots only need the immutable
+        // uniform values and a frozen directory. Each directory entry pins its own slab.
+        CompactDataLayers layers;
+        private LightResidencyManager sweep;
+        private volatile long[] settledCenters;
+        private int quietBuckets;
+
+        boolean settled(long[] centers) {
+            return Arrays.equals(settledCenters, centers);
+        }
+
+        void invalidateResidency() {
+            if (LightAccelState.RESIDENCY == LightAccelState.Residency.OFF) return;
+            quietBuckets = 0;
+            if (settledCenters != null) settledCenters = null;
+        }
+
+        void finishBucket(long[] centers, boolean changed) {
+            if (changed) invalidateResidency();
+            else if (++quietBuckets > BUCKETS) settledCenters = centers;
+        }
+        private boolean residencyClosed;
+        private ColdDirectory cold;
+
+        synchronized LightResidencyManager residency() {
+            if (residencyClosed) return null;
+            if (sweep == null) sweep = new LightResidencyManager();
+            return sweep;
+        }
+
+        synchronized void closeResidency() {
+            residencyClosed = true;
+            if (sweep != null) {
+                sweep.close();
+                sweep = null;
+            }
+        }
+
+        // A single unfurl must not copy the entire world's cold directory. Share each bucket
+        // until its first write after publication, then detach it from all prior snapshots.
+        private static final class ColdDirectory {
+            private final Long2ObjectOpenHashMap<ColdColumnBlob>[] maps;
+            private long shared;
+
+            @SuppressWarnings("unchecked")
+            ColdDirectory() {
+                maps = (Long2ObjectOpenHashMap<ColdColumnBlob>[]) new Long2ObjectOpenHashMap<?>[BUCKETS];
+            }
+
+            ColdDirectory(ColdDirectory source) {
+                maps = source.maps.clone();
+                shared = source.shared = -1L;
+            }
+
+            Long2ObjectOpenHashMap<ColdColumnBlob> writable(int b) {
+                if (maps[b] == null) maps[b] = new Long2ObjectOpenHashMap<>();
+                else if ((shared & (1L << b)) != 0) maps[b] = maps[b].clone();
+                shared &= ~(1L << b);
+                return maps[b];
+            }
+        }
+
+        ColdColumnBlob coldBlob(long key) {
+            if (cold == null) return null;
+            var map = cold.maps[bucketOf(key)];
+            return map == null ? null : map.get(column(key));
+        }
+
+        CompactDataLayers layers() {
+            if (layers == null) layers = new CompactDataLayers();
+            return layers;
+        }
+
+        static long column(long key) {
+            return key & ~0xfffffL;
+        }
+
+        static long section(long column, int y) {
+            return column | (y & 0xfffffL);
+        }
+
+        private void unfurl(long key) {
+            long column = column(key);
+            ColdColumnBlob blob = coldBlob(key);
+            if (blob == null) return;
+            int b = bucketOf(key);
+            int minY = blob.readInt(0);
+            int mask = blob.readInt(4);
+            cold.writable(b).remove(column);
+            if (buckets[b] == null) buckets[b] = new Long2ObjectOpenHashMap<>(32, BUCKET_LOAD_FACTOR);
+            int rank = 0;
+            while (mask != 0) {
+                int y = minY + Integer.numberOfTrailingZeros(mask);
+                buckets[b].put(section(column, y), ColdColumnBlob.readEntry(blob, rank++, layers));
+                mask &= mask - 1;
+            }
+            dirtyMask |= 1L << b;
+        }
+
+        boolean evictColumn(long column, int minY, int count, MmapLightStore store, DataLayer[] sections) {
+            if (!ColdColumnBlob.fits(minY, count) || coldBlob(column) != null) return false;
+            int b = bucketOf(column);
+            Long2ObjectOpenHashMap<DataLayer> map = buckets[b];
+            if (map == null) return false;
+            for (int i = 0; i < count; i++) sections[i] = map.get(section(column, minY + i));
+            ColdColumnBlob blob = ColdColumnBlob.packAndStore(store, minY, sections, count);
+            if (blob == null) return false;
+            layers();
+            if (cold == null) cold = new ColdDirectory();
+            cold.writable(b).put(column, blob);
+            for (int i = 0; i < count; i++) {
+                if (sections[i] != null) map.remove(section(column, minY + i));
+            }
+            dirtyMask |= 1L << b;
+            if (LightAccelState.STATS) LightAccelState.coldColumns.increment();
+            return true;
+        }
+
+        boolean trimBucket(int b, boolean evicted) {
+            Long2ObjectOpenHashMap<DataLayer> map = buckets[b];
+            if (map == null) return false;
+            if (map.isEmpty()) {
+                buckets[b] = null;
+            } else if (evicted) {
+                map.trim(Math.max(16, map.size() * 2));
+            } else {
+                return false;
+            }
+            dirtyMask |= 1L << b;
+            return true;
+        }
+
         @SuppressWarnings("unchecked")
         CowBuckets() {
             this.buckets = (Long2ObjectOpenHashMap<DataLayer>[]) new Long2ObjectOpenHashMap<?>[BUCKETS];
@@ -1263,15 +1404,22 @@ public final class LightAccelRuntime {
 
         DataLayer get(long key) {
             Long2ObjectOpenHashMap<DataLayer> m = buckets[bucketOf(key)];
-            return m == null ? null : m.get(key);
+            DataLayer result = m == null ? null : m.get(key);
+            if (result != null || cold == null) return result;
+            ColdColumnBlob blob = coldBlob(key);
+            return blob == null ? null : ColdColumnBlob.readSection(blob, (int) (key << 44 >> 44), layers);
         }
 
         boolean contains(long key) {
             Long2ObjectOpenHashMap<DataLayer> m = buckets[bucketOf(key)];
-            return m != null && m.containsKey(key);
+            if (m != null && m.containsKey(key)) return true;
+            if (cold == null) return false;
+            ColdColumnBlob blob = coldBlob(key);
+            return blob != null && ColdColumnBlob.containsSection(blob, (int) (key << 44 >> 44));
         }
 
         void put(long key, DataLayer val) {
+            if (cold != null) unfurl(key);
             int b = bucketOf(key);
             Long2ObjectOpenHashMap<DataLayer> m = buckets[b];
             if (m == null) {
@@ -1279,10 +1427,12 @@ public final class LightAccelRuntime {
                 buckets[b] = m;
             }
             dirtyMask |= (1L << b);
+            invalidateResidency();
             m.put(key, val);
         }
 
         DataLayer remove(long key) {
+            if (cold != null) unfurl(key);
             int b = bucketOf(key);
             Long2ObjectOpenHashMap<DataLayer> m = buckets[b];
             if (m == null) {
@@ -1291,18 +1441,37 @@ public final class LightAccelRuntime {
             int before = m.size();
             DataLayer prev = m.remove(key);
             if (m.size() != before) {
+                invalidateResidency();
                 dirtyMask |= (1L << b);
             }
             return prev;
         }
 
         DataLayer copyDataLayer(long key) {
+            if (cold != null) unfurl(key);
             int b = bucketOf(key);
             Long2ObjectOpenHashMap<DataLayer> m = buckets[b];
+            DataLayer previous = m == null ? null : m.get(key);
+            if (previous == null) return null;
             dirtyMask |= (1L << b);
-            DataLayer dl = m.get(key).copy();
+            invalidateResidency();
+            DataLayer dl = previous.copy();
             m.put(key, dl);
             return dl;
+        }
+
+        private static Long2ObjectOpenHashMap<DataLayer> freeze(Long2ObjectOpenHashMap<DataLayer> source) {
+            var frozen = source.clone();
+            if (LightAccelState.RESIDENCY != LightAccelState.Residency.OFF) {
+                var entries = frozen.long2ObjectEntrySet().fastIterator();
+                while (entries.hasNext()) {
+                    var entry = entries.next();
+                    if (entry.getValue() instanceof CompactDataLayers.PackedDataLayer packed) {
+                        entry.setValue(packed.publish());
+                    }
+                }
+            }
+            return frozen;
         }
 
         @SuppressWarnings("unchecked")
@@ -1317,7 +1486,7 @@ public final class LightAccelRuntime {
                 for (int i = 0; i < BUCKETS; i++) {
                     Long2ObjectOpenHashMap<DataLayer> src = buckets[i];
                     if (src != null && !src.isEmpty()) {
-                        next[i] = src.clone();
+                        next[i] = freeze(src);
                         clonedCount++;
                     }
                 }
@@ -1332,7 +1501,7 @@ public final class LightAccelRuntime {
                     int b = Long.numberOfTrailingZeros(dm);
                     dm &= dm - 1L;
                     Long2ObjectOpenHashMap<DataLayer> src = buckets[b];
-                    next[b] = (src == null || src.isEmpty()) ? null : src.clone();
+                    next[b] = (src == null || src.isEmpty()) ? null : freeze(src);
                 }
             }
             this.lastSnapBuckets = next;
@@ -1342,7 +1511,10 @@ public final class LightAccelRuntime {
                     LightAccelState.cowDirtyBucketsCloned.add(clonedCount);
                 }
             }
-            return new CowBuckets(next);
+            CowBuckets snapshot = new CowBuckets(next);
+            snapshot.layers = layers;
+            if (cold != null) snapshot.cold = new ColdDirectory(cold);
+            return snapshot;
         }
     }
 
@@ -1398,6 +1570,29 @@ public final class LightAccelRuntime {
     /** Head hook for {@code DataLayerStorageMap.removeLayer} when COW buckets are attached. */
     public static DataLayer cowRemoveLayer(Object cowState, long key) {
         return ((CowBuckets) cowState).remove(key);
+    }
+
+    /** Queue-time collapse also covers maps constructed before dynamic acceleration was enabled. */
+    public static DataLayer onQueueSectionData(DataLayer layer, DataLayerStorageMap<?> updating) {
+        if (!LightAccelState.isResidencyEnabled() || layer == null || layer instanceof CompactDataLayer) return layer;
+        CowBuckets cow = cowOf(updating);
+        if (cow != null) return cow.layers().compact(layer, false);
+        int value = layer.isDefinitelyHomogenous() ? layer.get(0, 0, 0) : LightByteCodec.detectUniform(layer.getData());
+        return value < 0 ? layer : new CompactDataLayers.UniformDataLayer(value);
+    }
+
+    /** Never gate reads or writes on current configuration. Queued layers may outlive the opt-in. */
+    public static DataLayer ensureMutableDataLayer(DataLayer layer, LayerLightSectionStorage<?> storage, long key) {
+        if (!(layer instanceof CompactDataLayer)) return layer;
+        DataLayer mutable = layer.copy();
+        DataLayerStorageMap<?> updating = (DataLayerStorageMap<?>) ((LightStorageBridge) storage).marrow$updatingSectionData();
+        updating.setLayer(key, mutable);
+        updating.clearCache();
+        return mutable;
+    }
+
+    public static byte[] readLightBytes(DataLayer layer) {
+        return CompactDataLayers.readOnlyBytes(layer);
     }
 
     /** Head hook for {@code DataLayerStorageMap.copyDataLayer} when COW buckets are attached. */
@@ -1899,7 +2094,7 @@ public final class LightAccelRuntime {
                 }
             }
             DataLayer dl = secDl[s];
-            if (changed.add(k)) {
+            if (changed.add(k) || dl instanceof CompactDataLayer) {
                 if (cow != null) {
                     dl = cow.copyDataLayer(k);
                     // Invalidate DataLayerStorageMap's 2-slot cache so subsequent vanilla reads
@@ -2246,7 +2441,7 @@ public final class LightAccelRuntime {
         return s;
     }
 
-    private static CowBuckets cowOf(DataLayerStorageMap<?> map) {
+    static CowBuckets cowOf(DataLayerStorageMap<?> map) {
         return (map instanceof CowStateHolder holder) ? (CowBuckets) holder.marrow$getCowState() : null;
     }
 
@@ -3250,7 +3445,7 @@ public final class LightAccelRuntime {
             if (dl == null) continue;
 
             if (maxCenterH <= secBot) {
-                if (changed.add(secKey)) {
+                if (changed.add(secKey) || dl instanceof CompactDataLayer) {
                     DataLayer sunlight = new DataLayer(15);
                     if (cow != null) cow.put(secKey, sunlight);
                     else updMap.setLayer(secKey, sunlight);
@@ -3265,7 +3460,7 @@ public final class LightAccelRuntime {
                 continue;
             }
 
-            if (changed.add(secKey)) {
+            if (changed.add(secKey) || dl instanceof CompactDataLayer) {
                 dl = cow != null ? cow.copyDataLayer(secKey) : updMap.copyDataLayer(secKey);
                 if (cow != null) updMap.clearCache();
             }

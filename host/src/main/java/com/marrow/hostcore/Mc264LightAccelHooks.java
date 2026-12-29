@@ -90,6 +90,10 @@ public final class Mc264LightAccelHooks {
 
         void marrow$addPreUpdateTask(int cx, int cz, Runnable task);
 
+        default void marrow$addPostUpdateTask(int cx, int cz, Runnable task) {
+            throw new IllegalStateException("Light residency hooks are disabled");
+        }
+
         int marrow$superRunLightUpdates();
 
         void marrow$superCheckBlock(Object blockPos);
@@ -129,6 +133,10 @@ public final class Mc264LightAccelHooks {
         void marrow$markNewInconsistencies(Object engine);
 
         void marrow$swapSectionMap();
+
+        default void marrow$publishVisibleSnapshot() {
+            throw new IllegalStateException("Light residency hooks are disabled");
+        }
     }
 
     /** Synthetic scratch slot and field/method bridge injected onto {@code LightEngine}. */
@@ -357,6 +365,22 @@ public final class Mc264LightAccelHooks {
         cb.withInterfaceSymbols(list);
     }
 
+    // This startup gate intentionally ignores the dynamic Vessel switch. Once installed,
+    // write guards must keep working even when the runtime stops creating compact layers.
+    static boolean residencyRequested() {
+        if (PerfAccelConfig.isExplicitlyFalse(System.getProperty("marrow.accel.light"))) return false;
+        for (String token : System.getProperty("marrow.accel.disable", "").split(",")) {
+            switch (token.trim().toLowerCase(java.util.Locale.ROOT)) {
+                case "all", "light", "light_residency" -> { return false; }
+                default -> { }
+            }
+        }
+        return switch (System.getProperty("marrow.accel.light.residency", "").trim().toLowerCase(java.util.Locale.ROOT)) {
+            case "uniform", "ram", "mmap", "mmap_col" -> true;
+            default -> false;
+        };
+    }
+
     private static void emitStateHolderMembers(ClassBuilder cb, ClassDesc self) {
         // Volatile so double-checked initialization in LightAccelRuntime is JMM-safe.
         cb.withField(FIELD_LIGHT_STATE, ConstantDescs.CD_Object,
@@ -392,30 +416,8 @@ public final class Mc264LightAccelHooks {
                 code.areturn();
             }
         );
-        cb.withMethodBody(
-            "marrow$addPreUpdateTask",
-            MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_int, ConstantDescs.CD_int, CD_RUNNABLE),
-            ClassFile.ACC_PUBLIC,
-            code -> {
-                code.aload(0);
-                code.iload(1);
-                code.iload(2);
-                code.getstatic(CD_TASK_TYPE, "PRE_UPDATE", CD_TASK_TYPE);
-                code.aload(3);
-                code.invokevirtual(
-                    self,
-                    "addTask",
-                    MethodTypeDesc.of(
-                        ConstantDescs.CD_void,
-                        ConstantDescs.CD_int,
-                        ConstantDescs.CD_int,
-                        CD_TASK_TYPE,
-                        CD_RUNNABLE
-                    )
-                );
-                code.return_();
-            }
-        );
+        emitUpdateTask(cb, self, "marrow$addPreUpdateTask", "PRE_UPDATE");
+        if (residencyRequested()) emitUpdateTask(cb, self, "marrow$addPostUpdateTask", "POST_UPDATE");
         cb.withMethodBody(
             "marrow$superRunLightUpdates",
             MethodTypeDesc.of(ConstantDescs.CD_int),
@@ -437,6 +439,33 @@ public final class Mc264LightAccelHooks {
                 code.checkcast(CD_BLOCK_POS);
                 code.invokespecial(CD_LEVEL_LIGHT_ENGINE, "checkBlock",
                     MethodTypeDesc.of(ConstantDescs.CD_void, CD_BLOCK_POS));
+                code.return_();
+            }
+        );
+    }
+
+    private static void emitUpdateTask(ClassBuilder cb, ClassDesc self, String name, String phase) {
+        cb.withMethodBody(
+            name,
+            MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_int, ConstantDescs.CD_int, CD_RUNNABLE),
+            ClassFile.ACC_PUBLIC,
+            code -> {
+                code.aload(0);
+                code.iload(1);
+                code.iload(2);
+                code.getstatic(CD_TASK_TYPE, phase, CD_TASK_TYPE);
+                code.aload(3);
+                code.invokevirtual(
+                    self,
+                    "addTask",
+                    MethodTypeDesc.of(
+                        ConstantDescs.CD_void,
+                        ConstantDescs.CD_int,
+                        ConstantDescs.CD_int,
+                        CD_TASK_TYPE,
+                        CD_RUNNABLE
+                    )
+                );
                 code.return_();
             }
         );
@@ -672,6 +701,20 @@ public final class Mc264LightAccelHooks {
             MethodTypeDesc.of(ConstantDescs.CD_void), ClassFile.ACC_PUBLIC, code -> {
                 code.aload(0);
                 code.invokevirtual(self, "swapSectionMap", MethodTypeDesc.of(ConstantDescs.CD_void));
+                code.return_();
+            });
+        if (!residencyRequested()) return;
+        cb.withMethodBody("marrow$publishVisibleSnapshot",
+            MethodTypeDesc.of(ConstantDescs.CD_void), ClassFile.ACC_PUBLIC, code -> {
+                code.aload(0);
+                code.getfield(self, "updatingSectionData", CD_DLSM);
+                code.invokevirtual(CD_DLSM, "copy", MethodTypeDesc.of(CD_DLSM));
+                code.astore(1);
+                code.aload(1);
+                code.invokevirtual(CD_DLSM, "disableCache", MethodTypeDesc.of(ConstantDescs.CD_void));
+                code.aload(0);
+                code.aload(1);
+                code.putfield(self, "visibleSectionData", CD_DLSM);
                 code.return_();
             });
     }
@@ -1006,7 +1049,22 @@ public final class Mc264LightAccelHooks {
         String long2IntInternal = "it/unimi/dsi/fastutil/longs/Long2IntOpenHashMap";
         int[] addMuts = { 0 };
         int[] remMuts = { 0 };
+        boolean residency = residencyRequested();
+        boolean[] repeat = { false };
         byte[] out = cf.transformClass(model, (cb, ce) -> {
+            if (residency && ce instanceof MethodModel mm && mm.methodName().equalsString("repeatFirstLayer")) {
+                cb.transformMethod(mm, MethodTransform.transformingCode((code, el) -> {
+                    if (el instanceof InvokeInstruction inv && inv.owner().asInternalName().equals("net/minecraft/world/level/chunk/DataLayer")
+                            && inv.name().equalsString("getData")
+                            && inv.type().equalsString("()[B")) {
+                        code.invokestatic(CD_RUNTIME, "readLightBytes", MethodTypeDesc.ofDescriptor("(" + D_DATA_LAYER + ")[B"));
+                        repeat[0] = true;
+                    } else {
+                        code.with(el);
+                    }
+                }));
+                return;
+            }
             if (ce instanceof MethodModel mm && "(J)V".equals(mm.methodType().stringValue())) {
                 String mn = mm.methodName().stringValue();
                 boolean isAdd = "onNodeAdded".equals(mn);
@@ -1029,6 +1087,7 @@ public final class Mc264LightAccelHooks {
             }
             cb.with(ce);
         });
+        if (residency) require(repeat[0], CLS_SKY_SECTION_STORAGE, "repeatFirstLayer getData");
         require(addMuts[0] >= 2 && remMuts[0] >= 2, CLS_SKY_SECTION_STORAGE,
             "onNodeAdded/onNodeRemoved topSections mutations (add=" + addMuts[0] + ", rem=" + remMuts[0] + ")");
         return out;
@@ -1042,13 +1101,68 @@ public final class Mc264LightAccelHooks {
         }
         ClassDesc cdSelf = CD_LLSS;
         boolean[] sawIfaces = { false };
-        return cf.transformClass(model, new ClassTransform() {
+        boolean residency = residencyRequested();
+        boolean[] matched = new boolean[3];
+        String queueDesc = "(J" + D_DATA_LAYER + ")V";
+        String writeDesc = "(J)" + D_DATA_LAYER;
+        MethodTypeDesc queueHookDesc = MethodTypeDesc.ofDescriptor("(" + D_DATA_LAYER + D_DLSM + ")" + D_DATA_LAYER);
+        MethodTypeDesc mutableHookDesc = MethodTypeDesc.ofDescriptor(
+            "(" + D_DATA_LAYER + "L" + CLS_LAYER_SECTION_STORAGE + ";J)" + D_DATA_LAYER
+        );
+        byte[] out = cf.transformClass(model, new ClassTransform() {
             @Override
             public void accept(ClassBuilder cb, ClassElement ce) {
                 if (ce instanceof Interfaces inf) {
                     sawIfaces[0] = true;
                     emitInterfacesWith(cb, inf, CD_STORAGE_BRIDGE);
                     return;
+                }
+                if (residency && ce instanceof MethodModel mm && mm.code().isPresent()) {
+                    String mn = mm.methodName().stringValue();
+                    String md = mm.methodType().stringValue();
+                    if ("queueSectionData".equals(mn) && queueDesc.equals(md)) {
+                        matched[0] = true;
+                        cb.transformMethod(mm, MethodTransform.transformingCode(new CodeTransform() {
+                            @Override public void atStart(CodeBuilder code) {
+                                code.aload(3);
+                                code.aload(0);
+                                code.getfield(cdSelf, "updatingSectionData", CD_DLSM);
+                                code.invokestatic(CD_RUNTIME, "onQueueSectionData", queueHookDesc);
+                                code.astore(3);
+                            }
+                            @Override public void accept(CodeBuilder code, CodeElement el) { code.with(el); }
+                        }));
+                        return;
+                    }
+                    // setStoredLevel bypasses getDataLayerToWrite for already-changed sections.
+                    if ("setStoredLevel".equals(mn) && "(JI)V".equals(md)) {
+                        cb.transformMethod(mm, MethodTransform.transformingCode((code, el) -> {
+                            code.with(el);
+                            if (el instanceof InvokeInstruction inv && inv.owner().asInternalName().equals(CLS_LAYER_SECTION_STORAGE)
+                                    && inv.name().equalsString("getDataLayer")
+                                    && inv.type().equalsString("(JZ)" + D_DATA_LAYER)) {
+                                matched[2] = true;
+                                code.aload(0);
+                                code.lload(1);
+                                code.invokestatic(ClassDesc.of("net.minecraft.core.SectionPos"), "blockToSection",
+                                    MethodTypeDesc.of(ConstantDescs.CD_long, ConstantDescs.CD_long));
+                                code.invokestatic(CD_RUNTIME, "ensureMutableDataLayer", mutableHookDesc);
+                            }
+                        }));
+                        return;
+                    }
+                    if ("getDataLayerToWrite".equals(mn) && writeDesc.equals(md)) {
+                        matched[1] = true;
+                        cb.transformMethod(mm, MethodTransform.transformingCode((code, el) -> {
+                            if (el instanceof ReturnInstruction) {
+                                code.aload(0);
+                                code.lload(1);
+                                code.invokestatic(CD_RUNTIME, "ensureMutableDataLayer", mutableHookDesc);
+                            }
+                            code.with(el);
+                        }));
+                        return;
+                    }
                 }
                 cb.with(ce);
             }
@@ -1061,6 +1175,11 @@ public final class Mc264LightAccelHooks {
                 emitStorageBridgeMembers(cb, cdSelf);
             }
         });
+        if (!residency) return out;
+        require(matched[0], CLS_LAYER_SECTION_STORAGE, "queueSectionData" + queueDesc);
+        require(matched[1], CLS_LAYER_SECTION_STORAGE, "getDataLayerToWrite" + writeDesc);
+        require(matched[2], CLS_LAYER_SECTION_STORAGE, "setStoredLevel getDataLayer");
+        return out;
     }
 
     private static byte[] patchLightEngine(byte[] classBytes, ClassHierarchyResolver resolver) {

@@ -1417,7 +1417,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         runtime.setRedstoneWireResetHook(Mc264RedstoneWire::reset);
         runtime.installIntoBridge();
         syncHostPerfAccel();
-        if (WorldgenAccelState.FORCE_COLD_SPILL) {
+        if (WorldgenAccelState.FORCE_COLD_SPILL || LightAccelState.USE_MAPPED_LIGHT) {
             MmapColdArena.INSTANCE.configure(runtime.gameDir(), runtime.diagnostics());
         }
         active = this;
@@ -1589,7 +1589,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     public void uninstall() {
         DormantChunkCompression.clearServerIfPending();
         DormantChunkCompression.clearClientIfPending();
-        if (WorldgenAccelState.FORCE_COLD_SPILL) MmapColdArena.INSTANCE.configure(null, null);
+        closeClientLight(lastClientLevel);
+        if (WorldgenAccelState.FORCE_COLD_SPILL || LightAccelState.USE_MAPPED_LIGHT) {
+            MmapColdArena.INSTANCE.configure(null, null);
+        }
         lastSyncedHostAccelMask = -1;
         LightAccelState.syncFromVessel(false);
         WorldgenAccelState.syncFromVessel(false);
@@ -9821,6 +9824,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         } else {
             DormantChunkCompression.clearClientIfPending();
         }
+        if (mc.level != null && LightAccelState.isResidencyEnabled()) {
+            Entity camera = mc.getCameraEntity();
+            if (camera == null && mc.player != null) camera = asPlayer(mc.player);
+            if (camera != null) LightResidencyManager.onClientTick(asLevel(mc.level).getChunkSource().getLightEngine(),
+                camera.chunkPosition());
+        }
         ad.syncViewport(mc);
         if (ad.packSyncClient != null) {
             ad.packSyncClient.onClientTick(mc);
@@ -11725,6 +11734,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad == null) {
             return;
         }
+        closeClientLight(ad.lastClientLevel);
         OffHeapRegion frame = ad.runtime.hostFrame();
         if (frame != null && frame.address() != 0L) {
             frame.putLong(HostAbi.HF_LOCAL_PLAYER_ENTITY, 0L);
@@ -11961,6 +11971,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.chunkMirrorOverflow.reset();
         ad.chunkIngestTouched = false;
         ad.serverTerrainIngestWasActive = false;
+        closeClientLight(ad.lastClientLevel);
         ad.lastClientLevel = null;
         Mc264BlockOps.clearClientRenderStacks();
         ad.clientSenses.clear();
@@ -14619,6 +14630,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.warnIfChunkQueueOverflowed();
     }
 
+    private static void closeClientLight(Object previous) {
+        if (previous != null && LightAccelState.RESIDENCY != LightAccelState.Residency.OFF) {
+            LightResidencyManager.closeEngine(asLevel(previous).getChunkSource().getLightEngine());
+        }
+    }
+
     public static void onClientLevelChanged(Minecraft mc, ClientLevel newLevel) {
         Mc264Adapter ad = active;
         if (ad == null || mc == null) {
@@ -14631,6 +14648,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.clientHadSession = true;
         }
         if (newLevel != prev) {
+            closeClientLight(prev);
             ad.hasSentActionState = false;
             if (ad.runtime.isAgentEnabled() && ad.runtime.isInitialized() && !ad.runtime.isShutdown()) {
                 ad.runtime.publishClientStateJson("");
@@ -15414,10 +15432,14 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 if (skyLayer.isDefinitelyHomogenous()) {
                     skyFill = skyLayer.get(0, 0, 0) & 0x0F;
                 } else {
-                    byte[] raw = skyLayer.getData();
+                    byte[] raw = CompactDataLayers.readOnlyBytes(skyLayer);
                     int uni = ChunkIngestBridge.uniformNibble(raw, ChunkIngestBridge.LIGHT_ARRAY_BYTES);
                     if (uni >= 0) {
                         skyFill = uni;
+                    } else if (skyLayer instanceof CompactDataLayers.PackedDataLayer) {
+                        // Decoding block light below can recycle the borrowed sky buffer.
+                        System.arraycopy(raw, 0, chunkSkyScratch, 0, chunkSkyScratch.length);
+                        skyArr = chunkSkyScratch;
                     } else {
                         skyArr = raw;
                     }
@@ -15439,7 +15461,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 } else if (above.isDefinitelyHomogenous()) {
                     skyFill = above.get(0, 0, 0) & 0x0F;
                 } else {
-                    byte[] aboveRaw = above.getData();
+                    byte[] aboveRaw = CompactDataLayers.readOnlyBytes(above);
                     int uni = ChunkIngestBridge.uniformNibble(aboveRaw, DataLayer.LAYER_SIZE);
                     if (uni >= 0) {
                         skyFill = uni;
@@ -15461,7 +15483,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             if (blockLayer.isDefinitelyHomogenous()) {
                 blockFill = blockLayer.get(0, 0, 0) & 0x0F;
             } else {
-                byte[] raw = blockLayer.getData();
+                byte[] raw = CompactDataLayers.readOnlyBytes(blockLayer);
                 int uni = ChunkIngestBridge.uniformNibble(raw, ChunkIngestBridge.LIGHT_ARRAY_BYTES);
                 if (uni >= 0) {
                     blockFill = uni;
@@ -16734,6 +16756,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             } else {
                 DormantChunkCompression.clearServerIfPending();
             }
+            if (LightAccelState.isResidencyEnabled()) LightResidencyManager.onServerTick(srv);
         }
         if (ad.runtime.isDedicatedServer()) {
             OffHeapRegion frame = ad.runtime.hostFrame();

@@ -29,6 +29,7 @@ import net.minecraft.util.SimpleBitStorage;
 import net.minecraft.world.level.chunk.PalettedContainer;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
@@ -47,6 +48,7 @@ import net.minecraft.core.MappedRegistry;
 import net.minecraft.core.SectionPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
+import net.minecraft.network.protocol.game.ClientboundLightUpdatePacketData;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
@@ -152,6 +154,7 @@ public final class LightAccelParityTest {
             check(!LightAccelState.isActive()
                 && !LightAccelState.isSkyHeightEnabled()
                 && !LightAccelState.isThreadedEnabled()
+                && !LightAccelState.isResidencyEnabled()
                 && !LightAccelState.isCowEnabled()
                 && !LightAccelState.isBlockBfsEnabled()
                 && !LightAccelState.isSkyBfsEnabled(),
@@ -1248,7 +1251,23 @@ public final class LightAccelParityTest {
                 // close() clears any remaining buffered positions without throwing.
                 opt.checkBlock(new BlockPos(0, 70, 0));
                 check(LightAccelRuntime.pendingCountForTest(opt) == 1, "buffered before close");
-                opt.close();
+                var writers = new java.util.ArrayList<LightAccelRuntime.CowBuckets>();
+                if (LightAccelState.isResidencyEnabled() && LightAccelState.isCowEnabled()) {
+                    for (LightLayer layer : LightLayer.values()) {
+                        var engine = (LightEngineBridge) opt.getLayerListener(layer);
+                        var storage = (LightStorageBridge) engine.marrow$storage();
+                        var cow = LightAccelRuntime.cowOf((DataLayerStorageMap<?>) storage.marrow$updatingSectionData());
+                        check(cow.residency() != null, "writer open for " + layer);
+                        writers.add(cow);
+                    }
+                }
+                LightAccelState.lightAccel = false;
+                try {
+                    opt.close();
+                } finally {
+                    LightAccelState.lightAccel = true;
+                }
+                for (var cow : writers) check(cow.residency() == null, "close after runtime disable");
                 check(LightAccelRuntime.pendingCountForTest(opt) == 0, "close clears pending");
                 dispatcher.close();
                 exec.close();
@@ -1521,6 +1540,32 @@ public final class LightAccelParityTest {
                 LightAccelRuntime.markSkyTopSectionsDirty((net.minecraft.world.level.lighting.SkyLightSectionStorage) optSkyStorage);
                 check(skyCow.topSectionsDirty, "markSkyTopSectionsDirty marks dirty even when lightAccel=false");
                 LightAccelState.lightAccel = true;
+            }
+
+            // Force two full sweeps before the following 30 edit waves. Exercise the real
+            // packet builder and retain the old visible maps across publication.
+            if (LightAccelState.isResidencyEnabled() && LightAccelState.isCowEnabled()) {
+                var before = new ClientboundLightUpdatePacketData(ChunkPos.ZERO, opt, null, null);
+                for (Object engine : List.of(fBlockEngine.get(opt), fSkyEngine.get(opt))) {
+                    LightStorageBridge storage = (LightStorageBridge) fStorage.get(engine);
+                    var updating = (DataLayerStorageMap<?>) storage.marrow$updatingSectionData();
+                    var cow = LightAccelRuntime.cowOf(updating);
+                    var sweep = new LightResidencyManager();
+                    long[] centers = {ChunkPos.pack(100, 100)};
+                    boolean changed = false;
+                    for (int i = 0; i < 64; i++) {
+                        changed |= sweep.advance(cow, centers, opt.getMinLightSection(), opt.getLightSectionCount(),
+                            System.nanoTime() + 1_000_000_000L);
+                    }
+                    check(changed, "real engine compacted");
+                    updating.clearCache();
+                    storage.marrow$publishVisibleSnapshot();
+                }
+                var after = new ClientboundLightUpdatePacketData(ChunkPos.ZERO, opt, null, null);
+                check(Arrays.deepEquals(before.blockUpdates().toArray(), after.blockUpdates().toArray()),
+                    "packet block payloads survive compaction");
+                check(Arrays.deepEquals(before.skyUpdates().toArray(), after.skyUpdates().toArray()),
+                    "packet sky payloads survive compaction");
             }
 
             // Regression: high-altitude overhang spanning many empty sections (exercises countEmptyBelow
@@ -2240,6 +2285,9 @@ public final class LightAccelParityTest {
                     @Override public void marrow$setLightState(Object v) { s = v; }
                     @Override public Object marrow$lightTasks() { return queued; }
                     @Override public void marrow$addPreUpdateTask(int x, int z, Runnable r) { tasks++; r.run(); }
+                    @Override public void marrow$addPostUpdateTask(int x, int z, Runnable r) {
+                        throw new java.util.concurrent.RejectedExecutionException();
+                    }
                     @Override public int marrow$superRunLightUpdates() { throw new AssertionError(); }
                     @Override public void marrow$superCheckBlock(Object p) {}
                 }
@@ -2247,6 +2295,13 @@ public final class LightAccelParityTest {
                 LightAccelState.lightAccel = true;
                 try {
                     StubTlle eng = new StubTlle();
+                    var sweepState = LightAccelRuntime.getOrCreateState(eng);
+                    try {
+                        LightResidencyManager.submit(eng, sweepState, new long[] {0}, () -> {});
+                        throw new AssertionError("expected rejected light sweep");
+                    } catch (java.util.concurrent.RejectedExecutionException expected) {
+                        check(!sweepState.sweepPending, "failed submission clears pending");
+                    }
                     enum Phase { PRE_UPDATE, POST_UPDATE }
                     LightAccelRuntime.onThreadedTaskQueued(eng, Phase.PRE_UPDATE);
                     LightAccelRuntime.onThreadedScheduledUpdateDone(eng);
@@ -2312,6 +2367,7 @@ public final class LightAccelParityTest {
                         @Override public void marrow$setLightState(Object v) { s = v; }
                         @Override public Object marrow$lightTasks() { throw new AssertionError(); }
                         @Override public void marrow$addPreUpdateTask(int x, int z, Runnable r) { tasks++; r.run(); }
+                        @Override public void marrow$addPostUpdateTask(int x, int z, Runnable r) { tasks++; r.run(); }
                         @Override public int marrow$superRunLightUpdates() { throw new AssertionError(); }
                         @Override public void marrow$superCheckBlock(Object p) { seen.add(((BlockPos) p).asLong()); }
                     }

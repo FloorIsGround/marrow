@@ -2385,7 +2385,7 @@ public final class Mc264WorldQuery {
                     if (skyLayer.isDefinitelyHomogenous()) {
                         skyFill = skyLayer.get(0, 0, 0) & 0x0F;
                     } else {
-                        byte[] raw = skyLayer.getData();
+                        byte[] raw = CompactDataLayers.readOnlyBytes(skyLayer);
                         int uni = ChunkIngestBridge.uniformNibble(raw, ChunkSnapshotCodec.LIGHT_BYTES);
                         if (uni >= 0) {
                             skyFill = uni;
@@ -2407,7 +2407,7 @@ public final class Mc264WorldQuery {
                     } else if (above.isDefinitelyHomogenous()) {
                         skyFill = above.get(0, 0, 0) & 0x0F;
                     } else {
-                        byte[] aboveRaw = above.getData();
+                        byte[] aboveRaw = CompactDataLayers.readOnlyBytes(above);
                         int uni = ChunkIngestBridge.uniformNibble(aboveRaw, DataLayer.LAYER_SIZE);
                         if (uni >= 0) {
                             skyFill = uni;
@@ -2425,7 +2425,7 @@ public final class Mc264WorldQuery {
                     if (blockLayer.isDefinitelyHomogenous()) {
                         blockFill = blockLayer.get(0, 0, 0) & 0x0F;
                     } else {
-                        byte[] raw = blockLayer.getData();
+                        byte[] raw = CompactDataLayers.readOnlyBytes(blockLayer);
                         int uni = ChunkIngestBridge.uniformNibble(raw, ChunkSnapshotCodec.LIGHT_BYTES);
                         if (uni >= 0) {
                             blockFill = uni;

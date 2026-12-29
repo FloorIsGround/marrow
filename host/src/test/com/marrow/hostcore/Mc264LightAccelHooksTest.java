@@ -186,6 +186,9 @@ public final class Mc264LightAccelHooksTest {
             "fillSkyLightSources(ILnet/minecraft/util/BitStorage;Lnet/minecraft/world/level/chunk/ChunkAccess;)Z",
             "findLowestSourceBelow(ILnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)I",
             "onDataLayerMapInit(Lnet/minecraft/world/level/lighting/DataLayerStorageMap;Lit/unimi/dsi/fastutil/longs/Long2ObjectOpenHashMap;)V",
+            "onQueueSectionData(Lnet/minecraft/world/level/chunk/DataLayer;Lnet/minecraft/world/level/lighting/DataLayerStorageMap;)Lnet/minecraft/world/level/chunk/DataLayer;",
+            "ensureMutableDataLayer(Lnet/minecraft/world/level/chunk/DataLayer;Lnet/minecraft/world/level/lighting/LayerLightSectionStorage;J)Lnet/minecraft/world/level/chunk/DataLayer;",
+            "readLightBytes(Lnet/minecraft/world/level/chunk/DataLayer;)[B",
             "markSkyTopSectionsDirty(Lnet/minecraft/world/level/lighting/SkyLightSectionStorage;)V",
             "cowMapGet(Lit/unimi/dsi/fastutil/longs/Long2ObjectOpenHashMap;JLjava/lang/Object;)Ljava/lang/Object;",
             "cowHasLayer(Ljava/lang/Object;J)Z",
@@ -206,7 +209,10 @@ public final class Mc264LightAccelHooksTest {
         try (Stream<Path> walk = Files.list(base.resolve("com/marrow/mc264"))) {
             walk.filter(p -> {
                 String fn = p.getFileName().toString();
-                return fn.startsWith("LightAccelRuntime$") && fn.endsWith(".class");
+                return fn.endsWith(".class") && (fn.startsWith("LightAccelRuntime$")
+                    || fn.startsWith("LightResidencyManager") || fn.startsWith("CompactDataLayers")
+                    || fn.startsWith("LightByteCodec") || fn.startsWith("MmapLightStore")
+                    || fn.startsWith("ColdColumnBlob"));
             }).forEach(prodClasses::add);
         }
         check(prodClasses.size() >= 7, "discovered nested LightAccelRuntime production classes: " + prodClasses.size());
@@ -254,9 +260,88 @@ public final class Mc264LightAccelHooksTest {
                 else System.setProperty(key, previous);
             }
         }
+        testResidencyGates(base);
         Method summary = las.getMethod("statsSummary");
         String s = (String) summary.invoke(null);
         check(s != null && s.contains("lightAccel=") && s.contains("cow(") && s.contains("bfs("), "statsSummary formats state");
+    }
+
+    private static void testResidencyGates(Path base) throws Exception {
+        var prior = System.getProperties();
+        try {
+            for (String disable : List.of("", "light", "all", "light_residency")) {
+                for (String mode : List.of("", "off", "audit", "invalid", "uniform", "ram", "mmap", "mmap_col")) {
+                    var props = (java.util.Properties) prior.clone();
+                    props.setProperty("marrow.accel.force", "true");
+                    props.setProperty("marrow.accel.disable", disable);
+                    props.remove("marrow.accel.light");
+                    if (mode.isEmpty()) props.remove("marrow.accel.light.residency");
+                    else props.setProperty("marrow.accel.light.residency", mode);
+                    System.setProperties(props);
+                    boolean enabled = disable.isEmpty() && Set.of("uniform", "ram", "mmap", "mmap_col").contains(mode);
+                    check(Mc264LightAccelHooks.residencyRequested() == enabled, "startup gate " + mode + "/" + disable);
+                    check(isResidencyEnabled(base) == enabled, "residency mode=" + mode + " disable=" + disable);
+                }
+            }
+            System.setProperty("marrow.accel.disable", "");
+            System.setProperty("marrow.accel.light", "false");
+            check(!Mc264LightAccelHooks.residencyRequested(), "light=false skips startup hooks");
+            check(!isResidencyEnabled(base), "explicit light=false wins over force and mmap_col");
+        } finally {
+            System.setProperties(prior);
+        }
+    }
+
+    private static boolean isResidencyEnabled(Path base) throws Exception {
+        try (var loader = new java.net.URLClassLoader(new java.net.URL[] {base.toUri().toURL()}, null)) {
+            Class<?> state = loader.loadClass("com.marrow.mc264.LightAccelState");
+            state.getMethod("syncFromVessel", boolean.class).invoke(null, true);
+            return (boolean) state.getMethod("isResidencyEnabled").invoke(null);
+        }
+    }
+
+    private static void testResidencyBytecode(String internal, byte[] raw, boolean server, ClassHierarchyResolver resolver) {
+        var prior = System.getProperties();
+        try {
+            for (String option : List.of("off", "ram", "false", "all", "light", "light_residency")) {
+                var props = (java.util.Properties) prior.clone();
+                props.setProperty("marrow.accel.light.residency", option.equals("off") ? "off" : "ram");
+                props.setProperty("marrow.accel.light", option.equals("false") ? "false" : "true");
+                props.setProperty("marrow.accel.disable", Set.of("all", "light", "light_residency").contains(option)
+                    ? option : "");
+                System.setProperties(props);
+                boolean enabled = option.equals("ram");
+                byte[] bytes = Mc264LightAccelHooks.patchClass(internal, raw, server, resolver);
+                ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolver));
+                check(cf.verify(bytes).isEmpty(), "verified " + internal + "/" + option);
+                ClassModel model = cf.parse(bytes);
+                if (internal.equals(Mc264LightAccelHooks.CLS_SKY_SECTION_STORAGE)) {
+                    check(model.methods().stream().filter(m -> m.methodName().equalsString("repeatFirstLayer"))
+                        .flatMap(m -> m.code().orElseThrow().elementStream())
+                        .anyMatch(e -> e instanceof java.lang.classfile.instruction.InvokeInstruction inv
+                            && inv.owner().asInternalName().equals(Mc264LightAccelHooks.RUNTIME)
+                            && inv.name().equalsString("readLightBytes")) == enabled,
+                        "repeatFirstLayer gate " + option);
+                } else {
+                    boolean storage = internal.equals(Mc264LightAccelHooks.CLS_LAYER_SECTION_STORAGE);
+                    String bridge = storage ? "marrow$publishVisibleSnapshot" : "marrow$addPostUpdateTask";
+                    check(model.methods().stream().anyMatch(m -> m.methodName().equalsString(bridge)) == enabled,
+                        bridge + " gate " + option);
+                    if (storage) {
+                        for (String name : List.of("queueSectionData", "getDataLayerToWrite", "setStoredLevel")) {
+                            String hook = name.equals("queueSectionData") ? "onQueueSectionData" : "ensureMutableDataLayer";
+                            check(model.methods().stream().filter(m -> m.methodName().equalsString(name))
+                                .flatMap(m -> m.code().orElseThrow().elementStream())
+                                .anyMatch(e -> e instanceof java.lang.classfile.instruction.InvokeInstruction inv
+                                    && inv.owner().asInternalName().equals(Mc264LightAccelHooks.RUNTIME)
+                                    && inv.name().equalsString(hook)) == enabled, name + " gate " + option);
+                        }
+                    }
+                }
+            }
+        } finally {
+            System.setProperties(prior);
+        }
     }
 
     private static int testRealMc264Jar() throws Exception {
@@ -271,6 +356,25 @@ public final class Mc264LightAccelHooksTest {
             ClassHierarchyResolver resolver = resolverForJars(jars);
             ClassFile verifier = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolver));
 
+            // The packet builder calls copy().getData(), and chunk saves copy both light layers
+            // before serialization. Detect upstream changes that could retain a decoded array.
+            for (String[] path : List.of(
+                    new String[] {"network/protocol/game/ClientboundLightUpdatePacketData", "prepareSectionData", "1"},
+                    new String[] {"world/level/chunk/storage/SerializableChunkData", "copyOf", "2"})) {
+                try (InputStream in = primary.getInputStream(primary.getJarEntry("net/minecraft/" + path[0] + ".class"))) {
+                    ClassModel model = verifier.parse(in.readAllBytes());
+                    List<String> calls = model.methods().stream().filter(m -> m.methodName().equalsString(path[1]))
+                        .flatMap(m -> m.code().orElseThrow().elementStream())
+                        .filter(e -> e instanceof java.lang.classfile.instruction.InvokeInstruction i
+                            && i.owner().asInternalName().equals("net/minecraft/world/level/chunk/DataLayer"))
+                        .map(e -> ((java.lang.classfile.instruction.InvokeInstruction) e).name().stringValue())
+                        .toList();
+                    check(calls.stream().filter("copy"::equals).count() == Integer.parseInt(path[2]), path[1] + " copies");
+                    check(!calls.contains("getData") || calls.indexOf("getData") == calls.indexOf("copy") + 1,
+                        path[1] + " reads the copy");
+                }
+            }
+
             for (boolean dedicatedServer : new boolean[] { false, true }) {
                 for (String internal : Mc264LightAccelHooks.targetClasses(dedicatedServer)) {
                     JarEntry entry = primary.getJarEntry(internal + ".class");
@@ -278,6 +382,11 @@ public final class Mc264LightAccelHooksTest {
                     byte[] raw;
                     try (InputStream in = primary.getInputStream(entry)) {
                         raw = in.readAllBytes();
+                    }
+                    if (internal.equals(Mc264LightAccelHooks.CLS_THREADED_LIGHT_ENGINE)
+                            || internal.equals(Mc264LightAccelHooks.CLS_LAYER_SECTION_STORAGE)
+                            || internal.equals(Mc264LightAccelHooks.CLS_SKY_SECTION_STORAGE)) {
+                        testResidencyBytecode(internal, raw, dedicatedServer, resolver);
                     }
                     byte[] patched = Mc264LightAccelHooks.patchClass(internal, raw, dedicatedServer, resolver);
                     check(patched != null && patched.length > 0, "patched " + internal);
