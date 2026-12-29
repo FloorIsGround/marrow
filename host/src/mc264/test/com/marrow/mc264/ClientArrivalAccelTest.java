@@ -1234,8 +1234,9 @@ public final class ClientArrivalAccelTest {
             RenderpearlTerrainAccel.storeNeighborReady(negBase | 5L, s1, true);
             check(RenderpearlTerrainAccel.lookupNeighborReady(negBase | 0xFFFFFL, s1) == 1, "i3961: neg col hits true");
 
-            // Direct-mapped slot collision (z + 512) misses and replaces cleanly without leaking readiness.
-            long collide = (((long) (-17 & 0x3FFFFF)) << 42) | (((long) ((-9 + 512) & 0x3FFFFF)) << 20);
+            // Direct-mapped slot collision (z + NEIGHBOR_READY_SLOTS) misses and replaces cleanly without leaking readiness.
+            long collide = (((long) (-17 & 0x3FFFFF)) << 42)
+                | (((long) ((-9 + RenderpearlTerrainAccel.NEIGHBOR_READY_SLOTS) & 0x3FFFFF)) << 20);
             check(RenderpearlTerrainAccel.neighborReadySlot(negBase)
                 == RenderpearlTerrainAccel.neighborReadySlot(collide), "i3961: collision shares slot");
             check(RenderpearlTerrainAccel.lookupNeighborReady(collide | 5L, s1) == -1, "i3961: colliding col misses");
@@ -1563,6 +1564,51 @@ public final class ClientArrivalAccelTest {
         } finally {
             RenderpearlTerrainAccel.terrainRebuildEnabled = prevRb;
         }
+
+        // Extended-RD terrain draw optimizations: HEAP_TIER_XLARGE, O(1) opaque group table,
+        // inner-box fog fast-path bound, and GroupBuilder bulk ensureSpace.
+        check(RenderpearlTerrainAccel.selectHeapSizingTier(12, 8L << 30) == RenderpearlTerrainAccel.HEAP_TIER_COMPACT,
+            "ext-rd: RD 12 selects HEAP_TIER_COMPACT");
+        check(RenderpearlTerrainAccel.selectHeapSizingTier(32, 8L << 30) == RenderpearlTerrainAccel.HEAP_TIER_LARGE,
+            "ext-rd: RD 32 selects HEAP_TIER_LARGE");
+        check(RenderpearlTerrainAccel.selectHeapSizingTier(33, 8L << 30) == RenderpearlTerrainAccel.HEAP_TIER_XLARGE,
+            "ext-rd: RD 33 selects HEAP_TIER_XLARGE");
+        check(RenderpearlTerrainAccel.selectHeapSizingTier(125, 8L << 30) == RenderpearlTerrainAccel.HEAP_TIER_XLARGE,
+            "ext-rd: RD 125 selects HEAP_TIER_XLARGE");
+        check(RenderpearlTerrainAccel.selectHeapSizingTier(64, 2L << 30) == RenderpearlTerrainAccel.HEAP_TIER_LOW_MEM,
+            "ext-rd: <=2GiB heap retains HEAP_TIER_LOW_MEM");
+        check(RenderpearlTerrainAccel.computeMappedStagingSlotBytes(32 * 1024 * 1024) == 16 * 1024 * 1024,
+            "ext-rd: 32 MiB XLARGE staging maps to 16 MiB slot");
+
+        RenderpearlTerrainAccel.DrawState dsGrp = new RenderpearlTerrainAccel.DrawState();
+        dsGrp.curFogRdEnd = 1025.0f;
+        dsGrp.curFogEnvEnd = 1025.0f;
+        dsGrp.beginRebuild();
+        check(dsGrp.curFogInnerBox > 590.0f && dsGrp.curFogInnerBox * dsGrp.curFogInnerBox * 3.0f <= 1025.0f * 1025.0f,
+            "ext-rd: curFogInnerBox stays strictly inside spherical fog end");
+        com.mojang.renderpearl.api.buffers.GpuBuffer[] bufs = new com.mojang.renderpearl.api.buffers.GpuBuffer[48];
+        RenderpearlTerrainAccel.GroupBuilder[] firstGbs = new RenderpearlTerrainAccel.GroupBuilder[48];
+        for (int i = 0; i < bufs.length; i++) {
+            bufs[i] = (com.mojang.renderpearl.api.buffers.GpuBuffer) java.lang.reflect.Proxy.newProxyInstance(
+                com.mojang.renderpearl.api.buffers.GpuBuffer.class.getClassLoader(),
+                new Class<?>[] { com.mojang.renderpearl.api.buffers.GpuBuffer.class },
+                (p, m, a) -> null);
+            firstGbs[i] = dsGrp.findOrAddOpaqueGroup(0, bufs[i]);
+        }
+        check(dsGrp.groupCounts[0] == 48 && dsGrp.opaqueGrpKeys[0].length >= 128,
+            "ext-rd: opaque group identity table grows cleanly for 48 heaps");
+        for (int i = bufs.length - 1; i >= 0; i--) {
+            check(dsGrp.findOrAddOpaqueGroup(0, bufs[i]) == firstGbs[i],
+                "ext-rd: O(1) opaque group lookup returns exact existing GroupBuilder");
+            check(dsGrp.findOrAddGroup(0, bufs[i], null, null, false) == firstGbs[i],
+                "ext-rd: findOrAddGroup delegates ib==null opaque lookups to identity table");
+        }
+        dsGrp.resetGroups();
+        check(dsGrp.groupCounts[0] == 0 && dsGrp.findOrAddOpaqueGroup(0, bufs[10]) != null && dsGrp.groupCounts[0] == 1,
+            "ext-rd: resetGroups invalidates stamped opaque table in O(1)");
+        firstGbs[0].ensureSpace(1024);
+        check(firstGbs[0].cmds.length >= 1024 * 5, "ext-rd: GroupBuilder.ensureSpace grows for bulk runs");
+        dsGrp.invalidateCache();
 
         // #3961 (full CP): Confirm SECTION_COL_MASK matches 26.4.1 SectionPos.getZeroNode bit-for-bit.
         int[][] coords = { { 0, -4, 0 }, { -1, 19, -1 }, { 12345, -64, -54321 }, { -1875000, 127, 1875000 } };
