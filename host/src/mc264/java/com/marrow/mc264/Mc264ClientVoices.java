@@ -440,6 +440,7 @@ public final class Mc264ClientVoices {
             clearSlot(slot);
             clearMovementSlot(slot);
             clearUseBlockSlot(slot);
+            Mc264ClientDig.clearSlot(slot);
             clearMusicDelaySlot(slot);
             clearMusicHoldSlot(slot);
             Mc264CreativeVariants.clearSlot(slot);
@@ -517,6 +518,8 @@ public final class Mc264ClientVoices {
                 syncClientVoiceState(ad.clientInstance(), in, inLen, out, outCap);
             case ClientMediaCodec.SYNC_OP_CANVAS_TEX_DESTROYED ->
                 Mc264HeldCanvas.handleSyncCanvasTexDestroyed(in, inLen, out, outCap);
+            case ClientMediaCodec.SYNC_OP_LOCAL_PLAYER_DIG_BLOCK ->
+                Mc264ClientDig.sync(ad, ad.clientInstance(), in, inLen, out, outCap);
             default -> -1;
         };
     }
@@ -1254,7 +1257,8 @@ public final class Mc264ClientVoices {
     }
 
     /** Evaluates all client-thread, screen, player, chunk, border, and strict vanilla reach checks. */
-    static boolean isUseBlockAllowedNow(Mc264Adapter ad, Minecraft mc, int x, int y, int z, int face, int hand) {
+    static boolean isUseBlockAllowedNow(Mc264Adapter ad, Minecraft mc, int x, int y, int z, int face, int hand,
+                                        boolean allowDestroying) {
         if (ad == null || mc == null
             || face < 0 || face > ClientMediaCodec.USE_BLOCK_MAX_FACE
             || hand < 0 || hand > ClientMediaCodec.USE_BLOCK_MAX_HAND) {
@@ -1305,7 +1309,7 @@ public final class Mc264ClientVoices {
             player.isDeadOrDying(),
             player.isRemoved(),
             player.isSpectator() || gameMode.isSpectator(),
-            gameMode.isDestroying(),
+            gameMode.isDestroying() && !allowDestroying,
             player.isHandsBusy(),
             itemEnabled,
             inWorldBounds,
@@ -1401,7 +1405,7 @@ public final class Mc264ClientVoices {
         if (hasPendingUseBlock || isUseBlockUsedThisTick()) {
             return 1;
         }
-        if (!isUseBlockAllowedNow(ad, mc, x, y, z, face, hand)) {
+        if (!isUseBlockAllowedNow(ad, mc, x, y, z, face, hand, false)) {
             return 1;
         }
         long gen = tryEnqueueUseBlock(slot, x, y, z, face, hand);
@@ -1452,7 +1456,7 @@ public final class Mc264ClientVoices {
         if (req == null) {
             return false;
         }
-        if (!isUseBlockAllowedNow(ad, mc, req.x(), req.y(), req.z(), req.face(), req.hand())) {
+        if (!isUseBlockAllowedNow(ad, mc, req.x(), req.y(), req.z(), req.face(), req.hand(), false)) {
             return false;
         }
         return executeUseBlock(mc.player, mc.gameMode, req.x(), req.y(), req.z(), req.face(), req.hand());
@@ -1951,6 +1955,7 @@ public final class Mc264ClientVoices {
             return;
         }
         beginUseBlockTick(mc.level != null);
+        Mc264ClientDig.beginTick(mc.level != null);
         Mc264FrameReadback.onClientTick(mc);
         Mc264HeldCanvas.onClientTick(mc);
         if (!PENDING_TOAST_HIDE.isEmpty() && mc.gui != null && mc.gui.toastManager() != null) {
@@ -2443,6 +2448,7 @@ public final class Mc264ClientVoices {
     static void reset() {
         resetMovementHeld();
         resetUseBlock();
+        Mc264ClientDig.reset();
         resetMusicHolds();
         clearJukeboxSongs();
         Mc264WorldOps.clearAllKeepBreakProgress();
