@@ -36,6 +36,7 @@ import net.minecraft.world.level.chunk.LevelChunk;
 /** Differential tests of the original and transformed 26.4.1 methods on either CI classpath. */
 public final class NetSyncAccelParityTest {
     private static int checks;
+    private static final String LOCAL_LIMIT = "marrow.accel.net_sync.local_max_chunks_per_tick";
 
     private NetSyncAccelParityTest() {}
 
@@ -50,6 +51,7 @@ public final class NetSyncAccelParityTest {
         try {
             System.clearProperty("marrow.accel.net_sync.forward_presend");
             System.clearProperty("marrow.accel.net_sync.forward_presend_lead");
+            System.setProperty(LOCAL_LIMIT, "256");
             System.setProperty("marrow.accel.force", "true");
             System.setProperty("marrow.accel.net_sync", "off");
             gates("", false, false, false);
@@ -61,6 +63,18 @@ public final class NetSyncAccelParityTest {
             gates("net_chunk_sender_topk", true, false, true);
             System.clearProperty("marrow.accel.force");
             System.clearProperty("marrow.accel.disable");
+            for (String value : List.of("bad", "-1", "63", "64", " 65 ", "256", "512", "999")) {
+                System.setProperty(LOCAL_LIMIT, value);
+                TestLoader loader = new TestLoader();
+                loader.limit = switch (value) {
+                    case " 65 " -> 65;
+                    case "256" -> 256;
+                    case "512", "999" -> 512;
+                    default -> 64;
+                };
+                Class.forName(LocalProbe.class.getName(), true, loader);
+            }
+            System.clearProperty(LOCAL_LIMIT);
             System.setProperty("marrow.accel.stats", "true");
             // Class initialization runs the typed tests inside the isolated Minecraft namespace.
             Class.forName(Run.class.getName(), true, new TestLoader());
@@ -86,12 +100,38 @@ public final class NetSyncAccelParityTest {
                 check(NetSyncAccelState.EXPLICIT_OFF && !NetSyncAccelState.FORCE
                     && !NetSyncAccelState.isActive(), "explicit false overrides force and Vessel");
             }
+            int limit = NetSyncAccelState.isChunkSenderEnabled() ? 256 : 64;
+            acknowledgements(limit);
+            if (limit > 64 && !NetSyncAccelState.isChunkSenderTopKEnabled()) {
+                senderCase(new long[] {0, 1, 2}, 1, new ChunkPos(0, 0), true, Mode.READY, false);
+            }
             loader.gates = List.of(NetSyncAccelState.isChunkSenderEnabled(),
                 NetSyncAccelState.isChunkSenderTopKEnabled(), NetSyncAccelState.isTrackingViewEnabled());
         }
     }
 
+    private static final class LocalProbe {
+        static {
+            int limit = ((TestLoader) LocalProbe.class.getClassLoader()).limit;
+            acknowledgements(64);
+            NetSyncAccelState.syncFromVessel(true);
+            acknowledgements(limit);
+            try {
+                PerfAccelConfig.applyConfig("vessel.net_sync_accel", "false");
+                acknowledgements(64);
+            } finally {
+                PerfAccelConfig.resetFromSystemProperties();
+            }
+            if (limit == 512 && System.getProperty(LOCAL_LIMIT).equals("512")) localWaves();
+        }
+    }
+
     public interface SenderAccess {
+        void originalAck(float desired);
+        void unacknowledgedBatches(int count);
+        int unacknowledgedBatches();
+        int maxUnacknowledgedBatches();
+        float desiredChunksPerTick();
         void quota(float value);
         List<LevelChunk> collect(ChunkMap map, ChunkPos center);
         List<LevelChunk> originalCollect(ChunkMap map, ChunkPos center);
@@ -104,6 +144,7 @@ public final class NetSyncAccelParityTest {
      */
     public static final class TestLoader extends ClassLoader {
         public List<Boolean> gates;
+        public int limit;
         private static final String MAP = "net/minecraft/server/level/ChunkMap";
         private static final String STORAGE = "net/minecraft/world/level/chunk/storage/SimpleRegionStorage";
         private static final String ACCESS = "net/minecraft/world/level/chunk/ChunkAccess";
@@ -203,6 +244,18 @@ public final class NetSyncAccelParityTest {
                     cb.withInterfaceSymbols(interfaces);
                     cb.withMethod("originalCollect", method.methodTypeSymbol(),
                         ClassFile.ACC_PUBLIC, mb -> mb.transformCode(method.code().orElseThrow(), CodeTransform.ACCEPT_ALL));
+                    MethodModel ack = original.methods().stream()
+                        .filter(m -> m.methodName().equalsString("onChunkBatchReceivedByClient")).findFirst().orElseThrow();
+                    cb.withMethod("originalAck", ack.methodTypeSymbol(), ClassFile.ACC_PUBLIC,
+                        mb -> mb.transformCode(ack.code().orElseThrow(), CodeTransform.ACCEPT_ALL));
+                    cb.withMethodBody("unacknowledgedBatches", MethodTypeDesc.ofDescriptor("(I)V"), ClassFile.ACC_PUBLIC,
+                        c -> c.aload(0).iload(1).putfield(self, "unacknowledgedBatches", ConstantDescs.CD_int).return_());
+                    for (String field : List.of("unacknowledgedBatches", "maxUnacknowledgedBatches")) {
+                        cb.withMethodBody(field, MethodTypeDesc.ofDescriptor("()I"), ClassFile.ACC_PUBLIC,
+                            c -> c.aload(0).getfield(self, field, ConstantDescs.CD_int).ireturn());
+                    }
+                    cb.withMethodBody("desiredChunksPerTick", MethodTypeDesc.ofDescriptor("()F"), ClassFile.ACC_PUBLIC,
+                        c -> c.aload(0).getfield(self, "desiredChunksPerTick", ConstantDescs.CD_float).freturn());
                     cb.withMethodBody("quota", MethodTypeDesc.ofDescriptor("(F)V"), ClassFile.ACC_PUBLIC,
                         c -> c.aload(0).fload(1).putfield(self, "batchQuota", ConstantDescs.CD_float).return_());
                     cb.withMethodBody("collect", method.methodTypeSymbol(), ClassFile.ACC_PUBLIC,
@@ -249,15 +302,18 @@ public final class NetSyncAccelParityTest {
             }
             NetSyncAccelState.syncFromVessel(true);
             check(NetSyncAccelState.isActive(), "enabled");
+            acknowledgements(64);
             senders();
             tracking();
             forwardPresend();
             check(NetSyncAccelState.senderK1Hits.sum() > 1 && NetSyncAccelState.senderTopKHits.sum() > 0
-                && NetSyncAccelState.senderFallbacks.sum() > 0, "live sender paths");
+                && NetSyncAccelState.senderLocalHits.sum() > 0 && NetSyncAccelState.senderFallbacks.sum() > 0,
+                "live sender paths");
             check(NetSyncAccelState.trackingViewFastHits.sum() > 0 && NetSyncAccelState.trackingViewEqualsHits.sum() > 0
                 && NetSyncAccelState.trackingViewFallbacks.sum() > 0, "live tracking paths");
             NetSyncAccelState.resetStats();
-            check(NetSyncAccelState.senderK1Hits.sum() == 0 && NetSyncAccelState.trackingViewFastHits.sum() == 0,
+            check(NetSyncAccelState.senderLocalHits.sum() == 0 && NetSyncAccelState.senderK1Hits.sum() == 0
+                && NetSyncAccelState.trackingViewFastHits.sum() == 0,
                 "reset counters");
             System.out.println("[NetSyncAccelParityTest] PASS (" + checks + " checks, 3 live transforms)");
         }
@@ -343,7 +399,8 @@ public final class NetSyncAccelParityTest {
         PlayerChunkSender a = sender(quota, memory, input), b = sender(quota, memory, input);
         LongOpenHashSet before = pending(a).clone();
         boolean fast = !memory && k > 0 && k <= 64 && before.size() > k && center != null && !nullMap;
-        if (!fast) {
+        boolean scan = (memory || before.size() <= k) && center != null && !nullMap;
+        if (!fast && !scan) {
             check(NetSyncAccelRuntime.onCollectChunksToSend(b, nullMap ? null : new Lookup(key -> {
                 throw new AssertionError("lookup during fallback");
             }), center) == null, "sender fallback");
@@ -353,7 +410,15 @@ public final class NetSyncAccelParityTest {
         check(vanilla.error == patched.error, "resolution failure");
         check(vanilla.calls.equals(patched.calls), "lookup order");
         check(vanilla.nested.equals(patched.nested), "nested lookup order");
-        check(vanilla.reads.equals(patched.reads), "getPos and removal order");
+        if (!scan || vanilla.error != null) {
+            check(vanilla.reads.equals(patched.reads), "getPos and removal order");
+        } else {
+            // The primitive sort reads each position once instead of once per comparison.
+            int n = patched.result.size();
+            check(patched.reads.size() == (n > 1 ? 2 * n : n), "cached distances");
+            check(patched.reads.subList(patched.reads.size() - n, patched.reads.size())
+                .equals(vanilla.reads.subList(vanilla.reads.size() - n, vanilla.reads.size())), "removal order");
+        }
         check(Arrays.equals(pending(a).toLongArray(), pending(b).toLongArray()), "pending iterator order");
         check(Arrays.equals(pending(a).longStream().toArray(), pending(b).longStream().toArray()),
             "pending stream order");
@@ -374,6 +439,68 @@ public final class NetSyncAccelParityTest {
         }
         check(vanilla.keys().equals(patched.keys()), "chunk order");
         check(failure(() -> patched.result.add(null)) == UnsupportedOperationException.class, "immutable result");
+    }
+
+    private static void acknowledgements(int limit) {
+        check(NetSyncAccelState.localMaxChunksPerTick() == limit, "local limit " + limit);
+        for (boolean local : new boolean[] {false, true}) {
+            for (int batches : new int[] {0, 1, 2, 10}) {
+                for (float desired : new float[] {Float.NaN, Float.NEGATIVE_INFINITY, -1, 0, 0.01f, 2.75f,
+                    64, 64.5f, 256, 511.75f, 512, Float.POSITIVE_INFINITY}) {
+                    PlayerChunkSender a = sender(-3.5f, local, new long[0]), b = sender(-3.5f, local, new long[0]);
+                    SenderAccess vanilla = (SenderAccess) a, patched = (SenderAccess) b;
+                    vanilla.unacknowledgedBatches(batches);
+                    patched.unacknowledgedBatches(batches);
+                    vanilla.originalAck(desired);
+                    b.onChunkBatchReceivedByClient(desired);
+                    float expected = local && desired > 64 ? Math.min(desired, limit) : vanilla.desiredChunksPerTick();
+                    check(patched.desiredChunksPerTick() == expected, "feedback clamp");
+                    check(patched.unacknowledgedBatches() == vanilla.unacknowledgedBatches()
+                        && patched.maxUnacknowledgedBatches() == vanilla.maxUnacknowledgedBatches()
+                        && ((PlayerChunkSenderBridge) a).marrow$batchQuota()
+                            == ((PlayerChunkSenderBridge) b).marrow$batchQuota(), "ack state");
+                }
+            }
+        }
+    }
+
+    private static void localWaves() {
+        ChunkPos center = new ChunkPos(0, 0);
+        long[] input = new long[2048];
+        for (int i = 0; i < input.length; i++) input[i] = ChunkPos.pack(i % 64 - 32, i / 64 - 16);
+        for (int k = 1; k <= 512; k++) {
+            PlayerChunkSender local = sender(k + 0.5f, true, input);
+            // The vanilla remote branch is the oracle for bounded local selection, including ties.
+            var expected = new Resolution(sender(k, false, input), center, true, Mode.READY, false);
+            var wave = new Resolution(local, center, false, Mode.READY, false);
+            check(wave.calls.equals(expected.calls) && wave.keys().equals(expected.keys()), "bounded wave " + k);
+            check(pending(local).size() == input.length - k, "wave removal " + k);
+        }
+        for (int k : new int[] {1, 32, 256, 512}) {
+            PlayerChunkSender local = sender(k, true, input);
+            LongOpenHashSet before = pending(local).clone();
+            var missing = new Resolution(local, center, false, Mode.NONE, false);
+            check(missing.result.isEmpty() && missing.calls.size() == k + input.length
+                && before.equals(pending(local)), "all missing");
+            Set<Long> blocked = new HashSet<>(missing.calls.subList(0, k));
+            var ready = ((SenderAccess) local).collect(new Lookup(key -> blocked.contains(key) ? null
+                : new LevelChunk(null, ChunkPos.unpack(key))), center);
+            List<Long> nearestReady = before.longStream().filter(key -> !blocked.contains(key)).boxed()
+                .sorted(Comparator.comparingInt(key -> center.distanceSquared(key.longValue()))).limit(k).toList();
+            check(ready.stream().map(c -> c.getPos().pack()).toList().equals(nearestReady)
+                && pending(local).containsAll(blocked), "progress beyond blocked keys");
+            check(failure(ready::clear) == UnsupportedOperationException.class, "immutable wave");
+            var nested = new Resolution(sender(k, true, input), center, false, Mode.REENTER, false);
+            check(nested.calls.equals(missing.calls.subList(0, k)) && nested.nested.size() == input.length + k,
+                "reentrant selection");
+            if (k > 1) {
+                PlayerChunkSender failed = sender(k, true, input);
+                var thrown = new Resolution(failed, center, false, Mode.THROW, false);
+                check(thrown.error == IllegalStateException.class && before.equals(pending(failed)), "wave exception");
+                var partial = new Resolution(failed, center, false, Mode.FIRST_MISSING, false);
+                check(partial.result.size() == k - 1 && partial.calls.size() == k, "partially ready wave");
+            }
+        }
     }
 
     private static void senderLists(ChunkPos center) {
@@ -399,13 +526,13 @@ public final class NetSyncAccelParityTest {
         var min = new NetSyncAccelRuntime.Min1Selector();
         var top = new NetSyncAccelRuntime.TopKScratch();
         var input = new LongOpenHashSet(new long[] {5, 4, 3, 2, 1});
-        check(min.select(input, center) && top.select(input, center, 3).length == 3, "prime selectors");
+        check(min.select(input, center) && top.select(input, center, 3) == 3, "prime selectors");
         input.clear();
         check(!min.select(input, center), "no stale minimum");
-        check(top.select(input, center, 3).length == 0, "empty top k");
+        check(top.select(input, center, 3) == 0, "empty top k");
         input.add(8L);
         input.add(6L);
-        check(Arrays.equals(top.select(input, center, 3), new long[] {6, 8}), "only visited keys");
+        check(top.select(input, center, 3) == 2 && top.key(0) == 6 && top.key(1) == 8, "only visited keys");
     }
 
     private static void senders() {
@@ -452,6 +579,12 @@ public final class NetSyncAccelParityTest {
             senderCase(small, k, origin, false, Mode.READY, false);
             senderCase(small, k, origin, true, Mode.READY, false);
         }
+        for (Mode mode : Mode.values()) {
+            senderCase(rings, 3, origin, true, mode, false);
+            senderCase(small, 8, origin, false, mode, false);
+        }
+        senderCase(overflow, 512, origin, true, Mode.READY, false);
+        senderCase(random.longs(49_500).toArray(), 1, origin, true, Mode.READY, false);
         senderCase(rings, 65, origin, false, Mode.READY, false);
         senderCase(small, 2, null, false, Mode.READY, false);
         senderCase(small, 2, origin, false, Mode.READY, true);

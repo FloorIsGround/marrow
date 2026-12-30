@@ -220,6 +220,7 @@ public final class HostCoreIntegrationTest {
         props.setProperty("marrow.accel.net_sync", "true");
         props.setProperty("marrow.accel.net_sync.forward_presend", "true");
         props.setProperty("marrow.accel.net_sync.forward_presend_lead", "2");
+        props.setProperty("marrow.accel.net_sync.local_max_chunks_per_tick", "256");
         props.setProperty("marrow.accel.sim_blocks", "true");
         props.setProperty("marrow.accel.ticks", "true");
         props.setProperty("marrow.accel.physics", "true");
@@ -295,6 +296,8 @@ public final class HostCoreIntegrationTest {
             "marrow.accel.net_sync.forward_presend_lead stays host-only");
         check(!errText.contains("marrow.accel.net_sync.forward_presend_lead"),
             "marrow.accel.net_sync.forward_presend_lead does not warn IGNORED_PROPERTY");
+        check(!backend.configs.containsKey("accel.net_sync.local_max_chunks_per_tick"),
+            "marrow.accel.net_sync.local_max_chunks_per_tick stays host-only");
         check(!backend.configs.containsKey("accel.sim_blocks"), "marrow.accel.sim_blocks stays host-only");
         check(!errText.contains("marrow.accel.sim_blocks"), "marrow.accel.sim_blocks does not warn IGNORED_PROPERTY");
         check(!backend.configs.containsKey("accel.ticks"), "marrow.accel.ticks stays host-only");

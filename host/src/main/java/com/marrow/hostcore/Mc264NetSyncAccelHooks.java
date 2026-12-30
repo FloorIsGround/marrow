@@ -18,6 +18,7 @@ import java.lang.classfile.Interfaces;
 import java.lang.classfile.Label;
 import java.lang.classfile.MethodModel;
 import java.lang.classfile.MethodTransform;
+import java.lang.classfile.Opcode;
 import java.lang.classfile.constantpool.ClassEntry;
 import java.lang.classfile.constantpool.ConstantDynamicEntry;
 import java.lang.classfile.constantpool.ConstantValueEntry;
@@ -91,6 +92,8 @@ public final class Mc264NetSyncAccelHooks {
                           Map<String, String> fields) {}
 
     // SHA-256 over the symbolic instruction and exception streams in Minecraft 26.4.1.
+    private static final String ACK = "onChunkBatchReceivedByClient";
+    private static final String ACK_DIGEST = "b7bfde4e26158515af4df4b779944402675301340d62f8b1b359c93807fc62ce";
     private static final Map<String, Target> TARGETS = Map.of(
         CLS_CHUNK_MAP, new Target("updateChunkTracking", "(" + PLAYER + ")V", ClassFile.ACC_PRIVATE,
             "2cd2ca255fb341f274ef41e19fe5bb8fa26001f84af543aa8e935ce3cfef5858",
@@ -134,7 +137,9 @@ public final class Mc264NetSyncAccelHooks {
             }
         }
         boolean map = name.equals(CLS_CHUNK_MAP);
+        boolean sender = name.equals(CLS_PLAYER_CHUNK_SENDER);
         boolean distance = false, apply = false;
+        MethodModel ack = null;
         MethodModel method = null;
         for (MethodModel m : model.methods()) {
             String n = m.methodName().stringValue();
@@ -146,17 +151,24 @@ public final class Mc264NetSyncAccelHooks {
                 }
             }
             if (n.startsWith("marrow$") && target.fields.containsKey(n.substring("marrow$".length()))) return null;
+            if (sender && n.equals(ACK) && m.methodType().equalsString("(F)V")) {
+                if (ack != null || m.flags().flagsMask() != ClassFile.ACC_PUBLIC || !matches(m, ACK_DIGEST)) return null;
+                ack = m;
+            }
             if (n.equals(target.name) && m.methodType().equalsString(target.descriptor)) {
-                if (method != null || m.flags().flagsMask() != target.flags || !matches(m, target)) return null;
+                if (method != null || m.flags().flagsMask() != target.flags || !matches(m, target.digest)) return null;
                 method = m;
             }
         }
-        if (method == null || (map && !(distance && apply))) return null;
-        MethodModel matched = method;
+        if (method == null || (sender && ack == null) || (map && !(distance && apply))) return null;
+        MethodModel matched = method, acknowledgement = ack;
         return cf.transformClass(model, new ClassTransform() {
             @Override public void accept(ClassBuilder cb, ClassElement element) {
                 if (element == matched) {
                     cb.transformMethod(matched, MethodTransform.transformingCode(new Head(name)));
+                } else if (element == acknowledgement) {
+                    cb.transformMethod(acknowledgement, MethodTransform.transformingCode(
+                        Mc264NetSyncAccelHooks::replaceLocalLimit));
                 } else if (!(element instanceof Interfaces) || target.bridge == null) {
                     cb.with(element);
                 }
@@ -192,8 +204,21 @@ public final class Mc264NetSyncAccelHooks {
         });
     }
 
-    private static boolean matches(MethodModel method, Target target) {
-        return method.code().map(code -> target.digest.equals(fingerprint(code))).orElse(false);
+    // The verified acknowledgement contains one 64.0f literal, the upper operand of Math.clamp.
+    private static void replaceLocalLimit(CodeBuilder code, CodeElement element) {
+        if (element instanceof ConstantInstruction c && Float.valueOf(64.0f).equals(c.constantValue())) {
+            code.aload(0).getfield(ClassDesc.ofInternalName(CLS_PLAYER_CHUNK_SENDER), "memoryConnection",
+                ConstantDescs.CD_boolean).ifThenElse(
+                    local -> local.invokestatic(ClassDesc.of("com.marrow.mc264.NetSyncAccelState"),
+                        "localMaxChunksPerTick", MethodTypeDesc.of(ConstantDescs.CD_float)),
+                    remote -> remote.with(element));
+        } else {
+            code.with(element);
+        }
+    }
+
+    private static boolean matches(MethodModel method, String digest) {
+        return method.code().map(code -> digest.equals(fingerprint(code))).orElse(false);
     }
 
     // Length-prefixed strings and fixed-width integers keep operand boundaries unambiguous.
@@ -210,7 +235,8 @@ public final class Mc264NetSyncAccelHooks {
             }
             out.writeInt(instructions.size());
             for (Instruction i : instructions) {
-                out.writeUTF(i.opcode().name());
+                // A pool rebuild can move a constant across the one-byte index boundary.
+                out.writeUTF((i.opcode() == Opcode.LDC ? Opcode.LDC_W : i.opcode()).name());
                 switch (i) {
                     case LoadInstruction load -> out.writeInt(load.slot());
                     case StoreInstruction store -> out.writeInt(store.slot());
