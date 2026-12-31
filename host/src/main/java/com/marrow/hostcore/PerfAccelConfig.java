@@ -2,14 +2,19 @@ package com.marrow.hostcore;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.HashMap;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -69,6 +74,8 @@ public final class PerfAccelConfig {
     private static final int CLOT_MAX_MODS_SCAN = 4096;
     private static final int CLOT_MAX_MOD_ID_BYTES = 64;
     private static final int CLOT_MOD_ID_WINDOW_BYTES = 64 * 1024;
+    private static final int VESSEL_BCFG_MAX_BYTES = 64 * 1024;
+    private static final int VESSEL_BCFG_MAX_ENTRIES = 256;
     private static final int SECT_DATA_ARENA = 9;
     private static final byte[] CLOT_MAGIC = { 'C', 'L', 'O', 'T', 'I', 'M', 'G', '1' };
     private static final byte[] ID_VESSEL = "vessel".getBytes(StandardCharsets.US_ASCII);
@@ -105,12 +112,24 @@ public final class PerfAccelConfig {
         "feature_accel.enabled",
         "vessel.net_sync_accel",
         "net_sync_accel.enabled",
+        "vessel.max_render_distance",
+        "vessel.compress_dormant",
+        "vessel.cold_spill",
+        "vessel.light_residency",
+        "vessel.local_max_chunks_per_tick",
     };
 
+    private static final ConcurrentHashMap<String, String> PREMAIN_BCFG_VALUES = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, String> PREMAIN_JVM_VALUES = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, String> VALUES = new ConcurrentHashMap<>();
     private static volatile long disabledVesselMask;
     private static volatile boolean vesselMasterOrParityDisabled;
     private static volatile int disabledVesselHostAccelsMask;
+    private static volatile String frozenVesselMaxRenderDistance;
+    private static volatile boolean frozenVesselCompressDormant;
+    private static volatile boolean frozenVesselColdSpill;
+    private static volatile String frozenVesselLightResidency = "off";
+    private static volatile int frozenVesselLocalMaxChunksPerTick = 64;
 
     static {
         resetFromSystemProperties();
@@ -181,9 +200,293 @@ public final class PerfAccelConfig {
     }
 
     private static void recompute() {
-        disabledVesselMask = computeDisabledMask(VALUES);
-        vesselMasterOrParityDisabled = computeMasterOrParityDisabled(VALUES);
-        disabledVesselHostAccelsMask = computeDisabledHostAccelsMask(VALUES);
+        Map<String, String> effective;
+        if (PREMAIN_BCFG_VALUES.isEmpty()) {
+            effective = VALUES;
+        } else if (VALUES.isEmpty()) {
+            effective = PREMAIN_BCFG_VALUES;
+        } else {
+            HashMap<String, String> merged = new HashMap<>(PREMAIN_BCFG_VALUES);
+            merged.putAll(VALUES);
+            effective = merged;
+        }
+        disabledVesselMask = computeDisabledMask(effective);
+        vesselMasterOrParityDisabled = computeMasterOrParityDisabled(effective);
+        disabledVesselHostAccelsMask = computeDisabledHostAccelsMask(effective);
+    }
+
+    private static void snapshotPremainStartupKnobs() {
+        Map<String, String> startup;
+        if (PREMAIN_BCFG_VALUES.isEmpty()) {
+            startup = PREMAIN_JVM_VALUES;
+        } else if (PREMAIN_JVM_VALUES.isEmpty()) {
+            startup = PREMAIN_BCFG_VALUES;
+        } else {
+            HashMap<String, String> merged = new HashMap<>(PREMAIN_BCFG_VALUES);
+            merged.putAll(PREMAIN_JVM_VALUES);
+            startup = merged;
+        }
+        boolean masterOff = computeMasterOrParityDisabled(startup);
+        int disabledAccels = computeDisabledHostAccelsMask(startup);
+
+        frozenVesselMaxRenderDistance = masterOff ? null : startup.get("vessel.max_render_distance");
+        boolean wgDisabled = (disabledAccels & HOST_ACCEL_WORLDGEN) != 0;
+        frozenVesselCompressDormant = !wgDisabled
+            && Boolean.TRUE.equals(parseOptBool(startup.get("vessel.compress_dormant")));
+        frozenVesselColdSpill = !wgDisabled
+            && Boolean.TRUE.equals(parseOptBool(startup.get("vessel.cold_spill")));
+        boolean lightDisabled = (disabledAccels & HOST_ACCEL_LIGHT) != 0;
+        frozenVesselLightResidency = lightDisabled
+            ? "off"
+            : canonicalLightResidency(startup.get("vessel.light_residency"));
+        boolean netSyncDisabled = (disabledAccels & HOST_ACCEL_NET_SYNC) != 0;
+        frozenVesselLocalMaxChunksPerTick = netSyncDisabled
+            ? 64
+            : parseLocalMaxChunksPerTick(startup.get("vessel.local_max_chunks_per_tick"));
+    }
+
+    /**
+     * Reads {@code <gameDir>/config/vessel.bcfg} once during agent premain (only when a locally
+     * installed {@code vessel} {@code .clot} is present), seeds tracked keys underneath explicit
+     * {@code -Dmarrow.*} JVM properties, and freezes the five restart-only startup knobs so
+     * subsequent runtime {@link #applyConfig} updates cannot split-brain lazy class patching.
+     * Missing, symlinked, malformed UTF-8, or oversized ({@code > 64 KiB}) files fail silently
+     * without blocking startup.
+     *
+     * @return number of tracked Vessel config entries loaded from {@code vessel.bcfg}
+     */
+    public static int loadVesselPremainConfig(Path gameDir) {
+        PREMAIN_BCFG_VALUES.clear();
+        if (gameDir == null) {
+            recompute();
+            snapshotPremainStartupKnobs();
+            return 0;
+        }
+        Path configDir = gameDir.resolve("config").normalize();
+        if (!Files.isDirectory(configDir, LinkOption.NOFOLLOW_LINKS)) {
+            recompute();
+            snapshotPremainStartupKnobs();
+            return 0;
+        }
+        Path file = configDir.resolve("vessel.bcfg").normalize();
+        if (file.getParent() == null || !file.getParent().equals(configDir)
+            || !Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
+            recompute();
+            snapshotPremainStartupKnobs();
+            return 0;
+        }
+        int loaded = 0;
+        try (InputStream in = Files.newInputStream(file, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
+            byte[] bytes = in.readNBytes(VESSEL_BCFG_MAX_BYTES + 1);
+            if (bytes.length > 0 && bytes.length <= VESSEL_BCFG_MAX_BYTES) {
+                String text = StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(bytes))
+                    .toString();
+                Map<String, String> parsed = parseVesselBcfg(text);
+                for (Map.Entry<String, String> entry : parsed.entrySet()) {
+                    String val = entry.getValue();
+                    if (val != null && !val.isEmpty()) {
+                        PREMAIN_BCFG_VALUES.put(entry.getKey(), val);
+                        loaded++;
+                    }
+                }
+            }
+        } catch (IOException | SecurityException ignored) {
+            PREMAIN_BCFG_VALUES.clear();
+            loaded = 0;
+        }
+        recompute();
+        snapshotPremainStartupKnobs();
+        return loaded;
+    }
+
+    /**
+     * Parses tracked Vessel entries from {@code .bcfg} text, accepting both bare subkeys
+     * (for example {@code max_render_distance = 64}) and {@code vessel.}-prefixed keys.
+     */
+    static Map<String, String> parseVesselBcfg(String src) {
+        if (src == null || src.isEmpty()) {
+            return Map.of();
+        }
+        int start = src.charAt(0) == '\uFEFF' ? 1 : 0;
+        HashMap<String, String> out = new HashMap<>();
+        String section = "";
+        int len = src.length();
+        int pos = start;
+        int seenEntries = 0;
+        while (pos < len) {
+            int nl = src.indexOf('\n', pos);
+            int end = nl >= 0 ? nl : len;
+            String line = src.substring(pos, end).trim();
+            pos = nl >= 0 ? nl + 1 : len;
+            if (line.isEmpty() || line.startsWith("#") || line.startsWith("//") || line.startsWith(";")) {
+                continue;
+            }
+            if (line.charAt(0) == '[' && line.charAt(line.length() - 1) == ']') {
+                section = line.substring(1, line.length() - 1).trim();
+                continue;
+            }
+            int eq = line.indexOf('=');
+            int colon = line.indexOf(':');
+            int sep = (eq >= 0 && colon >= 0) ? Math.min(eq, colon) : Math.max(eq, colon);
+            if (sep <= 0) {
+                continue;
+            }
+            String k = line.substring(0, sep).trim();
+            if (k.isEmpty()) {
+                continue;
+            }
+            String fullKey = section.isEmpty() ? k : section + "." + k;
+            String normalizedKey = normalizeVesselBcfgKey(fullKey);
+            if (normalizedKey == null) {
+                continue;
+            }
+            if (!out.containsKey(normalizedKey) && seenEntries >= VESSEL_BCFG_MAX_ENTRIES) {
+                continue;
+            }
+            String val = decodeBcfgValue(line.substring(sep + 1).trim()).trim();
+            if (!out.containsKey(normalizedKey)) {
+                seenEntries++;
+            }
+            if (val.isEmpty()) {
+                out.remove(normalizedKey);
+            } else {
+                out.put(normalizedKey, val);
+            }
+        }
+        return out.isEmpty() ? Map.of() : out;
+    }
+
+    private static String normalizeVesselBcfgKey(String rawKey) {
+        if (rawKey == null || rawKey.isEmpty()) {
+            return null;
+        }
+        if (isTrackedKey(rawKey)) {
+            return rawKey;
+        }
+        if (!rawKey.startsWith("vessel.")) {
+            String prefixed = "vessel." + rawKey;
+            if (isTrackedKey(prefixed)) {
+                return prefixed;
+            }
+        }
+        return null;
+    }
+
+    private static String decodeBcfgValue(String raw) {
+        if (raw.length() >= 2 && raw.charAt(0) == '"') {
+            StringBuilder sb = new StringBuilder(raw.length());
+            boolean escaped = false;
+            for (int i = 1; i < raw.length(); i++) {
+                char c = raw.charAt(i);
+                if (escaped) {
+                    switch (c) {
+                        case 'n' -> sb.append('\n');
+                        case 'r' -> sb.append('\r');
+                        case 't' -> sb.append('\t');
+                        case '"' -> sb.append('"');
+                        case '\\' -> sb.append('\\');
+                        default -> sb.append(c);
+                    }
+                    escaped = false;
+                } else if (c == '\\') {
+                    escaped = true;
+                } else if (c == '"') {
+                    return sb.toString();
+                } else {
+                    sb.append(c);
+                }
+            }
+            return sb.toString();
+        }
+        return raw;
+    }
+
+    /**
+     * Returns the premain-frozen Vessel-configured {@code max_render_distance} value when Vessel
+     * was not disabled at startup by {@code vessel.enabled=false} or
+     * {@code vessel.profile=off|vanilla_parity}, or {@code null} when unset or bypassed.
+     */
+    public static String vesselMaxRenderDistanceRaw() {
+        return frozenVesselMaxRenderDistance;
+    }
+
+    /**
+     * Resolves dormant chunk compression opt-in with precedence
+     * {@code -Dmarrow.accel.worldgen.compress_dormant > premain vessel.bcfg > false}.
+     */
+    public static boolean resolveWorldgenCompressDormant() {
+        String raw = System.getProperty("marrow.accel.worldgen.compress_dormant");
+        if (raw != null && !raw.trim().isEmpty()) {
+            return Boolean.parseBoolean(raw.trim());
+        }
+        return frozenVesselCompressDormant;
+    }
+
+    /**
+     * Resolves Ring 2 cold-chunk NVMe spill opt-in with precedence
+     * {@code -Dmarrow.accel.worldgen.cold_spill > premain vessel.bcfg > false}.
+     */
+    public static boolean resolveWorldgenColdSpill() {
+        String raw = System.getProperty("marrow.accel.worldgen.cold_spill");
+        if (raw != null && !raw.trim().isEmpty()) {
+            return Boolean.parseBoolean(raw.trim());
+        }
+        return frozenVesselColdSpill;
+    }
+
+    /**
+     * Resolves light residency mode ({@code off}, {@code uniform}, {@code ram}, {@code mmap}, or
+     * {@code mmap_col}) with precedence {@code -Dmarrow.accel.light.residency > premain vessel.bcfg > off}.
+     */
+    public static String resolveLightResidency() {
+        String raw = System.getProperty("marrow.accel.light.residency");
+        if (raw != null && !raw.trim().isEmpty()) {
+            return canonicalLightResidency(raw);
+        }
+        return frozenVesselLightResidency;
+    }
+
+    private static String canonicalLightResidency(String raw) {
+        if (raw == null) {
+            return "off";
+        }
+        return switch (raw.trim().toLowerCase(Locale.ROOT)) {
+            case "uniform" -> "uniform";
+            case "ram" -> "ram";
+            case "mmap" -> "mmap";
+            case "mmap_col" -> "mmap_col";
+            default -> "off";
+        };
+    }
+
+    /**
+     * Resolves integrated-server local chunk-send burst cap ({@code 64..512}) with precedence
+     * {@code -Dmarrow.accel.net_sync.local_max_chunks_per_tick > premain vessel.bcfg > 64}.
+     */
+    public static int resolveNetSyncLocalMaxChunksPerTick() {
+        String raw = System.getProperty("marrow.accel.net_sync.local_max_chunks_per_tick");
+        if (raw != null && !raw.trim().isEmpty()) {
+            return parseLocalMaxChunksPerTick(raw);
+        }
+        return frozenVesselLocalMaxChunksPerTick;
+    }
+
+    private static int parseLocalMaxChunksPerTick(String raw) {
+        if (raw == null) {
+            return 64;
+        }
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) {
+            return 64;
+        }
+        try {
+            return Math.clamp(Integer.parseInt(trimmed), 64, 512);
+        } catch (NumberFormatException ignored) {
+            return 64;
+        }
     }
 
     /**
@@ -230,9 +533,22 @@ public final class PerfAccelConfig {
 
     /** Clears tracked overrides and reloads {@code marrow.*} entries from {@link System#getProperties()}. */
     public static void resetFromSystemProperties() {
+        PREMAIN_BCFG_VALUES.clear();
+        PREMAIN_JVM_VALUES.clear();
         VALUES.clear();
-        applyProperties(System.getProperties());
+        Properties sys = System.getProperties();
+        for (String key : TRACKED_KEYS) {
+            String val = sys.getProperty("marrow." + key);
+            if (val != null) {
+                String trimmed = val.trim();
+                if (!trimmed.isEmpty()) {
+                    PREMAIN_JVM_VALUES.put(key, trimmed);
+                    VALUES.put(key, trimmed);
+                }
+            }
+        }
         recompute();
+        snapshotPremainStartupKnobs();
     }
 
     /** Seeds tracked overrides from {@code marrow.<key>} entries in {@code props}. */
@@ -385,6 +701,56 @@ public final class PerfAccelConfig {
             case "c2me" -> HOST_ACCEL_WORLDGEN | HOST_ACCEL_FEATURES;
             default -> 0;
         };
+    }
+
+    /**
+     * Returns {@code true} when {@code path}'s {@code SECT_MOD_TABLE} contains the umbrella
+     * {@code "vessel"} mod ID (excluding standalone {@code c2me} or {@code perf-sim} packs).
+     * Callers must pass only locally installed (never server-pushed) {@code .clot} paths.
+     */
+    public static boolean scanHasVesselUmbrella(Path path) {
+        if (path == null || !Files.isRegularFile(path)) {
+            return false;
+        }
+        try (FileChannel ch = FileChannel.open(path, StandardOpenOption.READ)) {
+            long fileSize = ch.size();
+            if (fileSize < CLOT_HEADER_AND_DIR_BYTES) {
+                return false;
+            }
+            ByteBuffer hdr = ByteBuffer.allocate(CLOT_HEADER_AND_DIR_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+            if (!readFully(ch, 0L, hdr)) {
+                return false;
+            }
+            hdr.flip();
+            long limit = validateHeader(hdr, fileSize);
+            if (limit < 0L) {
+                return false;
+            }
+            ByteBuffer mods = readModTable(ch, hdr, limit);
+            if (mods == null) {
+                return false;
+            }
+            ArenaWindow arena = openArenaWindow(ch, hdr, limit);
+            if (arena == null) {
+                return false;
+            }
+            int count = mods.remaining() / CLOT_MOD_ENTRY_BYTES;
+            for (int i = 0; i < count; i++) {
+                int base = i * CLOT_MOD_ENTRY_BYTES;
+                int idLen = mods.getShort(base + 4) & 0xFFFF;
+                if (idLen != ID_VESSEL.length) {
+                    continue;
+                }
+                long idOff = Integer.toUnsignedLong(mods.getInt(base));
+                int pos = arena.ensure(idOff, idLen);
+                if (pos >= 0 && matchesAscii(arena.buf, pos, ID_VESSEL)) {
+                    return true;
+                }
+            }
+            return false;
+        } catch (IOException | RuntimeException e) {
+            return false;
+        }
     }
 
     /**

@@ -4054,8 +4054,7 @@ public final class HostCoreRuntime {
             if (rawMaxSec != null) {
                 applyChunkMirrorMaxSectionsProperty(rawMaxSec);
             } else if (!chunkMirrorMaxSectionsExplicit) {
-                int parsedRd = Mc264RenderDistanceHooks.parseMaxRenderDistance(
-                    System.getProperty(Mc264RenderDistanceHooks.PROP_MAX_RENDER_DISTANCE), null);
+                int parsedRd = Mc264RenderDistanceHooks.configuredMaxRenderDistance();
                 int scaled = ChunkIngestQueue.defaultMaxMirrorSections(dedicatedServer, parsedRd);
                 if (scaled != this.chunkMirrorMaxSections) {
                     this.chunkMirrorMaxSections = scaled;
@@ -19585,6 +19584,51 @@ public final class HostCoreRuntime {
         }
         cachedNonVesselPerfMask = out;
         return out;
+    }
+
+    /**
+     * Loads persisted {@code <gameDir>/config/vessel.bcfg} overrides during agent premain only
+     * when a locally installed umbrella {@code vessel} {@code .clot} is present in
+     * {@link #localBaselineClots()}. Bare Marrow, standalone {@code c2me}/{@code perf-sim} packs
+     * without {@code vessel}, and server-pushed packsync {@code .clot}s never trigger premain
+     * {@code vessel.bcfg} loading. Also rescales {@link #chunkMirrorMaxSections()} when
+     * {@code vessel.max_render_distance} raises the ceiling and
+     * {@code -Dmarrow.chunk_mirror.max_sections} was not explicitly configured.
+     */
+    public synchronized int loadPremainVesselConfig() {
+        if (!hasLocalVesselUmbrella()) {
+            return 0;
+        }
+        int loaded = PerfAccelConfig.loadVesselPremainConfig(gameDir);
+        if (loaded > 0) {
+            if (!chunkMirrorMaxSectionsExplicit) {
+                int parsedRd = Mc264RenderDistanceHooks.configuredMaxRenderDistance();
+                int scaled = ChunkIngestQueue.defaultMaxMirrorSections(dedicatedServer, parsedRd);
+                if (scaled != this.chunkMirrorMaxSections) {
+                    this.chunkMirrorMaxSections = scaled;
+                    this.chunkMirrorMaxSectionsForwarded = false;
+                }
+            }
+            if (accelStatusEmitted) {
+                emitAccelStatusIfChanged();
+            }
+        }
+        return loaded;
+    }
+
+    private synchronized boolean hasLocalVesselUmbrella() {
+        List<Path> baseline = localBaselineClots;
+        if (baseline == null || baseline.isEmpty()) {
+            return false;
+        }
+        Path[] src = backend.isBound() ? mountedClots : discoveredClots;
+        for (int i = 0; i < MAX_CLOT_SLOTS; i++) {
+            Path p = src[i];
+            if (p != null && baseline.contains(p) && PerfAccelConfig.scanHasVesselUmbrella(p)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
