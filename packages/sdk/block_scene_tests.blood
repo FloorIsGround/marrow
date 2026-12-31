@@ -74,15 +74,15 @@ test "block_scene_codecs_and_validators" {
 
 test "block_scene_sim_host_lifecycle_and_slot_isolation" {
     let st: SimBlockSceneState = sim_block_scene_state_new()
-    assert sim_block_scene_upsert_count_locked(mut st, 1u32, 7u32, 60_000u64, SCENE_CULL_NEIGHBORS)
-    assert sim_block_scene_upsert_count_locked(mut st, 1u32, 7u32, 40_000u64, SCENE_CULL_NEIGHBORS | SCENE_APPEND)
+    assert sim_block_scene_upsert_count_locked(mut st, 1u32, 7u32, 600_000u64, SCENE_CULL_NEIGHBORS)
+    assert sim_block_scene_upsert_count_locked(mut st, 1u32, 7u32, 400_000u64, SCENE_CULL_NEIGHBORS | SCENE_APPEND)
     assert !sim_block_scene_upsert_count_locked(mut st, 1u32, 7u32, 1u64, SCENE_APPEND)
-    assert st.total_blocks == 100_000u64
+    assert st.total_blocks == 1_000_000u64
 
     assert !sim_block_scene_draw_locked(mut st, 2u32, 7u32, [0.0f64, 0.0f64, 0.0f64], [1.0f32, 1.0f32, 1.0f32], 0.0f32, 0xFFFF_FFFFu32, 0u32)
     assert !sim_block_scene_free_locked(mut st, 2u32, 7u32)
     assert sim_block_scene_upsert_count_locked(mut st, 2u32, 7u32, 5u64, 0u32)
-    assert st.total_blocks == 100_005u64
+    assert st.total_blocks == 1_000_005u64
 
     assert sim_block_scene_draw_locked(mut st, 1u32, 7u32, [2.0f64, 64.0f64, 3.0f64], [1.0f32, 1.0f32, 1.0f32], 90.0f32, 0xFFFF_FF80u32, SCENE_DRAW_GRAYSCALE)
     assert sim_ui_block_scene_locked(mut st, 1u32, 7u32, Rect { x: 0.0f32, y: 0.0f32, w: 64.0f32, h: 64.0f32 }, 45.0f32, 30.0f32, 0.0f32, 0.0f32, 1.0f32, 0u32)
@@ -154,6 +154,31 @@ test "block_scene_sim_host_patch_semantics" {
     assert sim_block_scene_get_block(st, 1u32, 5u32, 0i16, 0i16, 0i16) == .Some(scene_block(0i16, 0i16, 0i16, 99u32))
     assert sim_block_scene_get_block(st, 1u32, 5u32, 4i16, 4i16, 4i16) is .None
     assert sim_block_scene_get_block(st, 1u32, 5u32, 7i16, 7i16, 7i16) == .Some(scene_block(7i16, 7i16, 7i16, 88u32))
+
+    // Create/replace and SCENE_APPEND skip state_id == 0 (never delete existing cells) and dedup coords.
+    let st2: SimBlockSceneState = sim_block_scene_state_new()
+    let init2: [SceneBlock; 4] = [
+        scene_block(1i16, 2i16, 3i16, 10u32),
+        scene_block(1i16, 2i16, 3i16, 15u32),
+        scene_block(4i16, 5i16, 6i16, 0u32),
+        scene_block(2i16, 2i16, 2i16, 20u32),
+    ]
+    assert sim_block_scene_upsert_locked(mut st2, 1u32, 9u32, init2, 0u32)
+    assert st2.scenes[0u64].block_count == 2u32
+    assert st2.total_blocks == 2u64
+    assert sim_block_scene_get_block(st2, 1u32, 9u32, 1i16, 2i16, 3i16) == .Some(scene_block(1i16, 2i16, 3i16, 15u32))
+    assert sim_block_scene_get_block(st2, 1u32, 9u32, 4i16, 5i16, 6i16) is .None
+    let app2: [SceneBlock; 3] = [
+        scene_block(1i16, 2i16, 3i16, 0u32),
+        scene_block(2i16, 2i16, 2i16, 25u32),
+        scene_block(3i16, 3i16, 3i16, 30u32),
+    ]
+    assert sim_block_scene_upsert_locked(mut st2, 1u32, 9u32, app2, SCENE_APPEND)
+    assert st2.scenes[0u64].block_count == 3u32
+    assert st2.total_blocks == 3u64
+    assert sim_block_scene_get_block(st2, 1u32, 9u32, 1i16, 2i16, 3i16) == .Some(scene_block(1i16, 2i16, 3i16, 15u32))
+    assert sim_block_scene_get_block(st2, 1u32, 9u32, 2i16, 2i16, 2i16) == .Some(scene_block(2i16, 2i16, 2i16, 25u32))
+    assert sim_block_scene_get_block(st2, 1u32, 9u32, 3i16, 3i16, 3i16) == .Some(scene_block(3i16, 3i16, 3i16, 30u32))
 }
 
 test "block_scene_pose_codec_home_and_sim_host" {
@@ -340,6 +365,10 @@ test "issue_1440_block_collider_codec_flags_and_simhost" {
     let bad_s0: BlockColliderPose = block_collider_pose(1u32, 0i32, [0.0f64, 0.0f64, 0.0f64], [0.0f32, 0.0f32, 0.0f32, 1.0f32])
     bad_s0.scale = 0.0f32
     assert !block_collider_pose_valid(bad_s0)
+    bad_s0.scale = 0.0005f32
+    assert !block_collider_pose_valid(bad_s0)
+    bad_s0.scale = BLOCK_COLLIDER_MIN_SCALE
+    assert block_collider_pose_valid(bad_s0)
     bad_s0.scale = -1.0f32
     assert !block_collider_pose_valid(bad_s0)
     bad_s0.scale = 256.5f32

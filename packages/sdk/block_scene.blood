@@ -1,5 +1,5 @@
 // Pillar L PR 3 (GAP-BG2-03): In-world translucent/tinted/UV-clipped BlockState rendering,
-// retained BlockState + FluidState scene cache (up to 100,000 blocks/scene), and in-GUI 3D
+// retained BlockState + FluidState scene cache (up to 1,000,000 blocks/scene), and in-GUI 3D
 // BlockState scene preview (Ui.block_scene).
 //
 // Opcodes (5 additive, 0 new primary HOOK_* bits, Renderpearl-only, zero OpenGL):
@@ -50,13 +50,13 @@ pub const WORLD_BLOCK_FLAGS_MASK: u16 = WORLD_BLOCK_FULLBRIGHT
     | WORLD_BLOCK_GRAYSCALE
 
 /// Maximum `SceneBlock` entries stored in a single retained `block_scene`.
-pub const BLOCK_SCENE_MAX_BLOCKS: u64 = 100_000u64
+pub const BLOCK_SCENE_MAX_BLOCKS: u64 = 1_000_000u64
 /// Maximum retained `block_scene` handles owned by one mod slot.
 pub const BLOCK_SCENE_MAX_PER_SLOT: u64 = 1024u64
 /// Maximum retained `block_scene` handles across all mod slots combined.
 pub const BLOCK_SCENE_MAX_TOTAL_SCENES: u64 = 4096u64
 /// Maximum total `SceneBlock` entries retained across all mod slots.
-pub const BLOCK_SCENE_MAX_TOTAL_BLOCKS: u64 = 500_000u64
+pub const BLOCK_SCENE_MAX_TOTAL_BLOCKS: u64 = 16_000_000u64
 /// Maximum `Gpu.block_scene_draw` submissions accepted per frame.
 pub const BLOCK_SCENE_MAX_DRAWS_PER_FRAME: u64 = 256u64
 /// Maximum `BlockScenePose` entries accepted by `Gpu.block_scene_draw_posed` per frame across all mods.
@@ -179,18 +179,20 @@ pub const SCENE_POSE_COLLIDE_FLAGS_MASK: u32 = SCENE_POSE_ANCHORED
     | SCENE_POSE_INTANGIBLE
 
 /// Maximum `SceneBlock` entries stored in a single server-side `WorldWrite.block_collider_upsert` volume.
-pub const BLOCK_COLLIDER_MAX_BLOCKS: u64 = 100_000u64
+pub const BLOCK_COLLIDER_MAX_BLOCKS: u64 = 1_000_000u64
 /// Maximum moving block collider volumes owned by one mod slot.
 pub const BLOCK_COLLIDER_MAX_PER_SLOT: u64 = 1024u64
 /// Maximum moving block collider volumes across all mod slots combined.
 pub const BLOCK_COLLIDER_MAX_TOTAL_VOLUMES: u64 = 4096u64
 /// Maximum total `SceneBlock` entries stored across all mod slots' moving block colliders.
-pub const BLOCK_COLLIDER_MAX_TOTAL_BLOCKS: u64 = 500_000u64
+pub const BLOCK_COLLIDER_MAX_TOTAL_BLOCKS: u64 = 16_000_000u64
 /// Maximum pose entries processed in one `WorldWrite.block_collider_pose` or `InputWrite.block_scene_collide` call.
 pub const BLOCK_COLLIDER_MAX_POSES_PER_CALL: u64 = 4096u64
 /// Fixed little-endian wire size of one `BlockColliderPose` (`76` bytes).
 pub const BLOCK_COLLIDER_POSE_BYTES: u64 = 76u64
-/// Maximum uniform scale accepted by `BlockColliderPose` and `InputWrite.block_scene_collide` (`scale` must be `> 0.0`).
+/// Minimum uniform scale accepted by `BlockColliderPose` and `InputWrite.block_scene_collide`.
+pub const BLOCK_COLLIDER_MIN_SCALE: f32 = 0.001f32
+/// Maximum uniform scale accepted by `BlockColliderPose` and `InputWrite.block_scene_collide` (`BLOCK_COLLIDER_MIN_SCALE <= scale <= BLOCK_COLLIDER_MAX_SCALE`).
 pub const BLOCK_COLLIDER_MAX_SCALE: f32 = 256.0f32
 /// Bitmask of valid `WorldWrite.block_collider_upsert` flags (`SCENE_APPEND` and `SCENE_PATCH` are mutually exclusive).
 pub const BLOCK_COLLIDER_UPSERT_FLAGS_MASK: u32 = SCENE_APPEND | SCENE_PATCH
@@ -233,7 +235,7 @@ pub struct BlockColliderPose {
     pub pivot: [f32; 3]
     /// Unit quaternion `[x, y, z, w]` (`|len_sq - 1.0| <= BLOCK_SCENE_POSE_QUAT_EPS`).
     pub rot: [f32; 4]
-    /// Strictly positive uniform scale (`0.0 < scale <= BLOCK_COLLIDER_MAX_SCALE`).
+    /// Uniform scale (`BLOCK_COLLIDER_MIN_SCALE <= scale <= BLOCK_COLLIDER_MAX_SCALE`).
     pub scale: f32
     /// Target entity for `COLLIDER_POSE_ANCHORED`, otherwise `ai.EntityId.null()`.
     pub anchor: ai.EntityId
@@ -446,7 +448,7 @@ priv fn bs_collider_pose_fields_ok(
         || !bs_f32_finite(rot[2u64]) || !bs_f32_finite(rot[3u64]) {
         return false
     }
-    if !bs_f32_finite(scale) || scale <= 0.0f32 || scale > BLOCK_COLLIDER_MAX_SCALE {
+    if !bs_f32_finite(scale) || scale < BLOCK_COLLIDER_MIN_SCALE || scale > BLOCK_COLLIDER_MAX_SCALE {
         return false
     }
     let qx: f64 = rot[0u64].to_f64()
@@ -459,13 +461,13 @@ priv fn bs_collider_pose_fields_ok(
     diff <= BLOCK_SCENE_POSE_QUAT_EPS
 }
 
-/// Returns `true` when `pose` is a valid `BlockColliderPose` (non-zero `id`, valid `COLLIDER_POSE_*` flags, finite fields, `0 < scale <= 256`, unit quaternion).
+/// Returns `true` when `pose` is a valid `BlockColliderPose` (non-zero `id`, valid `COLLIDER_POSE_*` flags, finite fields, `BLOCK_COLLIDER_MIN_SCALE <= scale <= 256`, unit quaternion).
 @budget(max_heap_allocs: 0)
 pub fn block_collider_pose_valid(pose: BlockColliderPose) -> bool {
     bs_collider_pose_fields_ok(pose.id, pose.flags, pose.pos, pose.pivot, pose.rot, pose.scale, pose.anchor.bits)
 }
 
-/// Returns `true` when `pose` is valid for `InputWrite.block_scene_collide` (non-zero `scene_id`, valid `SCENE_POSE_COLLIDE_FLAGS_MASK` flags, finite fields, `0 < scale <= 256`, unit quaternion).
+/// Returns `true` when `pose` is valid for `InputWrite.block_scene_collide` (non-zero `scene_id`, valid `SCENE_POSE_COLLIDE_FLAGS_MASK` flags, finite fields, `BLOCK_COLLIDER_MIN_SCALE <= scale <= 256`, unit quaternion).
 @budget(max_heap_allocs: 0)
 pub fn block_scene_collide_pose_valid(pose: BlockScenePose) -> bool {
     (pose.flags & (~SCENE_POSE_COLLIDE_FLAGS_MASK)) == 0u32
@@ -1214,17 +1216,128 @@ pub fn sim_block_scene_upsert_locked(
             return true
         }
     }
-    if !sim_block_scene_upsert_count_locked(mut st, slot, scene_id, count, flags) {
+    if !append {
+        // Align with section-native host semantics: skip state_id == 0 and deduplicate repeated
+        // coordinates (last write wins) on create/replace; only SCENE_PATCH removes on state_id == 0.
+        let dedup_r: Map<u64, u64> = Map.new<u64, u64>()
+        let order_r: Vec<u64> = Vec.new<u64>()
+        let ri: u64 = 0u64
+        while ri < count {
+            let sb: SceneBlock = blocks[ri]
+            if sb.state_id != 0u32 {
+                let pk: u64 = bs_pack_local(sb.x, sb.y, sb.z)
+                if (dedup_r.get(pk) ?? count) == count {
+                    order_r.push(pk)
+                }
+                dedup_r.insert(pk, ri)
+            }
+            ri += 1u64
+        }
+        let eff_c: u64 = order_r.len()
+        if !sim_block_scene_upsert_count_locked(mut st, slot, scene_id, eff_c, flags) {
+            return false
+        }
+        if sim_bs_find(st, slot, scene_id) is .Some(idx) {
+            let bnd: SimSceneBounds = sim_scene_bounds_empty()
+            let oi: u64 = 0u64
+            while oi < eff_c {
+                let bi: u64 = dedup_r.get(order_r[oi]) ?? count
+                if bi < count {
+                    let sb: SceneBlock = blocks[bi]
+                    st.scene_blocks[idx].push(sb)
+                    sim_scene_bounds_include(mut bnd, sb)
+                }
+                oi += 1u64
+            }
+            st.scene_bounds[idx] = bnd
+        }
+        return true
+    }
+    // SCENE_APPEND: skip state_id == 0 (never deletes existing cells) and overwrite duplicate coords.
+    let existing_idx: Option<u64> = sim_bs_find(st, slot, scene_id)
+    if existing_idx is .Some(idx) {
+        let existing_len: u64 = st.scene_blocks[idx].len()
+        let dedup_a: Map<u64, u64> = Map.new<u64, u64>()
+        let order_a: Vec<u64> = Vec.new<u64>()
+        let ai: u64 = 0u64
+        while ai < count {
+            let sb: SceneBlock = blocks[ai]
+            if sb.state_id != 0u32 {
+                let pk: u64 = bs_pack_local(sb.x, sb.y, sb.z)
+                if (dedup_a.get(pk) ?? count) == count {
+                    order_a.push(pk)
+                }
+                dedup_a.insert(pk, ai)
+            }
+            ai += 1u64
+        }
+        let replaced: u64 = 0u64
+        let ei: u64 = 0u64
+        while ei < existing_len {
+            let eb: SceneBlock = st.scene_blocks[idx][ei]
+            if (dedup_a.get(bs_pack_local(eb.x, eb.y, eb.z)) ?? count) < count {
+                replaced += 1u64
+            }
+            ei += 1u64
+        }
+        let old_c: u64 = st.scenes[idx].block_count.to_u64()
+        let new_c: u64 = (old_c - replaced) + order_a.len()
+        if new_c > BLOCK_SCENE_MAX_BLOCKS { return false }
+        let base_total: u64 = st.total_blocks - old_c
+        if base_total + new_c > BLOCK_SCENE_MAX_TOTAL_BLOCKS { return false }
+        let next: Vec<SceneBlock> = Vec.new<SceneBlock>()
+        let ci: u64 = 0u64
+        while ci < existing_len {
+            let eb: SceneBlock = st.scene_blocks[idx][ci]
+            if (dedup_a.get(bs_pack_local(eb.x, eb.y, eb.z)) ?? count) == count {
+                next.push(eb)
+            }
+            ci += 1u64
+        }
+        let oi: u64 = 0u64
+        while oi < order_a.len() {
+            let bi: u64 = dedup_a.get(order_a[oi]) ?? count
+            if bi < count {
+                next.push(blocks[bi])
+            }
+            oi += 1u64
+        }
+        st.scene_bounds[idx] = sim_scene_bounds_of(next.view_of())
+        st.scene_blocks[idx] = move next
+        st.scenes[idx].block_count = new_c.to_u32()
+        st.scenes[idx].flags = flags & (~SCENE_APPEND)
+        st.total_blocks = base_total + new_c
+        return true
+    }
+    let dedup_n: Map<u64, u64> = Map.new<u64, u64>()
+    let order_n: Vec<u64> = Vec.new<u64>()
+    let ni: u64 = 0u64
+    while ni < count {
+        let sb: SceneBlock = blocks[ni]
+        if sb.state_id != 0u32 {
+            let pk: u64 = bs_pack_local(sb.x, sb.y, sb.z)
+            if (dedup_n.get(pk) ?? count) == count {
+                order_n.push(pk)
+            }
+            dedup_n.insert(pk, ni)
+        }
+        ni += 1u64
+    }
+    let eff_n: u64 = order_n.len()
+    if !sim_block_scene_upsert_count_locked(mut st, slot, scene_id, eff_n, flags) {
         return false
     }
     if sim_bs_find(st, slot, scene_id) is .Some(idx) {
         let bnd: SimSceneBounds = st.scene_bounds[idx]
-        let bi: u64 = 0u64
-        while bi < count {
-            let sb: SceneBlock = blocks[bi]
-            st.scene_blocks[idx].push(sb)
-            sim_scene_bounds_include(mut bnd, sb)
-            bi += 1u64
+        let oi: u64 = 0u64
+        while oi < eff_n {
+            let bi: u64 = dedup_n.get(order_n[oi]) ?? count
+            if bi < count {
+                let sb: SceneBlock = blocks[bi]
+                st.scene_blocks[idx].push(sb)
+                sim_scene_bounds_include(mut bnd, sb)
+            }
+            oi += 1u64
         }
         st.scene_bounds[idx] = bnd
     }
@@ -1420,7 +1533,7 @@ pub struct SimBlockColliderPoseEntry {
 
 /// Deterministic in-memory `SimHost` state for `WorldWrite.block_collider_{upsert,pose,free}`.
 pub struct SimBlockColliderState {
-    /// Retained volume block storage reusing `SimBlockSceneState` (same `100_000`/`1_024`/`4_096`/`500_000` caps and `SCENE_APPEND`/`SCENE_PATCH` rules).
+    /// Retained volume block storage reusing `SimBlockSceneState` (same `1_000_000`/`1_024`/`4_096`/`16_000_000` caps and `SCENE_APPEND`/`SCENE_PATCH` rules).
     pub store: SimBlockSceneState
     /// Latest accepted `BlockColliderPose` per `(mod_slot, id)`.
     pub poses: Vec<SimBlockColliderPoseEntry>

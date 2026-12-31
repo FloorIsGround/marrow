@@ -22,6 +22,7 @@ import com.mojang.renderpearl.api.pipeline.ColorTargetState;
 import com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline;
 import com.mojang.renderpearl.api.pipeline.IndexType;
 import com.mojang.renderpearl.api.pipeline.PrimitiveTopology;
+import it.unimi.dsi.fastutil.ints.IntArrays;
 import it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
@@ -37,7 +38,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
-import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
@@ -53,6 +53,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.IntUnaryOperator;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.color.block.BlockColors;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -128,12 +129,14 @@ public final class Mc264PosedBlockScene {
     static final int TEXEL_BYTES = 16;
     /** Initial shared {@code TerrainVertexBuffer} capacity (1 MiB = 65,536 texels). */
     static final int INITIAL_ARENA_TEXELS = 65_536;
-    /** Hard cap on shared {@code TerrainVertexBuffer} capacity (128 MiB = 8,388,608 texels). */
-    static final int MAX_ARENA_TEXELS = 8 * 1024 * 1024;
+    /** Hard cap on shared {@code TerrainVertexBuffer} capacity (512 MiB = 33,554,432 texels, clamped to device limit). */
+    static final int MAX_ARENA_TEXELS = 32 * 1024 * 1024;
     /** Maximum section uploads committed to the GPU per frame to avoid hitches. */
-    private static final int MAX_UPLOADS_PER_FRAME = 64;
-    /** Maximum upload bytes committed to the GPU per frame (8 MiB). */
-    private static final int MAX_UPLOAD_BYTES_PER_FRAME = 8 * 1024 * 1024;
+    private static final int MAX_UPLOADS_PER_FRAME = 128;
+    /** Maximum upload bytes committed to the GPU per frame (16 MiB). */
+    private static final int MAX_UPLOAD_BYTES_PER_FRAME = 16 * 1024 * 1024;
+    /** Soft CPU wall-clock budget per frame for draining completed section uploads (2.5 ms). */
+    private static final long MAX_UPLOAD_NANOS_PER_FRAME = 2_500_000L;
     /** Maximum visible section-layer draw records emitted per frame across all poses. */
     private static final int MAX_SECTION_DRAWS_PER_FRAME = 32_768;
     /** Maximum translucent quads individually sorted back-to-front per frame (classic transparency). */
@@ -146,12 +149,16 @@ public final class Mc264PosedBlockScene {
     private static final int MAX_EASED_LIGHT_ENTRIES = 16_384;
     /** Frames an eased-light entry survives without being drawn. */
     private static final long EASED_LIGHT_TTL_FRAMES = 30L;
+    /** Minimum frames between world light re-samples when a section corner has not moved. */
+    private static final long LIGHT_RESAMPLE_INTERVAL_FRAMES = 4L;
     /** Frames to retain retired GPU buffers and freed arena ranges before reuse/close. */
     private static final int RETIRE_DELAY_FRAMES = 3;
     /** Number of buffered per-frame dynamic GPU buffers. */
     private static final int RING_FRAMES = 3;
     /** Bounded async bake queue capacity. */
-    private static final int BAKE_QUEUE_CAPACITY = 2048;
+    private static final int BAKE_QUEUE_CAPACITY = 8192;
+    /** Soft cap on completed worker builds waiting for GPU upload (provides backpressure). */
+    private static final int MAX_COMPLETED_BUILDS = 512;
     /** Conservative half-diagonal of a 16x16x16 section plus 1-block model overhang. */
     private static final double SECTION_BOUND_RADIUS = 14.86;
     /** Exponential easing rate (1/s) for sampled world light per instance. */
@@ -297,11 +304,28 @@ public final class Mc264PosedBlockScene {
     private static boolean preparedHasTransNonWater;
     private static final Long2ObjectOpenHashMap<PosedSceneState> SCENE_STATES = new Long2ObjectOpenHashMap<>();
     private static final ConcurrentLinkedQueue<CompiledSectionResult> COMPLETED_BUILDS = new ConcurrentLinkedQueue<>();
+    private static final AtomicInteger COMPLETED_BUILDS_COUNT = new AtomicInteger(0);
     private static final ConcurrentLinkedQueue<GpuBuffer> PENDING_CLOSE = new ConcurrentLinkedQueue<>();
     private static final ArrayList<RetiredBuffer> RETIRED_BUFFERS = new ArrayList<>();
     private static final ArrayList<RetiredRange> RETIRED_RANGES = new ArrayList<>();
+    private static volatile boolean hasRetiredRanges;
+    private static int pendingRetiredTexels;
     private static final IdentityHashMap<RenderPipeline, RenderPipeline> PIPELINE_CACHE = new IdentityHashMap<>();
-    private static final HashMap<LightKey, EasedLight> EASED_LIGHT = new HashMap<>();
+    private static final Long2ObjectOpenHashMap<EasedLight> EASED_LIGHT = new Long2ObjectOpenHashMap<>();
+    private static final ArrayList<PoseCmd> POSES_SCRATCH = new ArrayList<>();
+    private static final ArrayList<PendingDraw> SOLID_DRAWS_SCRATCH = new ArrayList<>();
+    private static final ArrayList<PendingDraw> CUTOUT_DRAWS_SCRATCH = new ArrayList<>();
+    private static final ArrayList<PendingDraw> TRANS_DRAWS_SCRATCH = new ArrayList<>();
+    private static final Object META_LOCK = new Object();
+    private static final int[] EMPTY_INTS = new int[0];
+    private static volatile int[] stateMetaTable = EMPTY_INTS;
+    private static BlockStateModelSet lastMetaModelSet;
+    private static FluidStateModelSet lastMetaFluidSet;
+    static volatile IntUnaryOperator metaProviderForTest;
+    private static double lastCamX;
+    private static double lastCamY;
+    private static double lastCamZ;
+    private static boolean hasLastCam;
 
     private static volatile ThreadPoolExecutor executor;
     private static final ConcurrentLinkedQueue<SectionBufferBuilderPack> PACK_POOL = new ConcurrentLinkedQueue<>();
@@ -492,12 +516,151 @@ public final class Mc264PosedBlockScene {
     private record RetiredRange(int offsetTexels, int lengthTexels, long retireFrame) {}
     private record DrawRun(int cmdOffset, int cmdCount, boolean sortedIndex) {}
     private record DirectCmd(int indexCount, int firstIndex, int instanceIndex, boolean sortedIndex) {}
-    private record LightKey(int slot, int sceneId, int instance, long sectionKey) {}
 
     private static final class EasedLight {
+        int slot;
+        int sceneId;
+        int instance;
+        long secKey;
         final float[] block = new float[8];
         final float[] sky = new float[8];
+        final float[] targetBlock = new float[8];
+        final float[] targetSky = new float[8];
+        final int[] lastPx = new int[8];
+        final int[] lastPy = new int[8];
+        final int[] lastPz = new int[8];
+        boolean hasSample;
+        long lastSampleFrame;
         long lastFrame;
+    }
+
+    private static long mixLightKey(int slot, int sceneId, int instance, long secKey) {
+        long h = (((long) slot) << 32) ^ (sceneId & 0xFFFF_FFFFL);
+        h = (h ^ ((instance & 0xFFFF_FFFFL) * 0x9E37_79B9_7F4A_7C15L)) * 0xBF58_476D_1CE4_E5B9L;
+        h ^= Long.rotateLeft(secKey * 0x94D0_49BB_1331_11EBL, 29);
+        return h;
+    }
+
+    // Per-stateId metadata bits stored in a lock-free flat int[] table guarded on resize/fill by META_LOCK (cleared on reset/reload).
+    static final int META_KNOWN = 1;
+    static final int META_OPAQUE_FULL = 1 << 1;
+    static final int META_WATER_FLUID = 1 << 2;
+    static final int META_WATER_CAULDRON = 1 << 3;
+    static final int META_COLOR_SHADOW = 1 << 4;
+    static final int META_OPAQUE_FULL_NO_FLUID = 1 << 5;
+    static final int META_EMISSIVE_SHIFT = 8;
+    static final int META_DAMP_SHIFT = 12;
+    static final int META_NO_FLUID_EM_SHIFT = 16;
+    static final int META_NO_FLUID_DAMP_SHIFT = 20;
+
+    static int packStateMeta(
+        boolean opaqueFull, boolean opaqueFullNoFluid,
+        boolean isWaterFluid, boolean isWaterCauldron, boolean isColorShadow,
+        int rawEm, int rawDamp, int noFluidEm, int noFluidDamp
+    ) {
+        return META_KNOWN
+            | (opaqueFull ? META_OPAQUE_FULL : 0)
+            | (opaqueFullNoFluid ? META_OPAQUE_FULL_NO_FLUID : 0)
+            | (isWaterFluid ? META_WATER_FLUID : 0)
+            | (isWaterCauldron ? META_WATER_CAULDRON : 0)
+            | (isColorShadow ? META_COLOR_SHADOW : 0)
+            | (Math.clamp(rawEm, 0, 15) << META_EMISSIVE_SHIFT)
+            | (Math.clamp(rawDamp, 0, 15) << META_DAMP_SHIFT)
+            | (Math.clamp(noFluidEm, 0, 15) << META_NO_FLUID_EM_SHIFT)
+            | (Math.clamp(noFluidDamp, 0, 15) << META_NO_FLUID_DAMP_SHIFT);
+    }
+
+    static int metaEmissive(int bits, boolean noFluid) {
+        return (bits >>> (noFluid ? META_NO_FLUID_EM_SHIFT : META_EMISSIVE_SHIFT)) & 0xF;
+    }
+
+    static int metaDampening(int bits, boolean noFluid) {
+        return (bits >>> (noFluid ? META_NO_FLUID_DAMP_SHIFT : META_DAMP_SHIFT)) & 0xF;
+    }
+
+    static boolean metaOpaqueFull(int bits, boolean noFluid) {
+        return (bits & (noFluid ? META_OPAQUE_FULL_NO_FLUID : META_OPAQUE_FULL)) != 0;
+    }
+
+    static int stateMetaTableLenForTest() {
+        return stateMetaTable.length;
+    }
+
+    static void clearStateMetaCache() {
+        synchronized (META_LOCK) {
+            stateMetaTable = EMPTY_INTS;
+        }
+    }
+
+    static int stateMeta(int sid) {
+        if (sid <= 0) return META_KNOWN;
+        IntUnaryOperator testProvider = metaProviderForTest;
+        if (testProvider != null) {
+            return testProvider.applyAsInt(sid);
+        }
+        int[] tbl = stateMetaTable;
+        if (sid < tbl.length) {
+            int hit = tbl[sid];
+            if ((hit & META_KNOWN) != 0) return hit;
+        }
+        int regSize = Block.BLOCK_STATE_REGISTRY.size();
+        if (regSize <= 0 || sid >= regSize) {
+            return META_KNOWN;
+        }
+        synchronized (META_LOCK) {
+            tbl = stateMetaTable;
+            if (sid < tbl.length) {
+                int hit = tbl[sid];
+                if ((hit & META_KNOWN) != 0) return hit;
+            } else {
+                tbl = Arrays.copyOf(tbl, Math.max(regSize, sid + 1));
+                stateMetaTable = tbl;
+            }
+            BlockState st = Block.stateById(sid);
+            if (st == null || st.isAir()) {
+                tbl[sid] = META_KNOWN;
+                return META_KNOWN;
+            }
+            int em = Math.clamp(st.getLightEmission(), 0, 15);
+            int damp = Math.clamp(st.getLightDampening(), 0, 15);
+            boolean hasFluid = !st.getFluidState().isEmpty();
+            boolean isWaterFluid = hasFluid && st.getFluidState().getType() instanceof WaterFluid;
+            boolean isWaterCauldron = st.getBlock() == Blocks.WATER_CAULDRON;
+            boolean isColorShadow = isColorShadowCasterBlock(st.getBlock());
+            boolean opaqueFull = st.getRenderShape() == RenderShape.MODEL
+                && st.isSolidRender()
+                && st.canOcclude()
+                && !st.hasBlockEntity()
+                && !hasFluid
+                && em == 0
+                && damp >= 15;
+            int noFluidEm = em;
+            int noFluidDamp = damp;
+            boolean opaqueFullNoFluid = opaqueFull;
+            if (hasFluid) {
+                BlockState stripped = SceneSnapshot.applyNoFluidIfNeeded(st, true);
+                if (stripped == null || stripped.isAir()) {
+                    noFluidEm = 0;
+                    noFluidDamp = 0;
+                    opaqueFullNoFluid = false;
+                } else {
+                    noFluidEm = Math.clamp(stripped.getLightEmission(), 0, 15);
+                    noFluidDamp = Math.clamp(stripped.getLightDampening(), 0, 15);
+                    opaqueFullNoFluid = stripped.getRenderShape() == RenderShape.MODEL
+                        && stripped.isSolidRender()
+                        && stripped.canOcclude()
+                        && !stripped.hasBlockEntity()
+                        && stripped.getFluidState().isEmpty()
+                        && noFluidEm == 0
+                        && noFluidDamp >= 15;
+                }
+            }
+            int bits = packStateMeta(
+                opaqueFull, opaqueFullNoFluid, isWaterFluid, isWaterCauldron, isColorShadow,
+                em, damp, noFluidEm, noFluidDamp);
+            tbl[sid] = bits;
+            return bits;
+        }
     }
 
     /** One uploaded layer slice inside the shared {@code TerrainVertexBuffer} arena. */
@@ -536,6 +699,14 @@ public final class Mc264PosedBlockScene {
 
         boolean isEmpty() {
             return layers[0] == null && layers[1] == null && layers[2] == null;
+        }
+
+        int totalTexels() {
+            int t = 0;
+            for (int i = 0; i < LAYER_COUNT; i++) {
+                if (layers[i] != null) t += layers[i].lengthTexels;
+            }
+            return t;
         }
     }
 
@@ -589,6 +760,18 @@ public final class Mc264PosedBlockScene {
         final LongOpenHashSet pendingSections = new LongOpenHashSet();
         final Long2LongOpenHashMap inFlightJobs = new Long2LongOpenHashMap();
         final Long2ObjectOpenHashMap<SectionGpuMesh> readySections = new Long2ObjectOpenHashMap<>();
+        int uploadedTexels;
+        boolean evicted;
+        long evictReadyFrame;
+        long lastActiveFrame;
+        long lastVisibleFrame;
+        double lastPoseX, lastPoseY, lastPoseZ;
+        double lastPivotX, lastPivotY, lastPivotZ;
+        double lastR00 = 1.0, lastR01, lastR02;
+        double lastR10, lastR11 = 1.0, lastR12;
+        double lastR20, lastR21, lastR22 = 1.0;
+        double lastScale = 1.0;
+        boolean hasLastPose;
 
         PosedSceneState(long sceneKey) {
             this.sceneKey = sceneKey;
@@ -1024,9 +1207,21 @@ public final class Mc264PosedBlockScene {
                     || !ClientVfxCodec.isValidUnitQuaternion(qx, qy, qz, qw)) {
                     continue;
                 }
+                double effX = x;
+                double effY = y;
+                double effZ = z;
+                double[] effQuat = new double[] { qx, qy, qz, qw };
                 if ((flags & ClientVfxCodec.SCENE_POSE_ANCHORED) != 0 && mc != null) {
                     Entity anchor = ad != null ? ad.resolveClientEntityForGlow(anchorBits) : null;
                     if (anchor == null || anchor.isRemoved()) continue;
+                    Vec3 ep = anchor.getPosition(partialTickForSync(mc));
+                    double[] p3 = new double[] { x, y, z };
+                    if ((flags & ClientVfxCodec.SCENE_POSE_ANCHOR_TURN) != 0) {
+                        applyAnchorYaw(p3, effQuat, anchor.getPreciseBodyRotation(partialTickForSync(mc)));
+                    }
+                    effX = p3[0] + ep.x;
+                    effY = p3[1] + ep.y;
+                    effZ = p3[2] + ep.z;
                 }
                 if (!Mc264BlockScene.hasScene(slot, sceneId)) continue;
 
@@ -1034,7 +1229,8 @@ public final class Mc264PosedBlockScene {
                     slot, sceneId, flags, x, y, z, px, py, pz, qx, qy, qz, qw, scale, tint, instance, anchorBits));
                 hasActivePoses = true;
                 if (mc != null) {
-                    if (ensureSceneScheduledLocked(mc, slot, sceneId)) {
+                    if (ensureSceneScheduledLocked(mc, slot, sceneId, effX, effY, effZ, px, py, pz,
+                        effQuat[0], effQuat[1], effQuat[2], effQuat[3], scale)) {
                         ready++;
                     }
                 } else if (Mc264BlockScene.sceneBlockCount(slot, sceneId) == 0) {
@@ -1046,9 +1242,19 @@ public final class Mc264PosedBlockScene {
         return 4;
     }
 
+    private static float partialTickForSync(Minecraft mc) {
+        return mc.getDeltaTracker() != null ? mc.getDeltaTracker().getGameTimeDeltaPartialTick(false) : 0.0f;
+    }
+
     // ---- Scene scheduling & async SectionCompiler baking ----
 
-    private static boolean ensureSceneScheduledLocked(Minecraft mc, int slot, int sceneId) {
+    private static boolean ensureSceneScheduledLocked(
+        Minecraft mc, int slot, int sceneId,
+        double poseX, double poseY, double poseZ,
+        double pivX, double pivY, double pivZ,
+        double qx, double qy, double qz, double qw,
+        double scale
+    ) {
         ModelManager mm = mc.getModelManager();
         ClientLevel level = mc.level;
         if (mm == null || level == null) return false;
@@ -1058,6 +1264,7 @@ public final class Mc264PosedBlockScene {
         boolean compact = TerrainShaderAccel.compactQuadActive;
         boolean ao = mc.options != null && Boolean.TRUE.equals(mc.options.ambientOcclusion().get());
         boolean cutoutLeaves = mc.options == null || Boolean.TRUE.equals(mc.options.cutoutLeaves().get());
+        boolean hasSky = level.dimensionType().hasSkyLight();
 
         long key = Mc264BlockScene.sceneKey(slot, sceneId);
         PosedSceneState st = SCENE_STATES.get(key);
@@ -1065,7 +1272,34 @@ public final class Mc264PosedBlockScene {
             st = new PosedSceneState(key);
             SCENE_STATES.put(key, st);
         }
+        st.lastPoseX = poseX;
+        st.lastPoseY = poseY;
+        st.lastPoseZ = poseZ;
+        st.lastPivotX = pivX;
+        st.lastPivotY = pivY;
+        st.lastPivotZ = pivZ;
+        double qLen = Math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw);
+        if (qLen > 0.0 && Double.isFinite(qLen)) {
+            double inv = 1.0 / qLen;
+            double nqx = qx * inv, nqy = qy * inv, nqz = qz * inv, nqw = qw * inv;
+            st.lastR00 = 1.0 - 2.0 * (nqy * nqy + nqz * nqz);
+            st.lastR01 = 2.0 * (nqx * nqy - nqz * nqw);
+            st.lastR02 = 2.0 * (nqx * nqz + nqy * nqw);
+            st.lastR10 = 2.0 * (nqx * nqy + nqz * nqw);
+            st.lastR11 = 1.0 - 2.0 * (nqx * nqx + nqz * nqz);
+            st.lastR12 = 2.0 * (nqy * nqz - nqx * nqw);
+            st.lastR20 = 2.0 * (nqx * nqz - nqy * nqw);
+            st.lastR21 = 2.0 * (nqy * nqz + nqx * nqw);
+            st.lastR22 = 1.0 - 2.0 * (nqx * nqx + nqy * nqy);
+        }
+        st.lastScale = scale;
+        st.hasLastPose = true;
 
+        if (lastMetaModelSet != null && (lastMetaModelSet != modelSet || lastMetaFluidSet != fluidSet)) {
+            clearStateMetaCache();
+        }
+        lastMetaModelSet = modelSet;
+        lastMetaFluidSet = fluidSet;
         boolean formatChanged = st.bakedModelSet != modelSet
             || st.bakedFluidSet != fluidSet
             || st.bakedCompactQuad != compact;
@@ -1074,7 +1308,7 @@ public final class Mc264PosedBlockScene {
             || st.bakedAo != ao
             || st.bakedCutoutLeaves != cutoutLeaves;
 
-        Mc264BlockScene.PosedSyncDelta delta = Mc264BlockScene.pollPosedDelta(
+        Mc264BlockScene.PosedSectionSnapshot delta = Mc264BlockScene.pollPosedSections(
             slot, sceneId, st.syncedRevision, envChanged || st.snapshot == null);
         if (delta == null) {
             removeSceneStateLocked(key);
@@ -1087,7 +1321,7 @@ public final class Mc264PosedBlockScene {
                 || st.bakedHomeZ != delta.homeZ();
             boolean fullRebuild = envChanged || homeChanged || delta.allDirty() || st.snapshot == null;
             SceneSnapshot prevSnap = st.snapshot;
-            SceneSnapshot nextSnap = SceneSnapshot.build(delta, prevSnap);
+            SceneSnapshot nextSnap = SceneSnapshot.build(delta, prevSnap, hasSky, fullRebuild);
             st.snapshot = nextSnap;
             st.syncedRevision = delta.revision();
             st.bakedModelSet = modelSet;
@@ -1116,8 +1350,10 @@ public final class Mc264PosedBlockScene {
                 st.pendingSections.clear();
                 st.pendingSections.addAll(st.occupiedSections);
             } else {
-                // Incremental SCENE_PATCH: rebuild only dirty sections; keep old mesh drawn until ready.
-                for (long secKey : delta.dirtySections()) {
+                // Incremental edit: rebuild dirty sections + any neighbors whose buried-core status flipped.
+                LongIterator dit = nextSnap.dirtyOut.iterator();
+                while (dit.hasNext()) {
+                    long secKey = dit.nextLong();
                     if (st.occupiedSections.contains(secKey)) {
                         st.inFlightJobs.remove(secKey);
                         st.pendingSections.add(secKey);
@@ -1125,13 +1361,17 @@ public final class Mc264PosedBlockScene {
                         st.pendingSections.remove(secKey);
                         st.inFlightJobs.remove(secKey);
                         SectionGpuMesh old = st.readySections.remove(secKey);
-                        if (old != null) retireSectionMesh(old);
+                        if (old != null) retireSectionMesh(st, old);
                     }
                 }
             }
         }
 
-        if (!st.pendingSections.isEmpty() && st.snapshot != null) {
+        if (st.evicted && frameCounter >= st.evictReadyFrame && st.snapshot != null) {
+            st.evicted = false;
+            st.pendingSections.addAll(st.occupiedSections);
+        }
+        if (!st.pendingSections.isEmpty() && st.snapshot != null && !st.evicted) {
             dispatchPendingLocked(st, level, modelSet, fluidSet, mc.getBlockColors(), ao, cutoutLeaves);
         }
         return st.isComplete();
@@ -1142,7 +1382,7 @@ public final class Mc264PosedBlockScene {
         while (it.hasNext()) {
             Long2ObjectMap.Entry<SectionGpuMesh> e = it.next();
             if (!st.occupiedSections.contains(e.getLongKey())) {
-                retireSectionMesh(e.getValue());
+                retireSectionMesh(st, e.getValue());
                 it.remove();
             }
         }
@@ -1151,17 +1391,21 @@ public final class Mc264PosedBlockScene {
     private static void retireAllSections(PosedSceneState st) {
         ObjectIterator<Long2ObjectMap.Entry<SectionGpuMesh>> it = st.readySections.long2ObjectEntrySet().fastIterator();
         while (it.hasNext()) {
-            retireSectionMesh(it.next().getValue());
+            retireSectionMesh(st, it.next().getValue());
         }
         st.readySections.clear();
+        st.uploadedTexels = 0;
     }
 
-    private static void retireSectionMesh(SectionGpuMesh mesh) {
+    private static void retireSectionMesh(PosedSceneState st, SectionGpuMesh mesh) {
         if (mesh == null || mesh == SectionGpuMesh.EMPTY) return;
         for (int i = 0; i < LAYER_COUNT; i++) {
             LayerGpuSlice s = mesh.layers[i];
             if (s != null && s.lengthTexels > 0) {
                 RETIRED_RANGES.add(new RetiredRange(s.offsetTexels, s.lengthTexels, frameCounter + RETIRE_DELAY_FRAMES));
+                hasRetiredRanges = true;
+                pendingRetiredTexels += s.lengthTexels;
+                if (st != null) st.uploadedTexels = Math.max(0, st.uploadedTexels - s.lengthTexels);
             }
         }
     }
@@ -1176,20 +1420,66 @@ public final class Mc264PosedBlockScene {
         boolean cutoutLeaves
     ) {
         ThreadPoolExecutor pool = ensureExecutor();
+        if (COMPLETED_BUILDS_COUNT.get() + pool.getQueue().size() + pool.getActiveCount() >= MAX_COMPLETED_BUILDS
+            || pool.getQueue().remainingCapacity() <= 0) {
+            return;
+        }
         long epoch = EPOCH.get();
         SceneSnapshot snap = st.snapshot;
         long sceneKey = st.sceneKey;
-        LongIterator it = st.pendingSections.iterator();
-        while (it.hasNext()) {
-            long secKey = it.nextLong();
+        int pSize = st.pendingSections.size();
+        if (pSize == 1 || !hasLastCam || !st.hasLastPose) {
+            LongIterator it = st.pendingSections.iterator();
+            while (it.hasNext()
+                && COMPLETED_BUILDS_COUNT.get() + pool.getQueue().size() + pool.getActiveCount() < MAX_COMPLETED_BUILDS) {
+                long secKey = it.nextLong();
+                long jobId = JOB_SEQ.getAndIncrement();
+                try {
+                    pool.execute(() -> runBakeJob(
+                        epoch, sceneKey, secKey, jobId, snap, level, modelSet, fluidSet, blockColors, ao, cutoutLeaves));
+                    st.inFlightJobs.put(secKey, jobId);
+                    it.remove();
+                } catch (RejectedExecutionException ex) {
+                    // Bounded queue is full; leave remaining sections pending for the next frame.
+                    break;
+                }
+            }
+            return;
+        }
+        // Prioritize sections closest to the camera accounting for pose transform, pivot, rotation, and scale.
+        long[] keys = st.pendingSections.toLongArray();
+        double baseX = st.lastPoseX - lastCamX;
+        double baseY = st.lastPoseY - lastCamY;
+        double baseZ = st.lastPoseZ - lastCamZ;
+        double pivX = st.lastPivotX, pivY = st.lastPivotY, pivZ = st.lastPivotZ;
+        double r00 = st.lastR00, r01 = st.lastR01, r02 = st.lastR02;
+        double r10 = st.lastR10, r11 = st.lastR11, r12 = st.lastR12;
+        double r20 = st.lastR20, r21 = st.lastR21, r22 = st.lastR22;
+        double sc = st.lastScale;
+        double[] distSq = new double[keys.length];
+        int[] order = new int[keys.length];
+        for (int i = 0; i < keys.length; i++) {
+            long sk = keys[i];
+            double lx = ((Mc264BlockScene.unpackSectionX(sk) << 4) + 8.0) - pivX;
+            double ly = ((Mc264BlockScene.unpackSectionY(sk) << 4) + 8.0) - pivY;
+            double lz = ((Mc264BlockScene.unpackSectionZ(sk) << 4) + 8.0) - pivZ;
+            double dx = baseX + (r00 * lx + r01 * ly + r02 * lz) * sc;
+            double dy = baseY + (r10 * lx + r11 * ly + r12 * lz) * sc;
+            double dz = baseZ + (r20 * lx + r21 * ly + r22 * lz) * sc;
+            distSq[i] = dx * dx + dy * dy + dz * dz;
+            order[i] = i;
+        }
+        IntArrays.quickSort(order, (a, b) -> Double.compare(distSq[a], distSq[b]));
+        for (int i = 0; i < order.length
+            && COMPLETED_BUILDS_COUNT.get() + pool.getQueue().size() + pool.getActiveCount() < MAX_COMPLETED_BUILDS; i++) {
+            long secKey = keys[order[i]];
             long jobId = JOB_SEQ.getAndIncrement();
             try {
                 pool.execute(() -> runBakeJob(
                     epoch, sceneKey, secKey, jobId, snap, level, modelSet, fluidSet, blockColors, ao, cutoutLeaves));
                 st.inFlightJobs.put(secKey, jobId);
-                it.remove();
+                st.pendingSections.remove(secKey);
             } catch (RejectedExecutionException ex) {
-                // Bounded queue is full; leave remaining sections pending for the next frame.
                 break;
             }
         }
@@ -1201,7 +1491,7 @@ public final class Mc264PosedBlockScene {
         synchronized (Mc264PosedBlockScene.class) {
             ex = executor;
             if (ex != null && !ex.isShutdown()) return ex;
-            int threads = Math.clamp(Runtime.getRuntime().availableProcessors() / 2, 1, 4);
+            int threads = Math.clamp(Runtime.getRuntime().availableProcessors() / 2, 1, 8);
             ex = new ThreadPoolExecutor(
                 threads, threads,
                 30L, TimeUnit.SECONDS,
@@ -1318,22 +1608,43 @@ public final class Mc264PosedBlockScene {
             }
         }
         if (EPOCH.get() == epoch) {
+            COMPLETED_BUILDS_COUNT.incrementAndGet();
             COMPLETED_BUILDS.offer(new CompiledSectionResult(epoch, sceneKey, secKey, jobId, out));
         }
     }
 
-    // ---- Immutable scene snapshot + lazy scene-local lighting ----
+    // ---- Immutable section-native scene snapshot + lazy scene-local lighting ----
 
-    private static final class SceneSnapshot {
-        final Long2ObjectOpenHashMap<BlockState> blocks;
+    static final class SectionEmissives {
+        static final SectionEmissives EMPTY = new SectionEmissives(new long[0], new byte[0], 0L);
+        final long[] keys;
+        final byte[] lvls;
+        final long hash;
+
+        SectionEmissives(long[] keys, byte[] lvls, long hash) {
+            this.keys = keys;
+            this.lvls = lvls;
+            this.hash = hash;
+        }
+    }
+
+    static final class SceneSnapshot {
+        private static final int[] DIR_X = { 1, -1, 0, 0, 0, 0 };
+        private static final int[] DIR_Y = { 0, 0, 1, -1, 0, 0 };
+        private static final int[] DIR_Z = { 0, 0, 0, 0, 1, -1 };
+
+        final Long2ObjectOpenHashMap<Mc264BlockScene.SceneSection> sections;
+        final LongOpenHashSet opaqueSections;
         final LongOpenHashSet occupiedSections;
         final LongOpenHashSet waterSections;
         final LongOpenHashSet colorShadowSections;
-        final long[] emissiveKeys;
-        final byte[] emissiveLevels;
+        final LongOpenHashSet emissiveSections;
+        final Long2ObjectOpenHashMap<SectionEmissives> emissiveBySection;
+        final LongOpenHashSet dirtyOut;
         final long emissiveHash;
         final boolean noFluid;
         final boolean biomeTint;
+        final boolean hasSkyLight;
         final boolean hasHome;
         final int homeX;
         final int homeY;
@@ -1347,29 +1658,35 @@ public final class Mc264PosedBlockScene {
         private int skyOx, skyOy, skyOz, skySx, skySy, skySz;
 
         private SceneSnapshot(
-            Long2ObjectOpenHashMap<BlockState> blocks,
+            Long2ObjectOpenHashMap<Mc264BlockScene.SceneSection> sections,
+            LongOpenHashSet opaqueSections,
             LongOpenHashSet occupiedSections,
             LongOpenHashSet waterSections,
             LongOpenHashSet colorShadowSections,
-            long[] emissiveKeys,
-            byte[] emissiveLevels,
+            LongOpenHashSet emissiveSections,
+            Long2ObjectOpenHashMap<SectionEmissives> emissiveBySection,
+            LongOpenHashSet dirtyOut,
             long emissiveHash,
             boolean noFluid,
             boolean biomeTint,
+            boolean hasSkyLight,
             boolean hasHome,
             int homeX, int homeY, int homeZ,
             int minX, int minY, int minZ, int maxX, int maxY, int maxZ,
             boolean hasBounds
         ) {
-            this.blocks = blocks;
+            this.sections = sections;
+            this.opaqueSections = opaqueSections;
             this.occupiedSections = occupiedSections;
             this.waterSections = waterSections;
             this.colorShadowSections = colorShadowSections;
-            this.emissiveKeys = emissiveKeys;
-            this.emissiveLevels = emissiveLevels;
+            this.emissiveSections = emissiveSections;
+            this.emissiveBySection = emissiveBySection;
+            this.dirtyOut = dirtyOut;
             this.emissiveHash = emissiveHash;
             this.noFluid = noFluid;
             this.biomeTint = biomeTint;
+            this.hasSkyLight = hasSkyLight;
             this.hasHome = hasHome;
             this.homeX = homeX;
             this.homeY = homeY;
@@ -1383,268 +1700,250 @@ public final class Mc264PosedBlockScene {
             this.hasBounds = hasBounds;
         }
 
-        private static BlockState resolveState(int sid, int tint, boolean noFluid) {
-            if (sid <= 0 || (tint & 0xFF) == 0) return null;
-            BlockState st = Block.stateById(sid);
-            if (st == null || st.isAir()) return null;
-            if (noFluid && !st.getFluidState().isEmpty()) {
-                if (st.getRenderShape() == RenderShape.INVISIBLE) return null;
-                if (st.hasProperty(BlockStateProperties.WATERLOGGED)) {
-                    st = st.setValue(BlockStateProperties.WATERLOGGED, Boolean.FALSE);
-                }
+        private static BlockState applyNoFluidIfNeeded(BlockState st, boolean noFluid) {
+            if (!noFluid || st == null || st.isAir() || st.getFluidState().isEmpty()) return st;
+            if (st.getRenderShape() == RenderShape.INVISIBLE) return Blocks.AIR.defaultBlockState();
+            if (st.hasProperty(BlockStateProperties.WATERLOGGED)) {
+                return st.setValue(BlockStateProperties.WATERLOGGED, Boolean.FALSE);
             }
             return st;
         }
 
-        private static boolean isWaterState(BlockState st, boolean noFluid) {
-            return (!noFluid && st.getFluidState().getType() instanceof WaterFluid)
-                || st.getBlock() == Blocks.WATER_CAULDRON;
-        }
-
-        static SceneSnapshot build(Mc264BlockScene.PosedSyncDelta d, SceneSnapshot prev) {
-            if (!d.incremental()) {
-                return buildFull(d);
-            }
-            if (prev == null) {
-                throw new IllegalStateException("incremental posed delta requires a previous SceneSnapshot");
-            }
-            return buildIncremental(d, prev);
-        }
-
-        private static SceneSnapshot buildIncremental(Mc264BlockScene.PosedSyncDelta d, SceneSnapshot prev) {
-            int n = d.count();
-            boolean noFluid = (d.flags() & ClientVfxCodec.SCENE_NO_FLUID) != 0;
-            boolean biomeTint = (d.flags() & ClientVfxCodec.SCENE_BIOME_TINT) != 0;
-            Long2ObjectOpenHashMap<BlockState> map = null;
-            LongOpenHashSet occ = null;
-            LongOpenHashSet waterSecs = null;
-            LongOpenHashSet colorSecs = null;
-            LongOpenHashSet recheckSecs = null;
-            LongOpenHashSet editedEmissives = null;
-
-            for (int i = 0; i < n; i++) {
-                int x = d.xs()[i];
-                int y = d.ys()[i];
-                int z = d.zs()[i];
-                long pk = Mc264BlockScene.packLocalPos(x, y, z);
-                BlockState newSt = resolveState(d.stateIds()[i], d.tints()[i], noFluid);
-                BlockState oldSt = (map != null ? map : prev.blocks).get(pk);
-                if (newSt == oldSt) continue;
-                if (map == null) {
-                    map = prev.blocks.clone();
-                    occ = prev.occupiedSections.clone();
-                    waterSecs = prev.waterSections.clone();
-                    colorSecs = prev.colorShadowSections.clone();
-                }
-                if (newSt != null) {
-                    map.put(pk, newSt);
-                } else {
-                    map.remove(pk);
-                }
-                long sk = Mc264BlockScene.packSectionKey(x >> 4, y >> 4, z >> 4);
-                boolean newWater = newSt != null && isWaterState(newSt, noFluid);
-                boolean newColor = newSt != null && isColorShadowCasterBlock(newSt.getBlock());
-                if (newSt != null) {
-                    occ.add(sk);
-                    if (newWater) waterSecs.add(sk);
-                    if (newColor) colorSecs.add(sk);
-                }
-                if (oldSt != null) {
-                    boolean lostOcc = newSt == null;
-                    boolean lostWater = !newWater && isWaterState(oldSt, noFluid);
-                    boolean lostColor = !newColor && isColorShadowCasterBlock(oldSt.getBlock());
-                    if (lostOcc || lostWater || lostColor) {
-                        if (recheckSecs == null) recheckSecs = new LongOpenHashSet();
-                        recheckSecs.add(sk);
-                    }
-                }
-                int oldEm = oldSt != null ? oldSt.getLightEmission() : 0;
-                int newEm = newSt != null ? newSt.getLightEmission() : 0;
-                if (oldEm != newEm) {
-                    if (editedEmissives == null) editedEmissives = new LongOpenHashSet();
-                    editedEmissives.add(pk);
-                }
-            }
-
-            if (map == null) {
-                // Visual-only delta (e.g. RGB tint change) left all resolved BlockStates identical.
-                return new SceneSnapshot(
-                    prev.blocks, prev.occupiedSections, prev.waterSections, prev.colorShadowSections,
-                    prev.emissiveKeys, prev.emissiveLevels, prev.emissiveHash, noFluid, biomeTint,
-                    d.hasHome(), d.homeX(), d.homeY(), d.homeZ(),
-                    d.minX(), d.minY(), d.minZ(), d.maxX(), d.maxY(), d.maxZ(), d.hasBounds()
-                );
-            }
-
-            if (recheckSecs != null) {
-                var sit = recheckSecs.iterator();
-                while (sit.hasNext()) {
-                    long sk = sit.nextLong();
-                    recomputeSectionFlags(map, sk, noFluid, occ, waterSecs, colorSecs);
-                }
-            }
-
-            long[] eKeys;
-            byte[] eLvls;
-            long eHash;
-            if (editedEmissives == null) {
-                eKeys = prev.emissiveKeys;
-                eLvls = prev.emissiveLevels;
-                eHash = prev.emissiveHash;
-            } else {
-                int maxCap = prev.emissiveKeys.length + editedEmissives.size();
-                eKeys = new long[maxCap];
-                eLvls = new byte[maxCap];
-                int eCount = 0;
-                eHash = 0x9E3779B97F4A7C15L;
-                for (int i = 0; i < prev.emissiveKeys.length; i++) {
-                    long pk = prev.emissiveKeys[i];
-                    if (editedEmissives.contains(pk)) continue;
-                    byte lvl = prev.emissiveLevels[i];
-                    eKeys[eCount] = pk;
-                    eLvls[eCount] = lvl;
-                    eCount++;
-                    int em = lvl & 0xFF;
-                    eHash ^= Long.rotateLeft(pk * 0xBF58476D1CE4E5B9L, em) + em;
-                }
-                var eit = editedEmissives.iterator();
-                while (eit.hasNext()) {
-                    long pk = eit.nextLong();
-                    BlockState st = map.get(pk);
-                    int em = st != null ? st.getLightEmission() : 0;
-                    if (em > 0) {
-                        int clamped = Math.min(15, em);
-                        eKeys[eCount] = pk;
-                        eLvls[eCount] = (byte) clamped;
-                        eCount++;
-                        eHash ^= Long.rotateLeft(pk * 0xBF58476D1CE4E5B9L, clamped) + clamped;
-                    }
-                }
-                if (eCount < eKeys.length) {
-                    eKeys = Arrays.copyOf(eKeys, eCount);
-                    eLvls = Arrays.copyOf(eLvls, eCount);
-                }
-            }
-
-            return new SceneSnapshot(
-                map, occ, waterSecs, colorSecs, eKeys, eLvls, eHash, noFluid, biomeTint,
-                d.hasHome(), d.homeX(), d.homeY(), d.homeZ(),
-                d.minX(), d.minY(), d.minZ(), d.maxX(), d.maxY(), d.maxZ(), d.hasBounds()
-            );
-        }
-
-        private static void recomputeSectionFlags(
-            Long2ObjectOpenHashMap<BlockState> map, long sk, boolean noFluid,
-            LongOpenHashSet occ, LongOpenHashSet waterSecs, LongOpenHashSet colorSecs
+        private static void classifySection(
+            Mc264BlockScene.SceneSection sec, long sk, boolean noFluid,
+            LongOpenHashSet opaqueSecs, LongOpenHashSet waterSecs,
+            LongOpenHashSet colorSecs, LongOpenHashSet emSecs,
+            Long2ObjectOpenHashMap<SectionEmissives> emBySec
         ) {
-            boolean needWater = waterSecs.contains(sk);
-            boolean needColor = colorSecs.contains(sk);
-            boolean hasOcc = false;
+            if (sec == null || sec.count() == 0 || sec.invisibleCount() >= sec.count()) {
+                opaqueSecs.remove(sk);
+                waterSecs.remove(sk);
+                colorSecs.remove(sk);
+                emSecs.remove(sk);
+                emBySec.remove(sk);
+                return;
+            }
+            boolean allOpaque = false;
             boolean hasWater = false;
             boolean hasColor = false;
-            int sx = Mc264BlockScene.unpackSectionX(sk);
-            int sy = Mc264BlockScene.unpackSectionY(sk);
-            int sz = Mc264BlockScene.unpackSectionZ(sk);
-            if (map.size() < 4096) {
-                ObjectIterator<Long2ObjectMap.Entry<BlockState>> it = map.long2ObjectEntrySet().fastIterator();
-                while (it.hasNext()) {
-                    Long2ObjectMap.Entry<BlockState> e = it.next();
-                    long pk = e.getLongKey();
-                    if ((((short) (pk >>> 32)) >> 4) != sx
-                        || (((short) (pk >>> 16)) >> 4) != sy
-                        || (((short) pk) >> 4) != sz) {
-                        continue;
-                    }
-                    BlockState st = e.getValue();
-                    hasOcc = true;
-                    if (needWater && !hasWater && isWaterState(st, noFluid)) hasWater = true;
-                    if (needColor && !hasColor && isColorShadowCasterBlock(st.getBlock())) hasColor = true;
-                    if ((!needWater || hasWater) && (!needColor || hasColor)) break;
+            boolean hasEm = false;
+            if (sec.isSparse()) {
+                for (int i = 0, sn = sec.sparseCount(); i < sn; i++) {
+                    if ((sec.sparseTintAt(i) & 0xFF) == 0) continue;
+                    int bits = stateMeta(sec.sparseStateAt(i));
+                    if ((!noFluid && (bits & META_WATER_FLUID) != 0) || (bits & META_WATER_CAULDRON) != 0) hasWater = true;
+                    if ((bits & META_COLOR_SHADOW) != 0) hasColor = true;
+                    if (metaEmissive(bits, noFluid) > 0) hasEm = true;
                 }
+            } else if (sec.isUniform()) {
+                int bits = stateMeta(sec.paletteState(1));
+                allOpaque = sec.invisibleCount() == 0 && metaOpaqueFull(bits, noFluid);
+                hasWater = (!noFluid && (bits & META_WATER_FLUID) != 0) || (bits & META_WATER_CAULDRON) != 0;
+                hasColor = (bits & META_COLOR_SHADOW) != 0;
+                hasEm = metaEmissive(bits, noFluid) > 0;
             } else {
-                int bx = sx << 4;
-                int by = sy << 4;
-                int bz = sz << 4;
-                outer:
-                for (int dy = 0; dy < 16; dy++) {
-                    int y = by + dy;
-                    if (y < Short.MIN_VALUE || y > Short.MAX_VALUE) continue;
-                    for (int dz = 0; dz < 16; dz++) {
-                        int z = bz + dz;
-                        if (z < Short.MIN_VALUE || z > Short.MAX_VALUE) continue;
-                        for (int dx = 0; dx < 16; dx++) {
-                            int x = bx + dx;
-                            if (x < Short.MIN_VALUE || x > Short.MAX_VALUE) continue;
-                            BlockState st = map.get(Mc264BlockScene.packLocalPos(x, y, z));
-                            if (st == null) continue;
-                            hasOcc = true;
-                            if (needWater && !hasWater && isWaterState(st, noFluid)) hasWater = true;
-                            if (needColor && !hasColor && isColorShadowCasterBlock(st.getBlock())) hasColor = true;
-                            if ((!needWater || hasWater) && (!needColor || hasColor)) break outer;
+                boolean palAllOpaque = sec.isFullAndVisible();
+                boolean palWater = false;
+                boolean palColor = false;
+                boolean palEm = false;
+                int plen = sec.paletteLen();
+                for (int p = 1; p < plen; p++) {
+                    int bits = stateMeta(sec.paletteState(p));
+                    if (!metaOpaqueFull(bits, noFluid)) palAllOpaque = false;
+                    if ((!noFluid && (bits & META_WATER_FLUID) != 0) || (bits & META_WATER_CAULDRON) != 0) palWater = true;
+                    if ((bits & META_COLOR_SHADOW) != 0) palColor = true;
+                    if (metaEmissive(bits, noFluid) > 0) palEm = true;
+                }
+                if (palAllOpaque && !palWater && !palColor && !palEm) {
+                    allOpaque = true;
+                } else if (!palWater && !palColor && !palEm && sec.invisibleCount() == 0 && sec.count() == Mc264BlockScene.SceneSection.VOL) {
+                    allOpaque = palAllOpaque;
+                } else {
+                    // Verify visible cells directly to avoid dead palette entries or alpha == 0 stale flags.
+                    allOpaque = sec.isFullAndVisible();
+                    for (int idx = 0; idx < Mc264BlockScene.SceneSection.VOL; idx++) {
+                        int sid = sec.getStateId(idx);
+                        if (sid <= 0 || (sec.getTint(idx) & 0xFF) == 0) { allOpaque = false; continue; }
+                        int bits = stateMeta(sid);
+                        if (!metaOpaqueFull(bits, noFluid)) allOpaque = false;
+                        if ((!noFluid && (bits & META_WATER_FLUID) != 0) || (bits & META_WATER_CAULDRON) != 0) hasWater = true;
+                        if ((bits & META_COLOR_SHADOW) != 0) hasColor = true;
+                        if (metaEmissive(bits, noFluid) > 0) hasEm = true;
+                        if (!allOpaque && (!palWater || hasWater) && (!palColor || hasColor) && (!palEm || hasEm)) {
+                            break;
                         }
                     }
                 }
             }
-            if (!hasOcc) occ.remove(sk);
-            if (needWater && !hasWater) waterSecs.remove(sk);
-            if (needColor && !hasColor) colorSecs.remove(sk);
+            if (allOpaque) opaqueSecs.add(sk); else opaqueSecs.remove(sk);
+            if (hasWater) waterSecs.add(sk); else waterSecs.remove(sk);
+            if (hasColor) colorSecs.add(sk); else colorSecs.remove(sk);
+            if (hasEm) {
+                emSecs.add(sk);
+                SectionEmissives se = buildSectionEmissives(sec, sk, noFluid);
+                if (se.keys.length > 0) emBySec.put(sk, se);
+                else { emSecs.remove(sk); emBySec.remove(sk); }
+            } else {
+                emSecs.remove(sk);
+                emBySec.remove(sk);
+            }
         }
 
-        private static SceneSnapshot buildFull(Mc264BlockScene.PosedSyncDelta d) {
-            int n = d.count();
+        private static SectionEmissives buildSectionEmissives(Mc264BlockScene.SceneSection sec, long sk, boolean noFluid) {
+            int bx = Mc264BlockScene.unpackSectionX(sk) << 4;
+            int by = Mc264BlockScene.unpackSectionY(sk) << 4;
+            int bz = Mc264BlockScene.unpackSectionZ(sk) << 4;
+            long[] eKeys = new long[8];
+            byte[] eLvls = new byte[8];
+            int eCount = 0;
+            long h = 0L;
+            if (sec.isSparse()) {
+                for (int i = 0, sn = sec.sparseCount(); i < sn; i++) {
+                    if ((sec.sparseTintAt(i) & 0xFF) == 0) continue;
+                    int sid = sec.sparseStateAt(i);
+                    int em = metaEmissive(stateMeta(sid), noFluid);
+                    if (em > 0) {
+                        if (eCount == eKeys.length) {
+                            eKeys = Arrays.copyOf(eKeys, eKeys.length * 2);
+                            eLvls = Arrays.copyOf(eLvls, eLvls.length * 2);
+                        }
+                        int idx = sec.sparseIndexAt(i);
+                        long pk = Mc264BlockScene.packLocalPos(bx + (idx & 15), by + (idx >>> 8), bz + ((idx >>> 4) & 15));
+                        eKeys[eCount] = pk;
+                        eLvls[eCount] = (byte) em;
+                        eCount++;
+                        h ^= Long.rotateLeft(pk * 0xBF58476D1CE4E5B9L, em) + em;
+                    }
+                }
+            } else {
+                for (int idx = 0; idx < Mc264BlockScene.SceneSection.VOL; idx++) {
+                    int sid = sec.getStateId(idx);
+                    if (sid <= 0 || (sec.getTint(idx) & 0xFF) == 0) continue;
+                    int em = metaEmissive(stateMeta(sid), noFluid);
+                    if (em > 0) {
+                        if (eCount == eKeys.length) {
+                            eKeys = Arrays.copyOf(eKeys, eKeys.length * 2);
+                            eLvls = Arrays.copyOf(eLvls, eLvls.length * 2);
+                        }
+                        long pk = Mc264BlockScene.packLocalPos(bx + (idx & 15), by + (idx >>> 8), bz + ((idx >>> 4) & 15));
+                        eKeys[eCount] = pk;
+                        eLvls[eCount] = (byte) em;
+                        eCount++;
+                        h ^= Long.rotateLeft(pk * 0xBF58476D1CE4E5B9L, em) + em;
+                    }
+                }
+            }
+            if (eCount == 0) return SectionEmissives.EMPTY;
+            return new SectionEmissives(
+                eCount < eKeys.length ? Arrays.copyOf(eKeys, eCount) : eKeys,
+                eCount < eLvls.length ? Arrays.copyOf(eLvls, eCount) : eLvls,
+                h);
+        }
+
+        private static boolean isBuriedOpaque(long sk, LongOpenHashSet opaqueSecs) {
+            if (!opaqueSecs.contains(sk)) return false;
+            int sx = Mc264BlockScene.unpackSectionX(sk);
+            int sy = Mc264BlockScene.unpackSectionY(sk);
+            int sz = Mc264BlockScene.unpackSectionZ(sk);
+            for (int d = 0; d < 6; d++) {
+                if (!opaqueSecs.contains(Mc264BlockScene.packSectionKey(sx + DIR_X[d], sy + DIR_Y[d], sz + DIR_Z[d]))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        static SceneSnapshot build(
+            Mc264BlockScene.PosedSectionSnapshot d, SceneSnapshot prev, boolean hasSky, boolean fullRebuild
+        ) {
             boolean noFluid = (d.flags() & ClientVfxCodec.SCENE_NO_FLUID) != 0;
             boolean biomeTint = (d.flags() & ClientVfxCodec.SCENE_BIOME_TINT) != 0;
-            Long2ObjectOpenHashMap<BlockState> map = new Long2ObjectOpenHashMap<>(Math.max(16, n));
-            LongOpenHashSet occ = new LongOpenHashSet();
-            LongOpenHashSet waterSecs = new LongOpenHashSet();
-            LongOpenHashSet colorSecs = new LongOpenHashSet();
-            for (int i = 0; i < n; i++) {
-                BlockState st = resolveState(d.stateIds()[i], d.tints()[i], noFluid);
-                if (st == null) continue;
-                int x = d.xs()[i];
-                int y = d.ys()[i];
-                int z = d.zs()[i];
-                long sk = Mc264BlockScene.packSectionKey(x >> 4, y >> 4, z >> 4);
-                map.put(Mc264BlockScene.packLocalPos(x, y, z), st);
-                occ.add(sk);
-                if (isWaterState(st, noFluid)) {
-                    waterSecs.add(sk);
+            Long2ObjectOpenHashMap<Mc264BlockScene.SceneSection> secs = d.sections();
+
+            LongOpenHashSet opaqueSecs;
+            LongOpenHashSet occ;
+            LongOpenHashSet waterSecs;
+            LongOpenHashSet colorSecs;
+            LongOpenHashSet emSecs;
+            Long2ObjectOpenHashMap<SectionEmissives> emBySec;
+            LongOpenHashSet dirtyOut = new LongOpenHashSet();
+            long eHash;
+
+            if (fullRebuild || prev == null) {
+                opaqueSecs = new LongOpenHashSet();
+                occ = new LongOpenHashSet();
+                waterSecs = new LongOpenHashSet();
+                colorSecs = new LongOpenHashSet();
+                emSecs = new LongOpenHashSet();
+                emBySec = new Long2ObjectOpenHashMap<>();
+                eHash = 0x9E3779B97F4A7C15L;
+                ObjectIterator<Long2ObjectMap.Entry<Mc264BlockScene.SceneSection>> it = secs.long2ObjectEntrySet().fastIterator();
+                while (it.hasNext()) {
+                    Long2ObjectMap.Entry<Mc264BlockScene.SceneSection> e = it.next();
+                    long sk = e.getLongKey();
+                    classifySection(e.getValue(), sk, noFluid, opaqueSecs, waterSecs, colorSecs, emSecs, emBySec);
+                    SectionEmissives se = emBySec.get(sk);
+                    if (se != null) eHash ^= se.hash;
                 }
-                if (isColorShadowCasterBlock(st.getBlock())) {
-                    colorSecs.add(sk);
-                }
-            }
-            long[] eKeys = new long[0];
-            byte[] eLvls = new byte[0];
-            int eCount = 0;
-            long eHash = 0x9E3779B97F4A7C15L;
-            ObjectIterator<Long2ObjectMap.Entry<BlockState>> it = map.long2ObjectEntrySet().fastIterator();
-            while (it.hasNext()) {
-                Long2ObjectMap.Entry<BlockState> e = it.next();
-                int em = e.getValue().getLightEmission();
-                if (em > 0) {
-                    if (eCount == eKeys.length) {
-                        int nc = Math.max(8, eKeys.length * 2);
-                        eKeys = Arrays.copyOf(eKeys, nc);
-                        eLvls = Arrays.copyOf(eLvls, nc);
+                ObjectIterator<Long2ObjectMap.Entry<Mc264BlockScene.SceneSection>> it2 = secs.long2ObjectEntrySet().fastIterator();
+                while (it2.hasNext()) {
+                    Long2ObjectMap.Entry<Mc264BlockScene.SceneSection> e = it2.next();
+                    long sk = e.getLongKey();
+                    if (e.getValue().count() > 0 && !isBuriedOpaque(sk, opaqueSecs)) {
+                        occ.add(sk);
                     }
-                    long pk = e.getLongKey();
-                    int clamped = Math.min(15, em);
-                    eKeys[eCount] = pk;
-                    eLvls[eCount] = (byte) clamped;
-                    eCount++;
-                    eHash ^= Long.rotateLeft(pk * 0xBF58476D1CE4E5B9L, clamped) + clamped;
+                }
+            } else {
+                opaqueSecs = prev.opaqueSections.clone();
+                occ = prev.occupiedSections.clone();
+                waterSecs = prev.waterSections.clone();
+                colorSecs = prev.colorShadowSections.clone();
+                emSecs = prev.emissiveSections.clone();
+                emBySec = prev.emissiveBySection.clone();
+                eHash = prev.emissiveHash;
+                for (long sk : d.dirtySections()) {
+                    dirtyOut.add(sk);
+                    SectionEmissives oldSe = emBySec.get(sk);
+                    if (oldSe != null) eHash ^= oldSe.hash;
+                    classifySection(secs.get(sk), sk, noFluid, opaqueSecs, waterSecs, colorSecs, emSecs, emBySec);
+                    SectionEmissives newSe = emBySec.get(sk);
+                    if (newSe != null) eHash ^= newSe.hash;
+                }
+                // Re-evaluate buried status of dirty sections and their 6 neighbors.
+                for (long sk : d.dirtySections()) {
+                    updateOccupancyFor(secs, opaqueSecs, occ, dirtyOut, sk);
+                    int sx = Mc264BlockScene.unpackSectionX(sk);
+                    int sy = Mc264BlockScene.unpackSectionY(sk);
+                    int sz = Mc264BlockScene.unpackSectionZ(sk);
+                    for (int dir = 0; dir < 6; dir++) {
+                        long nk = Mc264BlockScene.packSectionKey(sx + DIR_X[dir], sy + DIR_Y[dir], sz + DIR_Z[dir]);
+                        updateOccupancyFor(secs, opaqueSecs, occ, dirtyOut, nk);
+                    }
                 }
             }
-            if (eCount < eKeys.length) {
-                eKeys = Arrays.copyOf(eKeys, eCount);
-                eLvls = Arrays.copyOf(eLvls, eCount);
-            }
+
             return new SceneSnapshot(
-                map, occ, waterSecs, colorSecs, eKeys, eLvls, eHash, noFluid, biomeTint,
+                secs, opaqueSecs, occ, waterSecs, colorSecs, emSecs, emBySec, dirtyOut,
+                eHash, noFluid, biomeTint, hasSky,
                 d.hasHome(), d.homeX(), d.homeY(), d.homeZ(),
                 d.minX(), d.minY(), d.minZ(), d.maxX(), d.maxY(), d.maxZ(), d.hasBounds()
             );
+        }
+
+        private static void updateOccupancyFor(
+            Long2ObjectOpenHashMap<Mc264BlockScene.SceneSection> secs,
+            LongOpenHashSet opaqueSecs,
+            LongOpenHashSet occ,
+            LongOpenHashSet dirtyOut,
+            long sk
+        ) {
+            Mc264BlockScene.SceneSection sec = secs.get(sk);
+            boolean shouldOcc = sec != null && sec.count() > 0 && !isBuriedOpaque(sk, opaqueSecs);
+            if (shouldOcc) {
+                if (occ.add(sk)) dirtyOut.add(sk);
+            } else {
+                if (occ.remove(sk)) dirtyOut.add(sk);
+            }
         }
 
         BlockState stateAt(int lx, int ly, int lz) {
@@ -1653,36 +1952,71 @@ public final class Mc264PosedBlockScene {
                 || lz < Short.MIN_VALUE || lz > Short.MAX_VALUE) {
                 return Blocks.AIR.defaultBlockState();
             }
-            BlockState st = blocks.get(Mc264BlockScene.packLocalPos(lx, ly, lz));
-            return st != null ? st : Blocks.AIR.defaultBlockState();
+            Mc264BlockScene.SceneSection sec = sections.get(Mc264BlockScene.packSectionKey(lx >> 4, ly >> 4, lz >> 4));
+            if (sec == null) return Blocks.AIR.defaultBlockState();
+            int idx = Mc264BlockScene.SceneSection.cellIndex(lx & 15, ly & 15, lz & 15);
+            int sid = sec.getStateId(idx);
+            if (sid <= 0 || (sec.getTint(idx) & 0xFF) == 0) return Blocks.AIR.defaultBlockState();
+            return applyNoFluidIfNeeded(Block.stateById(sid), noFluid);
+        }
+
+        int dampeningAt(int lx, int ly, int lz) {
+            if (lx < Short.MIN_VALUE || lx > Short.MAX_VALUE
+                || ly < Short.MIN_VALUE || ly > Short.MAX_VALUE
+                || lz < Short.MIN_VALUE || lz > Short.MAX_VALUE) {
+                return 1;
+            }
+            Mc264BlockScene.SceneSection sec = sections.get(Mc264BlockScene.packSectionKey(lx >> 4, ly >> 4, lz >> 4));
+            if (sec == null) return 1;
+            int idx = Mc264BlockScene.SceneSection.cellIndex(lx & 15, ly & 15, lz & 15);
+            int sid = sec.getStateId(idx);
+            if (sid <= 0 || (sec.getTint(idx) & 0xFF) == 0) return 1;
+            return Math.max(1, metaDampening(stateMeta(sid), noFluid));
         }
 
         void ensureLighting() {
             if (lightReady) return;
             synchronized (this) {
                 if (lightReady) return;
-                computeBlockLight();
-                computeSkyLight();
+                if (!emissiveBySection.isEmpty()) {
+                    computeBlockLight();
+                }
+                if (hasSkyLight) {
+                    computeSkyLight();
+                }
                 lightReady = true;
             }
         }
 
         private void computeBlockLight() {
-            if (emissiveKeys.length == 0) return;
-            Long2ByteOpenHashMap bl = new Long2ByteOpenHashMap(Math.min(MAX_BLOCK_LIGHT_CELLS, emissiveKeys.length * 64));
-            bl.defaultReturnValue((byte) 0);
-            LongArrayFIFOQueue q = new LongArrayFIFOQueue(emissiveKeys.length * 8);
-            for (int i = 0; i < emissiveKeys.length; i++) {
-                long pk = emissiveKeys[i];
-                byte lv = emissiveLevels[i];
-                if (lv > bl.get(pk)) {
-                    bl.put(pk, lv);
-                    q.enqueue(pk);
+            int totalEmitters = 0;
+            ObjectIterator<SectionEmissives> cit = emissiveBySection.values().iterator();
+            while (cit.hasNext()) {
+                totalEmitters += cit.next().keys.length;
+                if (totalEmitters >= MAX_BLOCK_LIGHT_CELLS) {
+                    totalEmitters = MAX_BLOCK_LIGHT_CELLS;
+                    break;
                 }
             }
-            final int[] dx = { 1, -1, 0, 0, 0, 0 };
-            final int[] dy = { 0, 0, 1, -1, 0, 0 };
-            final int[] dz = { 0, 0, 0, 0, 1, -1 };
+            if (totalEmitters == 0) return;
+            int initCap = Math.min(MAX_BLOCK_LIGHT_CELLS, Math.max(64, totalEmitters * 2));
+            Long2ByteOpenHashMap bl = new Long2ByteOpenHashMap(initCap);
+            bl.defaultReturnValue((byte) 0);
+            LongArrayFIFOQueue q = new LongArrayFIFOQueue(initCap);
+            ObjectIterator<SectionEmissives> it = emissiveBySection.values().iterator();
+            outer:
+            while (it.hasNext()) {
+                SectionEmissives se = it.next();
+                for (int i = 0; i < se.keys.length; i++) {
+                    if (bl.size() >= MAX_BLOCK_LIGHT_CELLS) break outer;
+                    long pk = se.keys[i];
+                    byte lv = se.lvls[i];
+                    if (lv > bl.get(pk)) {
+                        bl.put(pk, lv);
+                        q.enqueue(pk);
+                    }
+                }
+            }
             while (!q.isEmpty() && bl.size() < MAX_BLOCK_LIGHT_CELLS) {
                 long pk = q.dequeueLong();
                 int cur = bl.get(pk) & 0xFF;
@@ -1691,19 +2025,17 @@ public final class Mc264PosedBlockScene {
                 int y = (short) (pk >>> 16);
                 int z = (short) pk;
                 for (int d = 0; d < 6; d++) {
-                    int nx = x + dx[d];
-                    int ny = y + dy[d];
-                    int nz = z + dz[d];
+                    int nx = x + DIR_X[d];
+                    int ny = y + DIR_Y[d];
+                    int nz = z + DIR_Z[d];
                     if (nx < Short.MIN_VALUE || nx > Short.MAX_VALUE
                         || ny < Short.MIN_VALUE || ny > Short.MAX_VALUE
                         || nz < Short.MIN_VALUE || nz > Short.MAX_VALUE) {
                         continue;
                     }
-                    long nk = Mc264BlockScene.packLocalPos(nx, ny, nz);
-                    BlockState ns = blocks.get(nk);
-                    int damp = ns != null ? Math.max(1, ns.getLightDampening()) : 1;
-                    int next = cur - damp;
+                    int next = cur - dampeningAt(nx, ny, nz);
                     if (next <= 0) continue;
+                    long nk = Mc264BlockScene.packLocalPos(nx, ny, nz);
                     if (next > (bl.get(nk) & 0xFF)) {
                         bl.put(nk, (byte) next);
                         q.enqueue(nk);
@@ -1729,23 +2061,43 @@ public final class Mc264PosedBlockScene {
             int sz = (int) szL;
             int vol = sx * sy * sz;
             byte[] damp = new byte[vol];
-            Arrays.fill(damp, (byte) 0);
-            ObjectIterator<Long2ObjectMap.Entry<BlockState>> it = blocks.long2ObjectEntrySet().fastIterator();
-            while (it.hasNext()) {
-                Long2ObjectMap.Entry<BlockState> e = it.next();
-                long pk = e.getLongKey();
-                int x = ((short) (pk >>> 32)) - ox;
-                int y = ((short) (pk >>> 16)) - oy;
-                int z = ((short) pk) - oz;
-                if (x >= 0 && x < sx && y >= 0 && y < sy && z >= 0 && z < sz) {
-                    damp[(y * sz + z) * sx + x] = (byte) Math.clamp(e.getValue().getLightDampening(), 0, 15);
+            ObjectIterator<Long2ObjectMap.Entry<Mc264BlockScene.SceneSection>> sit = sections.long2ObjectEntrySet().fastIterator();
+            while (sit.hasNext()) {
+                Long2ObjectMap.Entry<Mc264BlockScene.SceneSection> se = sit.next();
+                Mc264BlockScene.SceneSection sec = se.getValue();
+                if (sec.count() == 0) continue;
+                long sk = se.getLongKey();
+                int bx = Mc264BlockScene.unpackSectionX(sk) << 4;
+                int by = Mc264BlockScene.unpackSectionY(sk) << 4;
+                int bz = Mc264BlockScene.unpackSectionZ(sk) << 4;
+                if (sec.isSparse()) {
+                    for (int si = 0, sn = sec.sparseCount(); si < sn; si++) {
+                        if ((sec.sparseTintAt(si) & 0xFF) == 0) continue;
+                        int idx = sec.sparseIndexAt(si);
+                        int x = bx + (idx & 15) - ox;
+                        int y = by + (idx >>> 8) - oy;
+                        int z = bz + ((idx >>> 4) & 15) - oz;
+                        if (x >= 0 && x < sx && y >= 0 && y < sy && z >= 0 && z < sz) {
+                            damp[(y * sz + z) * sx + x] = (byte) metaDampening(stateMeta(sec.sparseStateAt(si)), noFluid);
+                        }
+                    }
+                    continue;
+                }
+                for (int idx = 0; idx < Mc264BlockScene.SceneSection.VOL; idx++) {
+                    int sid = sec.getStateId(idx);
+                    if (sid <= 0 || (sec.getTint(idx) & 0xFF) == 0) continue;
+                    int x = bx + (idx & 15) - ox;
+                    int y = by + (idx >>> 8) - oy;
+                    int z = bz + ((idx >>> 4) & 15) - oz;
+                    if (x >= 0 && x < sx && y >= 0 && y < sy && z >= 0 && z < sz) {
+                        damp[(y * sz + z) * sx + x] = (byte) metaDampening(stateMeta(sid), noFluid);
+                    }
                 }
             }
             byte[] sky = new byte[vol];
             int[] queue = new int[vol];
             int head = 0;
             int tail = 0;
-            // Seed 15 inward from all 6 faces so rotating exterior surfaces stay at 15 while enclosed rooms stay dark.
             for (int y = 0; y < sy; y++) {
                 for (int z = 0; z < sz; z++) {
                     for (int x = 0; x < sx; x++) {
@@ -1834,6 +2186,7 @@ public final class Mc264PosedBlockScene {
         }
 
         int skyLightAt(int lx, int ly, int lz) {
+            if (!hasSkyLight) return 0;
             byte[] sg = this.skyGrid;
             if (sg != null) {
                 int x = lx - skyOx;
@@ -1850,17 +2203,46 @@ public final class Mc264PosedBlockScene {
         private final ClientLevel clientLevel;
         private final SceneSnapshot snap;
         private final CardinalLighting lighting;
+        private final int baseSx;
+        private final int baseSy;
+        private final int baseSz;
+        private final Mc264BlockScene.SceneSection[] secCache = new Mc264BlockScene.SceneSection[27];
 
         SceneRenderSectionRegion(ClientLevel level, SectionPos secPos, SceneSnapshot snap) {
             super(level, secPos.x() - 1, secPos.y() - 1, secPos.z() - 1, EmptySections.ARRAY);
             this.clientLevel = level;
             this.snap = snap;
             this.lighting = level.cardinalLighting();
+            this.baseSx = secPos.x() - 1 - (snap.homeX >> 4);
+            this.baseSy = secPos.y() - 1 - (snap.homeY >> 4);
+            this.baseSz = secPos.z() - 1 - (snap.homeZ >> 4);
+            for (int dy = 0; dy < 3; dy++) {
+                for (int dz = 0; dz < 3; dz++) {
+                    for (int dx = 0; dx < 3; dx++) {
+                        long sk = Mc264BlockScene.packSectionKey(baseSx + dx, baseSy + dy, baseSz + dz);
+                        secCache[(dy * 3 + dz) * 3 + dx] = snap.sections.get(sk);
+                    }
+                }
+            }
         }
 
         @Override
         public BlockState getBlockState(BlockPos pos) {
-            return snap.stateAt(pos.getX() - snap.homeX, pos.getY() - snap.homeY, pos.getZ() - snap.homeZ);
+            int lx = pos.getX() - snap.homeX;
+            int ly = pos.getY() - snap.homeY;
+            int lz = pos.getZ() - snap.homeZ;
+            int dx = (lx >> 4) - baseSx;
+            int dy = (ly >> 4) - baseSy;
+            int dz = (lz >> 4) - baseSz;
+            if ((dx | dy | dz) >= 0 && dx < 3 && dy < 3 && dz < 3) {
+                Mc264BlockScene.SceneSection sec = secCache[(dy * 3 + dz) * 3 + dx];
+                if (sec == null) return Blocks.AIR.defaultBlockState();
+                int idx = Mc264BlockScene.SceneSection.cellIndex(lx & 15, ly & 15, lz & 15);
+                int sid = sec.getStateId(idx);
+                if (sid <= 0 || (sec.getTint(idx) & 0xFF) == 0) return Blocks.AIR.defaultBlockState();
+                return SceneSnapshot.applyNoFluidIfNeeded(Block.stateById(sid), snap.noFluid);
+            }
+            return snap.stateAt(lx, ly, lz);
         }
 
         @Override
@@ -1939,7 +2321,7 @@ public final class Mc264PosedBlockScene {
     public static void prepareFrame(LevelRenderState levelRenderState) {
         if (preparedThisFrame) return;
         if (!hasActivePoses && COMPLETED_BUILDS.isEmpty() && PENDING_CLOSE.isEmpty()
-            && RETIRED_BUFFERS.isEmpty() && RETIRED_RANGES.isEmpty()) {
+            && RETIRED_BUFFERS.isEmpty() && !hasRetiredRanges) {
             return;
         }
         preparedThisFrame = true;
@@ -1971,6 +2353,16 @@ public final class Mc264PosedBlockScene {
         if (mc == null || device == null) return;
         CommandEncoder encoder = device.createCommandEncoder();
 
+        if (hasActivePoses) {
+            synchronized (STATE_LOCK) {
+                for (int qi = 0, qn = QUEUED_POSES.size(); qi < qn; qi++) {
+                    PoseCmd qc = QUEUED_POSES.get(qi);
+                    PosedSceneState qst = SCENE_STATES.get(Mc264BlockScene.sceneKey(qc.slot(), qc.sceneId()));
+                    if (qst != null) qst.lastActiveFrame = frameCounter;
+                }
+            }
+        }
+
         drainCompletedBuilds(device, encoder);
 
         if (!hasActivePoses || !isAvailable(mc)) return;
@@ -1984,15 +2376,23 @@ public final class Mc264PosedBlockScene {
         double maxRenderDist = (mc.options != null ? mc.options.getEffectiveRenderDistance() : 12) * 16.0 + 32.0;
         boolean collectShadows = Mc264Adapter.isBloodstreamNativeActive();
 
-        ArrayList<PoseCmd> poses;
+        POSES_SCRATCH.clear();
         synchronized (STATE_LOCK) {
+            lastCamX = camPos.x;
+            lastCamY = camPos.y;
+            lastCamZ = camPos.z;
+            hasLastCam = true;
             if (QUEUED_POSES.isEmpty()) return;
-            poses = new ArrayList<>(QUEUED_POSES);
+            POSES_SCRATCH.addAll(QUEUED_POSES);
         }
 
-        ArrayList<PendingDraw> solidDraws = new ArrayList<>();
-        ArrayList<PendingDraw> cutoutDraws = new ArrayList<>();
-        ArrayList<PendingDraw> transDraws = new ArrayList<>();
+        SOLID_DRAWS_SCRATCH.clear();
+        CUTOUT_DRAWS_SCRATCH.clear();
+        TRANS_DRAWS_SCRATCH.clear();
+        ArrayList<PoseCmd> poses = POSES_SCRATCH;
+        ArrayList<PendingDraw> solidDraws = SOLID_DRAWS_SCRATCH;
+        ArrayList<PendingDraw> cutoutDraws = CUTOUT_DRAWS_SCRATCH;
+        ArrayList<PendingDraw> transDraws = TRANS_DRAWS_SCRATCH;
         int instCount = 0;
         int maxSeqIdx = 0;
         float[] mat12 = new float[12];
@@ -2089,6 +2489,9 @@ public final class Mc264PosedBlockScene {
                     continue;
                 }
 
+                if (sceneInCam || wantShadow) {
+                    st.lastVisibleFrame = frameCounter;
+                }
                 if (sceneInCam) {
                     RESOLVED_POSES.add(new ResolvedPose(
                         cmd.slot(), cmd.sceneId(), cmd.flags(),
@@ -2218,23 +2621,32 @@ public final class Mc264PosedBlockScene {
                     }
                 }
             }
+            evictStaleEasedLight();
         }
 
-        evictStaleEasedLight();
         if (instCount == 0) return;
 
         // Sort translucent section-instances back-to-front by camera distance.
         int totalSortedIndices = 0;
         if (!transDraws.isEmpty()) {
+            boolean anyCentroids = false;
+            for (int i = 0, tn = transDraws.size(); i < tn; i++) {
+                if (transDraws.get(i).centroids != null && transDraws.get(i).faceCount > 0) {
+                    anyCentroids = true;
+                    break;
+                }
+            }
             transDraws.sort(Comparator.comparingDouble((PendingDraw d) -> d.distSq).reversed());
-            // Allocate bounded per-quad sorting budget to the closest translucent sections first.
-            int sortedQuads = 0;
-            for (int i = transDraws.size() - 1; i >= 0; i--) {
-                PendingDraw d = transDraws.get(i);
-                if (d.centroids != null && d.faceCount > 0 && sortedQuads + d.faceCount <= MAX_SORTED_TRANSLUCENT_QUADS) {
-                    d.sortedFirstIndex = totalSortedIndices;
-                    totalSortedIndices += d.faceCount * 6;
-                    sortedQuads += d.faceCount;
+            if (anyCentroids) {
+                // Allocate bounded per-quad sorting budget to the closest translucent sections first.
+                int sortedQuads = 0;
+                for (int i = transDraws.size() - 1; i >= 0; i--) {
+                    PendingDraw d = transDraws.get(i);
+                    if (d.centroids != null && d.faceCount > 0 && sortedQuads + d.faceCount <= MAX_SORTED_TRANSLUCENT_QUADS) {
+                        d.sortedFirstIndex = totalSortedIndices;
+                        totalSortedIndices += d.faceCount * 6;
+                        sortedQuads += d.faceCount;
+                    }
                 }
             }
             if (totalSortedIndices > 0) {
@@ -2393,11 +2805,16 @@ public final class Mc264PosedBlockScene {
         double sz0 = (oz + bz0 == snap.minZ) ? Math.min(bz0 + 0.5, bz1) : bz0;
         double sz1 = (oz + bz1 == snap.maxZ) ? Math.max(bz1 - 0.5, sz0) : bz1;
 
-        LightKey lk = new LightKey(slot, sceneId, instance, secKey);
+        long lk = mixLightKey(slot, sceneId, instance, secKey);
         EasedLight el = EASED_LIGHT.get(lk);
-        boolean fresh = (el == null);
+        boolean fresh = (el == null || el.slot != slot || el.sceneId != sceneId
+            || el.instance != instance || el.secKey != secKey);
         if (fresh) {
             el = new EasedLight();
+            el.slot = slot;
+            el.sceneId = sceneId;
+            el.instance = instance;
+            el.secKey = secKey;
             if (EASED_LIGHT.size() < MAX_EASED_LIGHT_ENTRIES) {
                 EASED_LIGHT.put(lk, el);
             }
@@ -2408,6 +2825,7 @@ public final class Mc264PosedBlockScene {
         int maxY = level.getMaxY();
         boolean hasSky = level.dimensionType().hasSkyLight();
         int defaultSky = hasSky ? 15 : 0;
+        boolean forceResample = fresh || !el.hasSample || (frameCounter - el.lastSampleFrame) >= LIGHT_RESAMPLE_INTERVAL_FRAMES;
         for (int c = 0; c < 8; c++) {
             double lx = ox + ((c & 1) == 0 ? sx0 : sx1) - pivX;
             double ly = oy + ((c & 2) == 0 ? sy0 : sy1) - pivY;
@@ -2415,15 +2833,26 @@ public final class Mc264PosedBlockScene {
             int px = Mth.floor(wx0 + (r00 * lx + r01 * ly + r02 * lz) * sc);
             int py = Mth.floor(wy0 + (r10 * lx + r11 * ly + r12 * lz) * sc);
             int pz = Mth.floor(wz0 + (r20 * lx + r21 * ly + r22 * lz) * sc);
-            int bl = 0;
-            int sl = defaultSky;
-            if (level.hasChunk(px >> 4, pz >> 4)) {
-                int packed = sampleWorldLightLevels(level, samplePos, px, py, pz, minY, maxY, hasSky);
-                bl = packed & 0xF;
-                sl = (packed >>> 4) & 0xF;
+            if (forceResample || px != el.lastPx[c] || py != el.lastPy[c] || pz != el.lastPz[c]) {
+                el.lastPx[c] = px;
+                el.lastPy[c] = py;
+                el.lastPz[c] = pz;
+                int bl = 0;
+                int sl = defaultSky;
+                if (level.hasChunk(px >> 4, pz >> 4)) {
+                    int packed = sampleWorldLightLevels(level, samplePos, px, py, pz, minY, maxY, hasSky);
+                    bl = packed & 0xF;
+                    sl = (packed >>> 4) & 0xF;
+                }
+                el.targetBlock[c] = bl;
+                el.targetSky[c] = sl;
             }
-            el.block[c] = fresh ? bl : easeLight(el.block[c], bl, alpha);
-            el.sky[c] = fresh ? sl : easeLight(el.sky[c], sl, alpha);
+            el.block[c] = fresh ? el.targetBlock[c] : easeLight(el.block[c], el.targetBlock[c], alpha);
+            el.sky[c] = fresh ? el.targetSky[c] : easeLight(el.sky[c], el.targetSky[c], alpha);
+        }
+        el.hasSample = true;
+        if (forceResample) {
+            el.lastSampleFrame = frameCounter;
         }
         out4[0] = packLightCorner(el.block[0], el.sky[0]) | (packLightCorner(el.block[1], el.sky[1]) << 16);
         out4[1] = packLightCorner(el.block[2], el.sky[2]) | (packLightCorner(el.block[3], el.sky[3]) << 16);
@@ -2482,15 +2911,19 @@ public final class Mc264PosedBlockScene {
 
     private static void drainCompletedBuilds(GpuDevice device, CommandEncoder encoder) {
         long curEpoch = EPOCH.get();
-        int uploaded = 0;
+        int drained = 0;
         int uploadedBytes = 0;
+        long deadlineNs = System.nanoTime() + MAX_UPLOAD_NANOS_PER_FRAME;
         CompiledSectionResult res;
-        while (uploaded < MAX_UPLOADS_PER_FRAME && uploadedBytes < MAX_UPLOAD_BYTES_PER_FRAME
+        while (drained < MAX_UPLOADS_PER_FRAME && uploadedBytes < MAX_UPLOAD_BYTES_PER_FRAME
+            && (drained == 0 || System.nanoTime() - deadlineNs < 0L)
             && (res = COMPLETED_BUILDS.poll()) != null) {
+            COMPLETED_BUILDS_COUNT.updateAndGet(v -> Math.max(0, v - 1));
+            drained++;
             if (res.epoch != curEpoch) continue;
             synchronized (STATE_LOCK) {
                 PosedSceneState st = SCENE_STATES.get(res.sceneKey);
-                if (st == null) continue;
+                if (st == null || st.evicted) continue;
                 long expected = st.inFlightJobs.get(res.sectionKey);
                 if (expected != res.jobId) continue;
                 st.inFlightJobs.remove(res.sectionKey);
@@ -2503,6 +2936,7 @@ public final class Mc264PosedBlockScene {
                 boolean any = false;
                 boolean oom = false;
                 int bytesThis = 0;
+                int texelsThis = 0;
                 for (int li = 0; li < LAYER_COUNT; li++) {
                     CompiledLayerData ld = res.layers[li];
                     if (ld == null || ld.bytes.length == 0) continue;
@@ -2510,6 +2944,12 @@ public final class Mc264PosedBlockScene {
                     int off = allocArena(device, encoder, texels);
                     if (off < 0) {
                         oom = true;
+                        for (int rli = li; rli < LAYER_COUNT; rli++) {
+                            CompiledLayerData rld = res.layers[rli];
+                            if (rld != null && rld.bytes.length > 0) {
+                                texelsThis += rld.bytes.length / TEXEL_BYTES;
+                            }
+                        }
                         break;
                     }
                     ensureUploadScratch(ld.bytes.length);
@@ -2521,18 +2961,24 @@ public final class Mc264PosedBlockScene {
                     slices[li] = new LayerGpuSlice(off, texels, bakedOff, ld.faceCount, ld.indexCount, ld.centroids);
                     any = true;
                     bytesThis += ld.bytes.length;
+                    texelsThis += texels;
                 }
                 if (oom) {
                     for (int li = 0; li < LAYER_COUNT; li++) {
                         if (slices[li] != null) ARENA_ALLOC.free(slices[li].offsetTexels, slices[li].lengthTexels);
                     }
+                    if (st.occupiedSections.contains(res.sectionKey)) {
+                        st.pendingSections.add(res.sectionKey);
+                    }
+                    if (pendingRetiredTexels < texelsThis) {
+                        evictOldestNonVisibleSceneLocked(st.sceneKey);
+                    }
                     if (!warnedArenaFull) {
                         warnedArenaFull = true;
                         warnDiag("POSED_SCENE_ARENA_FULL",
-                            "Shared posed block scene GPU buffer reached its capacity limit; skipping section upload");
+                            "Shared posed block scene GPU buffer reached its capacity limit; deferring section upload");
                     }
-                    st.pendingSections.add(res.sectionKey);
-                    continue;
+                    break;
                 }
                 SectionGpuMesh next = any
                     ? new SectionGpuMesh(
@@ -2542,11 +2988,33 @@ public final class Mc264PosedBlockScene {
                         slices)
                     : SectionGpuMesh.EMPTY;
                 SectionGpuMesh prev = st.readySections.put(res.sectionKey, next);
-                if (prev != null) retireSectionMesh(prev);
-                uploaded++;
+                if (prev != null) retireSectionMesh(st, prev);
+                st.uploadedTexels += texelsThis;
+                if (texelsThis > 0) warnedArenaFull = false;
                 uploadedBytes += bytesThis;
             }
         }
+    }
+
+    /** Evicts GPU slices from the least-recently-visible inactive scene holding texels; returns {@code true} if evicted. */
+    private static boolean evictOldestNonVisibleSceneLocked(long protectSceneKey) {
+        PosedSceneState victim = null;
+        ObjectIterator<PosedSceneState> it = SCENE_STATES.values().iterator();
+        while (it.hasNext()) {
+            PosedSceneState s = it.next();
+            if (s.sceneKey == protectSceneKey || s.uploadedTexels <= 0 || s.readySections.isEmpty()) continue;
+            if (s.lastActiveFrame >= frameCounter || s.lastVisibleFrame >= frameCounter - 1L) continue;
+            if (victim == null || s.lastVisibleFrame < victim.lastVisibleFrame) {
+                victim = s;
+            }
+        }
+        if (victim == null) return false;
+        retireAllSections(victim);
+        victim.inFlightJobs.clear();
+        victim.pendingSections.clear();
+        victim.evicted = true;
+        victim.evictReadyFrame = frameCounter + RETIRE_DELAY_FRAMES;
+        return true;
     }
 
     private static int allocArena(GpuDevice device, CommandEncoder encoder, int texels) {
@@ -2555,7 +3023,12 @@ public final class Mc264PosedBlockScene {
             if (off >= 0) return off;
         }
         DeviceLimits limits = device.getDeviceInfo().limits();
-        int maxTexels = Math.min(MAX_ARENA_TEXELS, Math.max(0, limits.maxTexelBufferElements()));
+        long maxMemTexels = limits.maxMemoryAllocationSize() > 0L
+            ? limits.maxMemoryAllocationSize() / TEXEL_BYTES
+            : MAX_ARENA_TEXELS;
+        int maxTexels = (int) Math.min(
+            Math.min((long) MAX_ARENA_TEXELS, maxMemTexels),
+            Math.max(0L, (long) limits.maxTexelBufferElements()));
         int curCap = ARENA_ALLOC.capacity();
         if (curCap >= maxTexels) return -1;
         long target = Math.max(INITIAL_ARENA_TEXELS, (long) curCap * 2L);
@@ -2565,11 +3038,16 @@ public final class Mc264PosedBlockScene {
         int newCap = (int) Math.min(target, maxTexels);
         if (newCap <= curCap || newCap - curCap < texels) return -1;
         long newBytes = (long) newCap * TEXEL_BYTES;
-        GpuBuffer fresh = device.createBuffer(
-            () -> "marrow_posed_terrain_vb",
-            GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER | GpuBuffer.USAGE_COPY_DST | GpuBuffer.USAGE_COPY_SRC,
-            newBytes
-        );
+        GpuBuffer fresh;
+        try {
+            fresh = device.createBuffer(
+                () -> "marrow_posed_terrain_vb",
+                GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER | GpuBuffer.USAGE_COPY_DST | GpuBuffer.USAGE_COPY_SRC,
+                newBytes
+            );
+        } catch (RuntimeException ex) {
+            return -1;
+        }
         if (arenaBuffer != null && curCap > 0) {
             long oldBytes = (long) curCap * TEXEL_BYTES;
             encoder.copyToBuffer(arenaBuffer.slice(0L, oldBytes), fresh.slice(0L, oldBytes));
@@ -2973,7 +3451,7 @@ public final class Mc264PosedBlockScene {
             int slot = (int) (sceneKey >>> 32);
             int sceneId = (int) sceneKey;
             QUEUED_POSES.removeIf(p -> p.slot() == slot && p.sceneId() == sceneId);
-            EASED_LIGHT.keySet().removeIf(k -> k.slot() == slot && k.sceneId() == sceneId);
+            EASED_LIGHT.values().removeIf(v -> v.slot == slot && v.sceneId == sceneId);
             if (QUEUED_POSES.isEmpty()) hasActivePoses = false;
         }
     }
@@ -2989,7 +3467,7 @@ public final class Mc264PosedBlockScene {
                 }
             }
             QUEUED_POSES.removeIf(p -> p.slot() == slot);
-            EASED_LIGHT.keySet().removeIf(k -> k.slot() == slot);
+            EASED_LIGHT.values().removeIf(v -> v.slot == slot);
             if (QUEUED_POSES.isEmpty()) hasActivePoses = false;
         }
     }
@@ -3010,10 +3488,15 @@ public final class Mc264PosedBlockScene {
             preparedHasTransWater = false;
             preparedHasTransNonWater = false;
             EASED_LIGHT.clear();
+            hasLastCam = false;
             hasActivePoses = false;
             hasPreparedDraws = false;
             preparedThisFrame = false;
         }
+        POSES_SCRATCH.clear();
+        SOLID_DRAWS_SCRATCH.clear();
+        CUTOUT_DRAWS_SCRATCH.clear();
+        TRANS_DRAWS_SCRATCH.clear();
     }
 
     /** Clears per-frame pose queues and prepared draw state at the end of each rendered frame. */
@@ -3031,6 +3514,10 @@ public final class Mc264PosedBlockScene {
             hasPreparedDraws = false;
             preparedThisFrame = false;
         }
+        POSES_SCRATCH.clear();
+        SOLID_DRAWS_SCRATCH.clear();
+        CUTOUT_DRAWS_SCRATCH.clear();
+        TRANS_DRAWS_SCRATCH.clear();
         TRANSLUCENT_CLASSIC_RUNS.clear();
         DIRECT_SOLID.clear();
         DIRECT_CUTOUT.clear();
@@ -3054,6 +3541,13 @@ public final class Mc264PosedBlockScene {
             SCENE_STATES.clear();
             EASED_LIGHT.clear();
             RETIRED_RANGES.clear();
+            hasRetiredRanges = false;
+            pendingRetiredTexels = 0;
+            clearStateMetaCache();
+            lastMetaModelSet = null;
+            lastMetaFluidSet = null;
+            metaProviderForTest = null;
+            hasLastCam = false;
             hasActivePoses = false;
             hasPreparedDraws = false;
             preparedThisFrame = false;
@@ -3065,6 +3559,11 @@ public final class Mc264PosedBlockScene {
             lastFrameNanos = 0L;
         }
         COMPLETED_BUILDS.clear();
+        COMPLETED_BUILDS_COUNT.set(0);
+        POSES_SCRATCH.clear();
+        SOLID_DRAWS_SCRATCH.clear();
+        CUTOUT_DRAWS_SCRATCH.clear();
+        TRANS_DRAWS_SCRATCH.clear();
         PIPELINE_CACHE.clear();
         TRANSLUCENT_CLASSIC_RUNS.clear();
         DIRECT_SOLID.clear();
@@ -3131,14 +3630,21 @@ public final class Mc264PosedBlockScene {
                 }
             }
         }
-        if (!RETIRED_RANGES.isEmpty()) {
-            Iterator<RetiredRange> it = RETIRED_RANGES.iterator();
-            while (it.hasNext()) {
-                RetiredRange rr = it.next();
-                if (frameCounter >= rr.retireFrame()) {
-                    ARENA_ALLOC.free(rr.offsetTexels(), rr.lengthTexels());
-                    it.remove();
+        if (hasRetiredRanges) {
+            synchronized (STATE_LOCK) {
+                int freedTexels = 0;
+                Iterator<RetiredRange> it = RETIRED_RANGES.iterator();
+                while (it.hasNext()) {
+                    RetiredRange rr = it.next();
+                    if (frameCounter >= rr.retireFrame()) {
+                        ARENA_ALLOC.free(rr.offsetTexels(), rr.lengthTexels());
+                        freedTexels += rr.lengthTexels();
+                        pendingRetiredTexels = Math.max(0, pendingRetiredTexels - rr.lengthTexels());
+                        it.remove();
+                    }
                 }
+                if (freedTexels > 0) warnedArenaFull = false;
+                hasRetiredRanges = !RETIRED_RANGES.isEmpty();
             }
         }
     }
